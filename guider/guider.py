@@ -209644,6 +209644,9 @@ class TaskAnalyzer(object):
             metaData = SysMgr.procBuffer[:idx]
             SysMgr.procBuffer = SysMgr.procBuffer[idx:]
 
+            # summarizeInterval() expects the newest interval first #
+            SysMgr.reorderProcBuffer(SysMgr.procBuffer)
+
             try:
                 metaData = "\n".join(metaData).split("\n")
             except SystemExit:
