@@ -7,7 +7,7 @@ __module__ = "guider"
 __credits__ = "Peace Lee"
 __license__ = "GPLv2"
 __version__ = "3.9.9"
-__revision__ = "261126"
+__revision__ = "261202"
 __maintainer__ = "Peace Lee"
 __email__ = "iipeace5@gmail.com"
 __repository__ = "https://github.com/iipeace/guider"
@@ -1090,15 +1090,6 @@ class ConfigMgr(object):
         "pwrite": 0,
         "pwrite64": 0,
     }
-
-    SCHED_POLICY = [
-        "OTHER",
-        "FIFO",
-        "RR",
-        "BATCH",
-        "IDLE",
-        "DEADLINE",
-    ]
 
     BPF_CMD = [
         "BPF_MAP_CREATE",
@@ -22195,14 +22186,7 @@ class FunctionAnalyzer(object):
         # check fixed event list #
         if self.customEventTable and (
             func in self.customEventTable
-            or len(
-                [
-                    event
-                    for event in self.customEventTable
-                    if event.endswith(func)
-                ]
-            )
-            > 0
+            or any(event.endswith(func) for event in self.customEventTable)
         ):
             isFixedEvent = False
         else:
@@ -22792,11 +22776,9 @@ class FunctionAnalyzer(object):
         # custom event #
         elif not isFixedEvent:
             try:
-                if not [
-                    event
-                    for event in self.customEventTable
-                    if event.endswith(func)
-                ]:
+                if not any(
+                    event.endswith(func) for event in self.customEventTable
+                ):
                     self.customEventTable[func] = None
                 cond = self.customEventTable[func]
 
@@ -63344,10 +63326,24 @@ Commands:
             try:
                 if not SysMgr.mkdirs(targetDir):
                     raise Exception("mkdirs failed")
+
+                # the control files differ between cgroup v1 and v2 #
+                nrApplied = 0
                 for fname, fval in writeItems:
                     fpath = os.path.join(targetDir, fname)
-                    if os.path.exists(fpath):
-                        SysMgr.writeFile(fpath, str(fval), verb=False)
+                    if os.path.exists(fpath) and SysMgr.writeFile(
+                        fpath, str(fval), verb=False
+                    ):
+                        nrApplied += 1
+                if writeItems and not nrApplied:
+                    SysMgr.printWarn(
+                        "SELFCGROUP: no setting was applied to %s cgroup "
+                        "because %s was not found or was rejected "
+                        "(only cgroup v1 control files are supported)"
+                        % (sub, "/".join([item[0] for item in writeItems])),
+                        True,
+                    )
+
                 for node in ("cgroup.procs", "tasks"):
                     fpath = os.path.join(targetDir, node)
                     if os.path.exists(fpath):
@@ -67568,6 +67564,39 @@ Commands:
         return SysMgr.getTaskAttr(pid, "Tgid")
 
     @staticmethod
+    def convCgroupName(name, uid2pkg=False, pid2comm=False, pid2cmdline=False):
+        # the order matters: comm is applied before cmdline #
+
+        # convert uid to package name #
+        if uid2pkg:
+
+            def _repl(m):
+                uname = SysMgr.sysInstance.getUserName(m.group(1))
+                return "uid_%s" % uname if uname else m.group(0)
+
+            name = re.sub(r"uid_(\d+)", _repl, name)
+
+        # convert pid to comm #
+        if pid2comm:
+
+            def _replPid(m):
+                comm = SysMgr.getComm(m.group(1))
+                return "pid_%s" % comm if comm else m.group(0)
+
+            name = re.sub(r"pid_(\d+)", _replPid, name)
+
+        # convert pid to cmdline #
+        if pid2cmdline:
+
+            def _replPidCmdline(m):
+                cmdline = SysMgr.getCmdline(m.group(1))
+                return "pid_%s" % cmdline if cmdline else m.group(0)
+
+            name = re.sub(r"pid_(\d+)", _replPidCmdline, name)
+
+        return name
+
+    @staticmethod
     def resizeShm(shm, size):
         mmap = SysMgr.getPkg("mmap", False)
         if not mmap:
@@ -69200,9 +69229,14 @@ Commands:
                 pass
             return -1.0
 
-        _psiCpuVal = _getPsiAvg10("/proc/pressure/cpu")
-        _psiMemVal = _getPsiAvg10("/proc/pressure/memory")
-        _psiIOVal = _getPsiAvg10("/proc/pressure/io")
+        # read PSI only when the exit condition is enabled #
+        _psiCpuVal = _psiMemVal = _psiIOVal = -1.0
+        if SysMgr.exitCondPsiCpu >= 0:
+            _psiCpuVal = _getPsiAvg10("/proc/pressure/cpu")
+        if SysMgr.exitCondPsiMem >= 0:
+            _psiMemVal = _getPsiAvg10("/proc/pressure/memory")
+        if SysMgr.exitCondPsiIO >= 0:
+            _psiIOVal = _getPsiAvg10("/proc/pressure/io")
         try:
             _la = SysMgr.loadavg
             _load1 = (
@@ -69350,7 +69384,7 @@ Commands:
                 "bpfwatch": ("Kernel", "Linux/Android"),
                 "bpfwatchtop": ("Kernel", "Linux/Android"),
                 "bpflsmopen": ("Kernel", "Linux"),
-                "bpfcachetop": ("Memory", "Linux"),
+                "bpfcachetop": ("Memory", "Linux/Android"),
                 "bpfsyscalltop": ("Kernel", "Linux/Android"),
                 "bpfsyscallsnoop": ("Kernel", "Linux/Android"),
                 "bpfexectop": ("Process", "Linux/Android"),
@@ -69573,6 +69607,7 @@ Commands:
                 "send": ("UDP", "Linux/Android/MacOS/Windows"),
                 "server": ("Server", "Linux/Android/MacOS"),
                 "start": ("Signal", "Linux/Android"),
+                "stop": ("Signal", "Linux/Android"),
             },
             "test": {
                 "cmdtest": ("Test", "Linux/Android/MacOS/Windows"),
@@ -69692,6 +69727,8 @@ Usage:
                      LIVETASKUSSGRAPH:<pid|comm> | LIVETASKIOGRAPH:<pid|comm> (read+write separately)
           [output]   NOBACKUP | REMOVEBACKUP | MKOUTDIR | NOINTSUMMARY
                      NOSUMMARY | NOHEADER | NOPIDSUFFIX | NOPROCRANK | STRPRINTBUF
+                     NOMDSUMMARY | NOFILESUMMARY | NOLIFESUMMARY
+                     NOCGCPUSUMMARY | NOCGTHROTTLESUMMARY | NOCGMEMSUMMARY | NOCGBLKSUMMARY
                      RAWDELTA
                      DUPOUTPATH:<path> | MEMO:<text> | NRKLOG:<n> | MAXERRLEN:<n>
                      NRPROCMEM:<n> | EXITCMD:<cmd> | PRINTCMD:<label#cmd>
@@ -70077,6 +70114,9 @@ Examples:
 
     - {3:1} {2:1} with cmdline
         # {0:1} {1:1} -q CMDLINE
+
+    - {3:1} {2:1} with system memory info even if the memory stats are disabled
+        # {0:1} {1:1} -q ONLYSYSMEM
 
     - {2:1} after modifying oom_score
         # {0:1} {1:1} -q OOMADJ:-1000
@@ -70472,7 +70512,7 @@ Examples:
         # {0:1} {1:1} -o . -q NOPIDSUFFIX
 
     - {3:1} {2:1} and {5:1} {4:1} after changing file permission and owners
-        # {0:1} {1:1} -o . -q OUTFILEPERM:664, OUTFILEUSER:iipeace:iipeace
+        # {0:1} {1:1} -o . -q OUTFILEPERM:664, OUTFILEUSER:user:group
 
     - {3:1} {2:1} with contents of specific files or directories every interval and {5:1} {4:1}
         # {0:1} {1:1} -q RECFILE:/tmp/setting1, RECFILE:/tmp/setting2 -o
@@ -70501,14 +70541,15 @@ Examples:
                               ONLYVM, ONLYZONE, LMKINFO, DMABUF
 
     - {3:1} {2:1} and {5:1} except for specific info
-        # {0:1} {1:1} -o . -q NOSYSINFO, NOOSINFO, NOCPUINFO, NOCPUCACHEINFO,
+        # {0:1} {1:1} -o . -q NOSYSINFO, NOOSINFO, NOCPUINFO,
                               NOMEMINFO, NOSTORAGEINFO, NOBLOCKINFO, NOSWAPINFO,
                               NONETWORKINFO, NOGPUINFO, NOGPUMEMINFO, NOIPCINFO,
                               NOCGINFO, NOLIMITINFO, NOSCHEDINFO, NORUNINFO,
                               NOSCHEDFEATINFO, NOVMSTATINFO, NOBUDDYINFO, NOTEMPER,
                               NOHUGEPAGEINFO, NOKSMINFO, NOMMAPINFO, NOMEMDUMPINFO,
-                              NOMAPPARMORINFO, NOUSBINFO, NOLOCKINFO, NOPEAKINFO,
-                              NOCPUFREQINFO, NOTHERMALINFO, NOIRQINFO, NONUMAINFO
+                              NOAPPARMORINFO, NOUSBINFO, NOLOCKINFO, NOPEAKINFO,
+                              NOCPUFREQINFO, NOTHERMALINFO, NOIRQINFO, NONUMAINFO,
+                              NOLMKINFO, NOVPAGEINFO, NOTHRESHOLDINFO, NONETCOREINFO
 
     - {3:1} {2:1} and {5:1} with disk space stats for FAT-based filesystems (vfat/exfat/msdos)
         # disk space (total/free) for FAT mounts is skipped by default to prevent
@@ -70790,6 +70831,9 @@ Examples:
 
     - {2:1} including core usage
         # {0:1} {1:1} {4:1} -q COREPLOT
+
+    - {2:1} except for CPU steal plots
+        # {0:1} {1:1} {4:1} -q NOSTEALPLOT
 
     - {2:1} except for PSI plots
         # {0:1} {1:1} {4:1} -q NOPSIPLOT
@@ -71092,7 +71136,7 @@ Commands(%s):
     pyfile    Execute specific python file remotely [PATH:SYNC]
     pyscript  Execute python function locally [PATH:FUNC:ARGS]
     pystr     Execute python code remotely [CODE:SYNC]
-    rdfd      Print the path path associated with fd [FD]
+    rdfd      Print the path associated with fd [FD]
     rdmem     Print specific memory or register [VAR|ADDR|REG:SIZE]
     rdstack   Print stack values
     remove    Remove breakpoints [FUNC]
@@ -71479,7 +71523,7 @@ Examples:
 
     - {5:1} {7:1} and modify memory pointed by 1st argument {4:1}
         # {0:1} {1:1} {9:1} -c "write|wrmem:0:aaaa:4"
-        # {0:1} {1:1} {9:1} -c "open|wrmem:0:/home/iipeace/test/../test/a.out"
+        # {0:1} {1:1} {9:1} -c "open|wrmem:0:/home/test/../test/a.out"
 
     - {5:1} {7:1} and print PMU stats {4:1}
         # {0:1} {1:1} {9:1} -c "printf|pmu|getret:pmu"
@@ -71821,8 +71865,8 @@ Examples:
 
     - {2:1} in real-time with log converting
         - ALLCONV = ADDLOWER, ADDUPPER, ADDHEX2INT, ADDINT2HEX, REVERSEMAP
-        # {0:1} {1:1} -q MAPFILE:"map.txt", REFILTERNUM, CONVALL, ONLYCONV, NOTIME, HIGHFILTER:"mValue", ABSFILTER:"*setProp*", ABSEXFILTER:"NOP*"
-        # {0:1} {1:1} -q MAPFILE:"map.txt|map2.txt", REFILTER:"(?:0x)?[0-9A-Fa-f]+", ALLCONV, NOCONV
+        # {0:1} {1:1} -q MAPFILE:"map.txt", REFILTERNUM, ALLCONV, ONLYCONV, NOTIME, HIGHFILTER:"mValue", ABSFILTER:"*setProp*", ABSEXFILTER:"NOP*"
+        # {0:1} {1:1} -q MAPFILE:"map.txt|map2.txt", REFILTER:"(?:0x)?[0-9A-Fa-f]+", ALLCONV, ONLYNOCONV
                     """.format(
                     cmd, mode, "Print logs"
                 )
@@ -73528,8 +73572,8 @@ Examples:
     - {2:1} after stat reset
         # {0:1} {1:1} -g com.android.car -q RESET
 
-    - {2:1} in JSON format (gfxmon outputs JSON, gfxtop outputs plain text)
-        # {0:1} gfxmon -g com.android.car -J
+    - {2:1} in JSON format
+        # {0:1} {1:1} -g com.android.car -J
 
     - {2:1} via TCP/UDS server (JSON streaming)
         # send "gfxmon|com.android.car" to TCPSERVER port
@@ -73930,7 +73974,7 @@ Examples:
     - {2:1} {3:1} and operate server using TCP/UDS protocols
         # {0:1} {1:1} -q UDSSERVER:/tmp/guider.socket, NOLIMITPATH, NOUDSMASK, NRMAXJOB:10
         # {0:1} {1:1} -q TCPSERVER:55555, AUTHCOMM:"guider*", AUTHCMDLINE:"/bin/*", ALLOWRUN
-        # {0:1} {1:1} -q TCPSERVER:"192.169.0.0.1:55555", AUTHUSER:"*system*", AUTHGROUP:"*iipeace*", AUTHGROUPS:"readproc"
+        # {0:1} {1:1} -q TCPSERVER:"192.168.0.1:55555", AUTHUSER:"*system*", AUTHGROUP:"*users*", AUTHGROUPS:"readproc"
 
     - {2:1} {3:1} and call LLM functions via TCP (funcschema / funcall)
         # {0:1} {1:1} -q TCPSERVER:55555
@@ -74266,7 +74310,7 @@ Examples:
     - {2:1} with log converting
         - ALLCONV = ADDLOWER, ADDUPPER, ADDHEX2INT, ADDINT2HEX, REVERSEMAP
         # {0:1} {1:1} -q MAPFILE:"map.txt", REFILTERNUM, ALLCONV, ONLYCONV, ABSFILTER:"*setProp*"
-        # {0:1} {1:1} -q MAPFILE:"map.txt", REFILTER:"(?:0x)?[0-9A-Fa-f]+", ALLCONV, NOCONV, ABSEXFILTER:"NOP*"
+        # {0:1} {1:1} -q MAPFILE:"map.txt", REFILTER:"(?:0x)?[0-9A-Fa-f]+", ALLCONV, ONLYNOCONV, ABSEXFILTER:"NOP*"
 
     - {2:1} from the input file
         # {0:1} {1:1} -I logcat.out
@@ -74293,7 +74337,7 @@ Examples:
         # {0:1} {1:1} -a
 
     - {2:1} using libdlt.so from specific path
-        # {0:1} {1:1} -q LIBDLT:/home/iipeace/test/libdlt.so
+        # {0:1} {1:1} -q LIBDLT:/home/test/libdlt.so
 
     - Change default log level to be printed
         # {0:1} {1:1} -c INFO
@@ -74537,7 +74581,9 @@ Examples:
 
                     helpStr += topSubStr + topCommonStr + examStr
 
-                elif SysMgr.isTopMode() and not SysMgr.checkMode("fetop"):
+                elif SysMgr.isTopMode() and not SysMgr.checkMode(
+                    ["fetop", "cantop"]
+                ):
                     helpStr = _getDesc("Monitor the status of processes")
 
                     helpStr += topSubStr + topCommonStr + topExamStr
@@ -78642,7 +78688,7 @@ Examples:
         # {0:1} {1:1} {3:1}, REFILTER:"(?:0x)?[0-9A-Fa-f]+"
         # {0:1} {1:1} {3:1}, REFILTER:"(?:0x)?[0-9A-Fa-f]+", INCMAPALL
         # {0:1} {1:1} {3:1} ALLCONV, ONLYCONV, NOTIME, HIGHFILTER:"mValue", ABSFILTER:"*setProp*"
-        # {0:1} {1:1} {3:1} ALLCONV, NOCONV, HIGHFILTER:"mValue", ABSEXFILTER:"NOP*"
+        # {0:1} {1:1} {3:1} ALLCONV, ONLYNOCONV, HIGHFILTER:"mValue", ABSEXFILTER:"NOP*"
 
     - {2:1} and save output data to the specific file
         # {0:1} {1:1} {3:1} -o out.txt
@@ -78895,7 +78941,7 @@ Examples:
         # {0:1} {1:1} "init.test.*{3:1}"
 
     - {2:1} repeatedly
-        # {0:1} {1:1} "init.test{3:1}" -q REPEATCNT:100, REPEATINTERVAL:0.5
+        # {0:1} {1:1} "init.test{3:1}" -q REPEAT:100, REPEATINTERVAL:0.5
                     """.format(
                         cmd,
                         mode,
@@ -79409,10 +79455,17 @@ Examples:
         # {0:1} {1:1} setorientation:0
         # {0:1} {1:1} setorientation:1
 
-    - Control a task (taskId or package; top, show and focus raise the task and push the others down, the hide state stays until show, unbounds clears the override so the task follows its parent, remove closes only this task and needs -q CONFIRM (home, organizer created and focused tasks also need -q FORCE) and can not be undone; bounds and hide are restored on exit with RESTORE)
+    - Control a task (taskId or package)
+        top, show and focus raise the task and push the others down.
+        The hide state stays until show.
+        unbounds clears the override so the task follows its parent.
+        remove closes only this task and can not be undone; it needs -q CONFIRM.
+        home, organizer created and focused tasks also need -q FORCE.
+        bounds and hide are restored on exit with RESTORE.
+
         # {0:1} {1:1} taskctl:1200017:bounds:900:200:2400:1100
-        # {0:1} {1:1} taskctl:com.autoever.navi:bounds:900:200:2400:1100 -q RESTORE
-        # {0:1} {1:1} taskctl:"com.autoever.*":bounds:900:200:2400:1100
+        # {0:1} {1:1} taskctl:com.example.app:bounds:900:200:2400:1100 -q RESTORE
+        # {0:1} {1:1} taskctl:"com.example.*":bounds:900:200:2400:1100
         # {0:1} {1:1} taskctl:1200017:top
         # {0:1} {1:1} taskctl:1200017:bottom
         # {0:1} {1:1} taskctl:1200017:hide -q RESTORE
@@ -79421,7 +79474,9 @@ Examples:
         # {0:1} {1:1} taskctl:1200017:unbounds
         # {0:1} {1:1} taskctl:1200017:remove -q CONFIRM
 
-    - Print the root tasks and their child tasks read from the activity task service (unlike gettaskstat, no dumpsys parsing, and the bounds are always printed)
+    - Print the root tasks and their child tasks read from the activity task service
+        Unlike gettaskstat, no dumpsys parsing is needed and the bounds are always printed.
+
         # {0:1} {1:1} taskctl:list
 
     - Toggle Wi-Fi / Bluetooth
@@ -80143,8 +80198,6 @@ Report options:
     -q  RBUFSIZE:<PAGES>        set ring buffer size in pages, must be power of 2 (default: 256)
     -q  MAXDEPTH:<N>            set maximum call stack depth for DWARF unwinding (default: 64)
     -q  ADDCOMMSTACK            append process name as flamegraph root (group by process)
-    -q  PERFMAP                 load /tmp/perf-<pid>.map for JIT/interpreted symbols
-                                (Python 3.12+: set PYTHONPERFSUPPORT=1, JVM, Node.js, etc.)
     -q  ASKAI[:<PROMPT>]        ask AI to analyze profiling results (injects result into flamegraph SVG)
     -q  LLMPROVIDER:<PROVIDER>  set LLM provider (e.g. claude, openai)
     -q  LLMTIMEOUT:<SEC>        set LLM request timeout in seconds
@@ -80845,7 +80898,9 @@ Format:
 
                     helpStr += drawSubStr + drawExamStr
 
-                elif SysMgr.isDrawMode():
+                elif SysMgr.isDrawMode() and not SysMgr.checkMode(
+                    ["convert", "drawreq"]
+                ):
                     helpStr = (
                         _getDesc(
                             "Draw system resource graph, event timeline, memory chart",
@@ -81101,8 +81156,8 @@ Options:
     -l                          print signal list
     -W  <SEC>                   wait before starting
     -v                          verbose
-    -q  <NAME{:VALUE}>          set environment variables
-          [target]   TARGETEXE | TARGETCMD | WAITTASK{:<SEC>} | NOPIDCACHE
+    -q  <NAME{{:VALUE}}>          set environment variables
+          [target]   TARGETEXE | TARGETCMD | WAITTASK{{:<SEC>}} | NOPIDCACHE
                      INCCHILD
           [interval] FLOATINTERVAL
                     """.format(
@@ -81638,8 +81693,8 @@ Examples:
         # {0:1} {1:1} -c INFO -q FIXLEVEL
 
     - {2:1} using libdlt.so from specific path
-        # {0:1} {1:1} -q LIBDLT:/home/iipeace/test/libdlt.so
-        # {0:1} {1:1} "test.dlt" -q LIBDLT:C:\\Users\\PeaceLee\\Downloads\\qdlt.dll
+        # {0:1} {1:1} -q LIBDLT:/home/test/libdlt.so
+        # {0:1} {1:1} "test.dlt" -q LIBDLT:C:\\Users\\user\\Downloads\\qdlt.dll
 
     - {2:1} sorted by line {3:1}
         # {0:1} {1:1} "./*.dlt" -S
@@ -82190,13 +82245,13 @@ Examples:
         # {0:1} {1:1} -q ALLMOUNT, TARGETEVT:FAN_MODIFY, TARGETEVT:FAN_CLOSE_WRITE
 
     - {4:1} specific files to be created and terminate after all them created {2:1}
-        # {0:1} {1:1} "/home/iipeace/testFile1, /home/iipeace/testFile2"
+        # {0:1} {1:1} "/home/test/testFile1, /home/test/testFile2"
 
     - {4:1} specific files to be created and monitor them continually {2:1}
-        # {0:1} {1:1} "/home/iipeace/testFile1, /home/iipeace/testFile2" -q CONT
+        # {0:1} {1:1} "/home/test/testFile1, /home/test/testFile2" -q CONT
 
     - {4:1} multiple directories {2:1}
-        # {0:1} {1:1} "/home/iipeace/test, /home/iipeace/test/sub"
+        # {0:1} {1:1} "/home/test/test, /home/test/test/sub"
 
     - {4:1} all sub-directories of {5:1} {2:1}
         # {0:1} {1:1} -q INCSUBDIRS
@@ -83274,7 +83329,7 @@ Examples:
         # {0:1} {1:1} -c :pid
 
     - {2:1} in specific directories
-        # {0:1} {1:1} -I /home/iipeace/services
+        # {0:1} {1:1} -I /home/test/services
                     """.format(
                         cmd, mode, "Print systemd files"
                     )
@@ -83865,7 +83920,7 @@ Examples:
     - {2:1}
         # {0:1} {1:1} {4:1}
         # {0:1} {1:1} GET#{4:1}
-        # {0:1} {1:1} "GET#{4:1}|GET#http://10.25.123.123:5000"
+        # {0:1} {1:1} "GET#{4:1}|GET#http://192.168.0.100:5000"
 
     - {2:1} with Keep-Alive attribute
         # {0:1} {1:1} {4:1} -q KEEPALIVE
@@ -84072,7 +84127,7 @@ Examples:
                 elif SysMgr.checkMode("convert"):
                     desc = "Convert a text file to a image file"
                     helpStr = (
-                        _getDesc(desc)
+                        _getDesc(desc, t=5)
                         + """
 Options:
     -v                          verbose
@@ -84090,7 +84145,8 @@ Examples:
                 elif SysMgr.checkMode("drawreq"):
                     helpStr = (
                         _getDesc(
-                            "Draw graphs for response time of URL requests"
+                            "Draw graphs for response time of URL requests",
+                            t=5,
                         )
                         + """
 Options:
@@ -84772,7 +84828,7 @@ Examples:
                     """.format(
                         cmd,
                         mode,
-                        "/home/iipeace/a.out",
+                        "/home/test/a.out",
                     )
 
                 elif SysMgr.checkMode("list"):
@@ -84789,6 +84845,15 @@ Options:
                 elif SysMgr.checkMode("start"):
                     helpStr = (
                         _getDesc("Send signal to all Guider processes to run")
+                        + """
+Options:
+    -v                          verbose
+                        """
+                    )
+
+                elif SysMgr.checkMode("stop"):
+                    helpStr = (
+                        _getDesc("Send signal to all Guider processes to stop")
                         + """
 Options:
     -v                          verbose
@@ -85092,7 +85157,7 @@ Examples:
     - {2:1} and monitor server using other protocols
         # {0:1} {1:1} -q UDSSERVER:/tmp/guider.socket, NOLIMITPATH, NOUDSMASK, NRMAXJOB:10
         # {0:1} {1:1} -q TCPSERVER:55555, AUTHCOMM:"guider*", AUTHCMDLINE:"/bin/*", ALLOWRUN
-        # {0:1} {1:1} -q TCPSERVER:"192.169.0.0.1:55555", AUTHUSER:"*system*", NRMAXJOB:10
+        # {0:1} {1:1} -q TCPSERVER:"192.168.0.1:55555", AUTHUSER:"*system*", NRMAXJOB:10
 
     - {2:1} with specific local address
         # {0:1} {1:1} -x localhost:5556
@@ -85259,8 +85324,8 @@ Examples:
     - Request a command using other protocols
         # {0:1} {1:1} "RESMON|-a" -q UDSSERVER:/tmp/guider.socket
         # {0:1} {1:1} "RESMON|-a|-qBGTASK" -q TCPSERVER:55555
-        # {0:1} {1:1} "RESMON|-a|-qALLSTAT" -q TCPSERVER:"192.169.0.0.1:55555"
-        # {0:1} {1:1} "RESMON|-a|-qNOVSS\,NOCGINFO" -q TCPSERVER:"192.169.0.0.1:55555"
+        # {0:1} {1:1} "RESMON|-a|-qALLSTAT" -q TCPSERVER:"192.168.0.1:55555"
+        # {0:1} {1:1} "RESMON|-a|-qNOVSS\,NOCGINFO" -q TCPSERVER:"192.168.0.1:55555"
         # {0:1} {1:1} "LIMITCPU|10@*zygote*|TARGETCMD|PROCESS" -q TCPSERVER:55555
         # {0:1} {1:1} "JOBS" -q TCPSERVER:55555
         # {0:1} {1:1} "KILL|SIGINT|12345" -q TCPSERVER:55555
@@ -85778,7 +85843,7 @@ Key Value List:
                     "FAN_EVENT_ON_CHILD",
                 ]
 
-            if kernelVersion < (5, 1):
+            if kernelVersion and kernelVersion < (5, 1):
                 common = set(mask) & set(
                     [
                         "FAN_CREATE",
@@ -98005,14 +98070,15 @@ Key Value List:
         if os.path.exists("/sys/kernel/mm/page_idle/bitmap"):
             return True
 
-        ver = float(".".join(SysMgr.getKernelVersion().split(".")[0:2]))
-        if ver < 4.3:
+        # compare as a tuple because float('4.10') is lesser than 4.3 #
+        ver = SysMgr.getKernelVersion(number=True)
+        if ver and ver < (4, 3):
             SysMgr.printErr(
                 (
                     "failed to use Idle Page Tracking "
-                    "because kernel version %s is lesser than 4.3"
+                    "because kernel version %s.%s is lesser than 4.3"
                 )
-                % UtilMgr.convFloat2Str(ver)
+                % ver
             )
         else:
             SysMgr.printErr(
@@ -121720,6 +121786,11 @@ Key Value List:
         if "NOLMKINFO" in SysMgr.environList:
             return
 
+        SysMgr.printLMKSections(SysMgr.infoBufferPrint)
+
+    @staticmethod
+    def printLMKSections(printFn):
+        # shared by the system info and the report #
         convNum = UtilMgr.convNum
 
         # ── LMKD Config (Android userspace LMK daemon) ─────────────────────── #
@@ -121762,21 +121833,17 @@ Key Value List:
 
                 # 45+3+38+2 = 88 #
                 lineLen = 88
-                SysMgr.infoBufferPrint("\n[LMKD Config]")
-                SysMgr.infoBufferPrint(twoLine[:lineLen])
-                SysMgr.infoBufferPrint(
-                    "{0:<45} | {1:<38} |".format("Property", "Value")
-                )
-                SysMgr.infoBufferPrint(twoLine[:lineLen])
+                printFn("\n[LMKD Config]")
+                printFn(twoLine[:lineLen])
+                printFn("{0:<45} | {1:<38} |".format("Property", "Value"))
+                printFn(twoLine[:lineLen])
 
                 minfree_levels = ""
                 for desc, key in _LMK_PROPS:
                     val = propDict.get(key, "") or "-"
                     if key == "sys.lmk.minfree_levels":
                         minfree_levels = val
-                    SysMgr.infoBufferPrint(
-                        "{0:<45} | {1:<38} |".format(desc, val[:38])
-                    )
+                    printFn("{0:<45} | {1:<38} |".format(desc, val[:38]))
 
                 # decode minfree_levels into a sub-table: kB → size + OOM adj category #
                 if minfree_levels and minfree_levels != "-":
@@ -121793,19 +121860,19 @@ Key Value List:
                         "950": "Cached (empty+)",
                     }
                     # 14+3+10+3+8+3+45+2 = 88 #
-                    SysMgr.infoBufferPrint(oneLine[:lineLen])
-                    SysMgr.infoBufferPrint(
+                    printFn(oneLine[:lineLen])
+                    printFn(
                         "{0:>14} | {1:>10} | {2:>8} | {3:<45} |".format(
                             "Threshold(kB)", "Size", "OOM Adj", "Category"
                         )
                     )
-                    SysMgr.infoBufferPrint(oneLine[:lineLen])
+                    printFn(oneLine[:lineLen])
                     for pair in minfree_levels.split(","):
                         try:
                             kb_s, adj_s = pair.strip().split(":")
                             kb_s = kb_s.strip()
                             adj_s = adj_s.strip()
-                            SysMgr.infoBufferPrint(
+                            printFn(
                                 "{0:>14} | {1:>10} | {2:>8} | {3:<45} |".format(
                                     convNum(kb_s),
                                     convSize(int(kb_s) << 10),
@@ -121818,7 +121885,7 @@ Key Value List:
                         except:
                             continue
 
-                SysMgr.infoBufferPrint(twoLine[:lineLen])
+                printFn(twoLine[:lineLen])
             except SystemExit:
                 sys.exit(0)
             except:
@@ -121830,9 +121897,9 @@ Key Value List:
             try:
                 # 8+3+6+3+10+3+10+3+10+3+16+2 = 77 #
                 lineLen = 77
-                SysMgr.infoBufferPrint("\n[Memory Pressure (PSI)]")
-                SysMgr.infoBufferPrint(twoLine[:lineLen])
-                SysMgr.infoBufferPrint(
+                printFn("\n[Memory Pressure (PSI)]")
+                printFn(twoLine[:lineLen])
+                printFn(
                     "{0:>8} | {1:>6} | {2:>10} | {3:>10} | {4:>10} | {5:>16} |".format(
                         "Source",
                         "Type",
@@ -121842,7 +121909,7 @@ Key Value List:
                         "total(us)",
                     )
                 )
-                SysMgr.infoBufferPrint(twoLine[:lineLen])
+                printFn(twoLine[:lineLen])
 
                 for resource in ("memory", "io", "cpu"):
                     fpath = os.path.join(_PSI_PATH, resource)
@@ -121861,7 +121928,7 @@ Key Value List:
                             if "=" in token:
                                 k, v = token.split("=", 1)
                                 d[k] = v
-                        SysMgr.infoBufferPrint(
+                        printFn(
                             "{0:>8} | {1:>6} | {2:>10} | {3:>10} | {4:>10} | {5:>16} |".format(
                                 resource,
                                 ptype,
@@ -121872,7 +121939,7 @@ Key Value List:
                             )
                         )
 
-                SysMgr.infoBufferPrint(twoLine[:lineLen])
+                printFn(twoLine[:lineLen])
             except SystemExit:
                 sys.exit(0)
             except:
@@ -121903,20 +121970,18 @@ Key Value List:
                 if any(v != "-" for _, v in rows):
                     # 25+3+20+2 = 50 #
                     lineLen = 50
-                    SysMgr.infoBufferPrint("\n[LMK vmstat]")
-                    SysMgr.infoBufferPrint(twoLine[:lineLen])
-                    SysMgr.infoBufferPrint(
-                        "{0:<25} | {1:>20} |".format("Counter", "Value")
-                    )
-                    SysMgr.infoBufferPrint(twoLine[:lineLen])
+                    printFn("\n[LMK vmstat]")
+                    printFn(twoLine[:lineLen])
+                    printFn("{0:<25} | {1:>20} |".format("Counter", "Value"))
+                    printFn(twoLine[:lineLen])
                     for desc, val in rows:
-                        SysMgr.infoBufferPrint(
+                        printFn(
                             "{0:<25} | {1:>20} |".format(
                                 desc,
                                 convNum(val) if val != "-" else "-",
                             )
                         )
-                    SysMgr.infoBufferPrint(twoLine[:lineLen])
+                    printFn(twoLine[:lineLen])
         except SystemExit:
             sys.exit(0)
         except:
@@ -122002,7 +122067,7 @@ Key Value List:
         for name, val in sorted(windowData.items(), key=lambda x: long(x[0])):
             status = "%s [vis: %s, uid: %s]" % (
                 val["act"],
-                "O" if val["visible"] else "X",
+                "O" if val.get("visible") else "X",
                 val["uid"],
             )
             SysMgr.infoBufferPrint(
@@ -124902,29 +124967,9 @@ Key Value List:
 
                 nrWorker = " (proc:%s/task:%s)" % (procstr, taskstr)
 
-                if uid2pkg:
-
-                    def _repl(m):
-                        name = SysMgr.sysInstance.getUserName(m.group(1))
-                        return "uid_%s" % name if name else m.group(0)
-
-                    curdir = re.sub(r"uid_(\d+)", _repl, curdir)
-
-                if pid2comm:
-
-                    def _replPid(m):
-                        comm = SysMgr.getComm(m.group(1))
-                        return "pid_%s" % comm if comm else m.group(0)
-
-                    curdir = re.sub(r"pid_(\d+)", _replPid, curdir)
-
-                if pid2cmdline:
-
-                    def _replPidCmdline(m):
-                        cmdline = SysMgr.getCmdline(m.group(1))
-                        return "pid_%s" % cmdline if cmdline else m.group(0)
-
-                    curdir = re.sub(r"pid_(\d+)", _replPidCmdline, curdir)
+                curdir = SysMgr.convCgroupName(
+                    curdir, uid2pkg, pid2comm, pid2cmdline
+                )
 
                 if depth == 0:
                     curdir = convColor(curdir, "GREEN")
@@ -208155,18 +208200,8 @@ class TaskAnalyzer(object):
                 )
             )
 
-            oomKillCnt = 0
-            vmstatBuf = readFile("/proc/vmstat", verb=False)
-            if vmstatBuf:
-                for line in vmstatBuf.splitlines():
-                    if line.startswith("oom_kill "):
-                        parts = line.split()
-                        if len(parts) >= 2:
-                            try:
-                                oomKillCnt = long(parts[1])
-                            except:
-                                pass
-                        break
+            vmstat = SysMgr.getVmstat(retDict=True) or {}
+            oomKillCnt = vmstat.get("oom_kill", 0)
             oomKillDelta = (
                 oomKillCnt - prevOomKillCnt if prevOomKillCnt >= 0 else 0
             )
@@ -208440,17 +208475,9 @@ class TaskAnalyzer(object):
             swapTotal = memData.get("SwapTotal", 0) << 10
             swapFree = memData.get("SwapFree", 0) << 10
 
-            pswpin = 0
-            pswpout = 0
-            vmstatBuf = readFile("/proc/vmstat", verb=False)
-            if vmstatBuf:
-                for line in vmstatBuf.splitlines():
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        if parts[0] == "pswpin":
-                            pswpin = long(parts[1])
-                        elif parts[0] == "pswpout":
-                            pswpout = long(parts[1])
+            vmstat = SysMgr.getVmstat(retDict=True) or {}
+            pswpin = vmstat.get("pswpin", 0)
+            pswpout = vmstat.get("pswpout", 0)
 
             swapInRate = (
                 (pswpin - prevPswpin) / elapsed
@@ -217365,60 +217392,6 @@ class TaskAnalyzer(object):
             margin = 0
 
         return margin
-
-    @staticmethod
-    def drawStack(
-        statList,
-        inputFile=[],
-        xnames=[],
-        labels=[],
-        gname=None,
-        colors=[],
-        outFile=None,
-    ):
-        # pylint: disable=undefined-variable
-
-        if not inputFile and not statList:
-            SysMgr.printErr("no input for stack plot")
-            sys.exit(-1)
-
-        fileName, inputName, inputList = UtilMgr.getInputNames(inputFile)
-
-        TaskAnalyzer.initDrawEnv()
-
-        if inputFile:
-            SysMgr.printErr("not implemented yet")
-            sys.exit(-1)
-
-        if not statList:
-            SysMgr.printErr("no stat for stack plot")
-            sys.exit(-1)
-
-        _, ax = subplots()
-
-        if not gname:
-            gname = "Guider Stack Plot"
-
-        # draw title #
-        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-        suptitle(gname, fontsize=8)
-
-        random = SysMgr.getPkg("random")
-        if not colors:
-            colors = [
-                (random.random(), random.random(), random.random())
-                for _ in range(len(statList))
-            ]
-
-        try:
-            stackplot(xnames, *statList, labels=labels, colors=colors)
-        except SystemExit:
-            sys.exit(0)
-        except:
-            SysMgr.printErr("failed to draw stack plot", True)
-            sys.exit(-1)
-
-        return TaskAnalyzer.saveImage(fileName, "stack_plot", outFile=outFile)
 
     @staticmethod
     def getCpuCond():
@@ -228419,208 +228392,7 @@ function isAutoNamedPlot(name) {{
             )
 
     def printLMKInfo(self):
-        convNum = UtilMgr.convNum
-
-        # ── LMKD Config (Android userspace LMK daemon) ─────────────────────── #
-        if SysMgr.isAndroid:
-            try:
-                # reuse cache built by saveAndroidPropInfo; fall back to getprop #
-                propDict = SysMgr.lmkPropCache
-                if propDict is None:
-                    rawProps = SysMgr.executeCmdSync(["getprop"]) or ""
-                    if isinstance(rawProps, list):
-                        rawProps = "\n".join(rawProps)
-                    propDict = {}
-                    for _line in rawProps.splitlines():
-                        if "]: [" in _line:
-                            try:
-                                _k = _line.split("]: [")[0].lstrip("[")
-                                _v = _line.split("]: [")[1].rstrip("]")
-                                propDict[_k] = _v
-                            except SystemExit:
-                                sys.exit(0)
-                            except:
-                                pass
-
-                _LMK_PROPS = (
-                    ("Use PSI trigger", "ro.lmk.use_psi"),
-                    ("Use minfree levels", "ro.lmk.use_minfree_levels"),
-                    ("Adaptive LMK", "ro.lmk.enable_adaptive_lmk"),
-                    ("Kill heaviest task", "ro.lmk.kill_heaviest_task"),
-                    ("Enhanced batch kill", "ro.lmk.enhance_batch_kill"),
-                    ("Kill timeout (ms)", "ro.lmk.kill_timeout_ms"),
-                    ("PSI partial stall (ms)", "ro.lmk.psi_partial_stall_ms"),
-                    (
-                        "PSI complete stall (ms)",
-                        "ro.lmk.psi_complete_stall_ms",
-                    ),
-                    ("Vmpressure file min (kB)", "ro.lmk.vmpressure_file_min"),
-                    ("Minfree levels (kB:adj)", "sys.lmk.minfree_levels"),
-                    ("Report kills", "sys.lmk.reportkills"),
-                )
-
-                # 45+3+38+2 = 88 #
-                lineLen = 88
-                SysMgr.printPipe("\n[LMKD Config]\n%s" % twoLine[:lineLen])
-                SysMgr.printPipe(
-                    "{0:<45} | {1:<38} |\n{2:1}".format(
-                        "Property", "Value", twoLine[:lineLen]
-                    )
-                )
-
-                minfree_levels = ""
-                for desc, key in _LMK_PROPS:
-                    val = propDict.get(key, "") or "-"
-                    if key == "sys.lmk.minfree_levels":
-                        minfree_levels = val
-                    SysMgr.printPipe(
-                        "{0:<45} | {1:<38} |".format(desc, val[:38])
-                    )
-
-                # decode minfree_levels into a sub-table: kB → size + OOM adj category #
-                if minfree_levels and minfree_levels != "-":
-                    convSize = UtilMgr.convSize2Unit
-                    _ADJ_NAMES = {
-                        "0": "Foreground",
-                        "100": "Visible",
-                        "200": "Secondary server",
-                        "250": "Backup",
-                        "500": "Heavy weight",
-                        "600": "Home app",
-                        "700": "Previous app",
-                        "900": "Cached (empty)",
-                        "950": "Cached (empty+)",
-                    }
-                    # 14+3+10+3+8+3+45+2 = 88 (matches lineLen) #
-                    SysMgr.printPipe(oneLine[:lineLen])
-                    SysMgr.printPipe(
-                        "{0:>14} | {1:>10} | {2:>8} | {3:<45} |".format(
-                            "Threshold(kB)", "Size", "OOM Adj", "Category"
-                        )
-                    )
-                    SysMgr.printPipe(oneLine[:lineLen])
-                    for pair in minfree_levels.split(","):
-                        try:
-                            kb_s, adj_s = pair.strip().split(":")
-                            kb_s = kb_s.strip()
-                            adj_s = adj_s.strip()
-                            SysMgr.printPipe(
-                                "{0:>14} | {1:>10} | {2:>8} | {3:<45} |".format(
-                                    convNum(kb_s),
-                                    convSize(int(kb_s) << 10),
-                                    adj_s,
-                                    _ADJ_NAMES.get(adj_s, ""),
-                                )
-                            )
-                        except SystemExit:
-                            sys.exit(0)
-                        except:
-                            continue
-
-                SysMgr.printPipe(twoLine[:lineLen])
-            except SystemExit:
-                sys.exit(0)
-            except:
-                SysMgr.printErr("failed to get LMKD config", True)
-
-        # ── PSI snapshot (/proc/pressure/{memory,io,cpu}) ──────────────────── #
-        _PSI_PATH = "/proc/pressure"
-        if os.path.exists(_PSI_PATH):
-            try:
-                # 8+3+6+3+10+3+10+3+10+3+16+2 = 77 #
-                lineLen = 77
-                SysMgr.printPipe(
-                    "\n[Memory Pressure (PSI)]\n%s" % twoLine[:lineLen]
-                )
-                SysMgr.printPipe(
-                    "{0:>8} | {1:>6} | {2:>10} | {3:>10} | {4:>10} | {5:>16} |\n{6:1}".format(
-                        "Source",
-                        "Type",
-                        "avg10(%)",
-                        "avg60(%)",
-                        "avg300(%)",
-                        "total(us)",
-                        twoLine[:lineLen],
-                    )
-                )
-
-                for resource in ("memory", "io", "cpu"):
-                    fpath = os.path.join(_PSI_PATH, resource)
-                    data = SysMgr.readFile(fpath, verb=False)
-                    if not data:
-                        continue
-                    for _line in data.splitlines():
-                        parts = _line.split()
-                        if not parts:
-                            continue
-                        ptype = parts[0]
-                        if ptype not in ("some", "full"):
-                            continue
-                        d = {}
-                        for token in parts[1:]:
-                            if "=" in token:
-                                k, v = token.split("=", 1)
-                                d[k] = v
-                        SysMgr.printPipe(
-                            "{0:>8} | {1:>6} | {2:>10} | {3:>10} | {4:>10} | {5:>16} |".format(
-                                resource,
-                                ptype,
-                                d.get("avg10", "-"),
-                                d.get("avg60", "-"),
-                                d.get("avg300", "-"),
-                                convNum(d.get("total", "-")),
-                            )
-                        )
-
-                SysMgr.printPipe(twoLine[:lineLen])
-            except SystemExit:
-                sys.exit(0)
-            except:
-                SysMgr.printErr("failed to get PSI info", True)
-
-        # ── vmstat LMK-related counters ────────────────────────────────────── #
-        _VMSTAT_KEYS = (
-            ("OOM kills", "oom_kill"),
-            ("Swap-in (pages)", "pswpin"),
-            ("Swap-out (pages)", "pswpout"),
-            ("Major page faults", "pgmajfault"),
-            ("Minor page faults", "pgfault"),
-            ("Pages paged in", "pgpgin"),
-            ("Pages paged out", "pgpgout"),
-        )
-        try:
-            vmstat_raw = SysMgr.readFile("/proc/vmstat", verb=False)
-            if vmstat_raw:
-                vmstat = {}
-                for _line in vmstat_raw.splitlines():
-                    parts = _line.split()
-                    if len(parts) == 2:
-                        vmstat[parts[0]] = parts[1]
-
-                rows = [
-                    (desc, vmstat.get(key, "-")) for desc, key in _VMSTAT_KEYS
-                ]
-                if any(v != "-" for _, v in rows):
-                    # 25+3+20+2 = 50 #
-                    lineLen = 50
-                    SysMgr.printPipe("\n[LMK vmstat]\n%s" % twoLine[:lineLen])
-                    SysMgr.printPipe(
-                        "{0:<25} | {1:>20} |\n{2:1}".format(
-                            "Counter", "Value", twoLine[:lineLen]
-                        )
-                    )
-                    for desc, val in rows:
-                        SysMgr.printPipe(
-                            "{0:<25} | {1:>20} |".format(
-                                desc,
-                                convNum(val) if val != "-" else "-",
-                            )
-                        )
-                    SysMgr.printPipe(twoLine[:lineLen])
-        except SystemExit:
-            sys.exit(0)
-        except:
-            SysMgr.printErr("failed to get vmstat LMK info", True)
+        SysMgr.printLMKSections(SysMgr.printPipe)
 
         # ── Kill events (kernel LMK / lowmemory_kill trace) ────────────────── #
         if not self.lmkData:
@@ -239992,23 +239764,25 @@ function isAutoNamedPlot(name) {{
                         continue
 
                 # update subfiles #
+                dpath = None
                 for item in subfiles:
                     if item not in ConfigMgr.CGROUP_STAT:
                         continue
 
                     try:
-                        # convert name #
-                        dpath = dirpath
-                        if dpath in SysMgr.cgroupPathList:
-                            dpath = ""
-                        else:
-                            for cpath in SysMgr.cgroupPathList:
-                                dpath = UtilMgr.lstrip(dpath, cpath)
-                                if dpath != dirpath:
-                                    break
+                        # convert name once per directory #
+                        if dpath is None:
+                            dpath = dirpath
+                            if dpath in SysMgr.cgroupPathList:
+                                dpath = ""
+                            else:
+                                for cpath in SysMgr.cgroupPathList:
+                                    dpath = UtilMgr.lstrip(dpath, cpath)
+                                    if dpath != dirpath:
+                                        break
 
-                        if not dpath:
-                            dpath = "/"
+                            if not dpath:
+                                dpath = "/"
 
                         subfile = os.path.join(dirpath, item)
 
@@ -240077,7 +239851,7 @@ function isAutoNamedPlot(name) {{
             return
 
         # parse window info #
-        windowNum = None
+        lastNum = None
         self.windowData = {}
         pstr = r"Window #(?P<num>\d+) Window\{(?P<addr>\S+) (?P<uid>\S+) (?P<act>.*)}:"
         for l in windowinfo:
@@ -240093,8 +239867,11 @@ function isAutoNamedPlot(name) {{
                 lastNum = d.pop("num", None)
                 self.windowData[lastNum] = d
             elif l.startswith("isVisible="):
+                # skip if the window header was not parsed yet #
+                if lastNum not in self.windowData:
+                    continue
                 visible = UtilMgr.lstrip(l, "isVisible=")
-                self.windowData.get(lastNum, {})["visible"] = visible == "true"
+                self.windowData[lastNum]["visible"] = visible == "true"
             else:
                 continue
 
@@ -240193,10 +239970,10 @@ function isAutoNamedPlot(name) {{
 
                 curData = repr(SysMgr.readFile(path, size, tail)).strip("'")
                 if TaskAnalyzer.fileIntData[path]:
-                    lastData = sorted(
+                    lastData = max(
                         TaskAnalyzer.fileIntData[path].items(),
                         key=lambda e: float(e[0]),
-                    )[-1][1]
+                    )[1]
                     if lastData == curData:
                         continue
 
@@ -240208,10 +239985,13 @@ function isAutoNamedPlot(name) {{
             if SysMgr.processEnable:
                 pids = list(SysMgr.fixedProcList)
             else:
+                # convert tid to tgid without duplicates #
                 pids = []
+                pidSet = set()
                 for tid in SysMgr.fixedProcList:
-                    pid = SysMgr.getPpid(tid, "Tgid")
-                    if pid:
+                    pid = SysMgr.getTgid(tid)
+                    if pid and pid not in pidSet:
+                        pidSet.add(pid)
                         pids.append(pid)
         else:
             pids = SysMgr.getPidList()
@@ -241593,10 +241373,10 @@ function isAutoNamedPlot(name) {{
                     SysMgr.schedstatEnable = False
                 return
 
-            SCHED_POLICY = schedBuf[0].split()
-            self.procData[tid]["execTime"] = float(SCHED_POLICY[0])
-            self.procData[tid]["waitTime"] = float(SCHED_POLICY[1])
-            self.procData[tid]["nrSlice"] = float(SCHED_POLICY[2])
+            schedStat = schedBuf[0].split()
+            self.procData[tid]["execTime"] = float(schedStat[0])
+            self.procData[tid]["waitTime"] = float(schedStat[1])
+            self.procData[tid]["nrSlice"] = float(schedStat[2])
         except SystemExit:
             sys.exit(0)
         except:
@@ -245579,11 +245359,22 @@ function isAutoNamedPlot(name) {{
 
         SysMgr.addPrint(vmInfo + "]\n")
 
-        # ZRAM 1-line (mtop only) #
+        # ZRAM 1-line per device (mtop only) #
         try:
-            zstats = SysMgr.readZramStats("zram0", ["mm_stat"])
-            if zstats:
-                zramInfo = "%s [ZRAM > " % indent
+            zdevs = sorted(
+                [d for d in os.listdir("/sys/block") if d.startswith("zram")]
+            )
+            for zdev in zdevs:
+                zstats = SysMgr.readZramStats(zdev, ["mm_stat"])
+                if not zstats:
+                    continue
+
+                # show the device name only if there are several devices #
+                if len(zdevs) > 1:
+                    zramInfo = "%s [ZRAM(%s) > " % (indent, zdev)
+                else:
+                    zramInfo = "%s [ZRAM > " % indent
+
                 parts = []
                 if "orig_data_size" in zstats:
                     parts.append("orig: %s" % zstats["orig_data_size"])
@@ -245798,7 +245589,7 @@ function isAutoNamedPlot(name) {{
         for name, val in sorted(
             self.windowData.items(), key=lambda x: long(x[0])
         ):
-            if val["visible"]:
+            if val.get("visible"):
                 char = "O"
                 color = "GREEN"
             else:
@@ -247312,32 +247103,8 @@ function isAutoNamedPlot(name) {{
                     reportOom = "-"
                     oomStr = "%3s" % "-"
 
-            # convert uid to package name #
-            if uid2pkg:
-
-                def _repl(m):
-                    name = SysMgr.sysInstance.getUserName(m.group(1))
-                    return "uid_%s" % name if name else m.group(0)
-
-                grp = re.sub(r"uid_(\d+)", _repl, grp)
-
-            # convert pid to comm #
-            if pid2comm:
-
-                def _replPid(m):
-                    comm = SysMgr.getComm(m.group(1))
-                    return "pid_%s" % comm if comm else m.group(0)
-
-                grp = re.sub(r"pid_(\d+)", _replPid, grp)
-
-            # convert pid to cmdline #
-            if pid2cmdline:
-
-                def _replPidCmdline(m):
-                    cmdline = SysMgr.getCmdline(m.group(1))
-                    return "pid_%s" % cmdline if cmdline else m.group(0)
-
-                grp = re.sub(r"pid_(\d+)", _replPidCmdline, grp)
+            # convert uid and pid in the group name #
+            grp = SysMgr.convCgroupName(grp, uid2pkg, pid2comm, pid2cmdline)
 
             # add group name #
             pid = value.get("cgroup.procsList")
@@ -257467,9 +257234,7 @@ function isAutoNamedPlot(name) {{
                     TaskAnalyzer.dirLastData[path], SysMgr.magicStr
                 ).split("|")
             else:
-                lastData = sorted(data.items(), key=lambda e: float(e[0]))[-1][
-                    1
-                ]
+                lastData = max(data.items(), key=lambda e: float(e[0]))[1]
 
             self.reportData["file"][path] = {
                 "data": lastData,
