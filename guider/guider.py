@@ -7,7 +7,7 @@ __module__ = "guider"
 __credits__ = "Peace Lee"
 __license__ = "GPLv2"
 __version__ = "3.9.9"
-__revision__ = "261202"
+__revision__ = "261203"
 __maintainer__ = "Peace Lee"
 __email__ = "iipeace5@gmail.com"
 __repository__ = "https://github.com/iipeace/guider"
@@ -209683,6 +209683,13 @@ class TaskAnalyzer(object):
                         "failed to read system info from '%s'" % line, True
                     )
 
+            # close the system info block that has no following section #
+            if infoBuf is not None:
+                SysMgr.sysinfoBuffer = infoBuf
+                if applyOpt:
+                    SysMgr.applyLaunchOption()
+                infoBuf = None
+
             origFd = SysMgr.printFd
 
             SysMgr.printFd = MemoryFile(name="buf")
@@ -209774,7 +209781,8 @@ class TaskAnalyzer(object):
                             SysMgr.applyLaunchOption()
                         infoBuf = None
                         continue
-                    elif line[0] in ("=", " "):
+                    # an empty line from MemoryFile has no newline #
+                    elif line[:1] in ("=", " "):
                         continue
                     else:
                         if not line.endswith("\n"):
