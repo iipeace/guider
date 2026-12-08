@@ -7,7 +7,7 @@ __module__ = "guider"
 __credits__ = "Peace Lee"
 __license__ = "GPLv2"
 __version__ = "3.9.9"
-__revision__ = "261203"
+__revision__ = "261208"
 __maintainer__ = "Peace Lee"
 __email__ = "iipeace5@gmail.com"
 __repository__ = "https://github.com/iipeace/guider"
@@ -9446,9 +9446,24 @@ class UtilMgr(object):
         return "%.9f" % (sec * 1.0)
 
     @staticmethod
-    def convTime2Unit(sec):
+    def getPercentile(sortedList, per):
+        """Return the nearest-rank percentile of an ascending list"""
+        nrItem = len(sortedList)
+        if not nrItem:
+            return 0
+
+        rank = int(-(-per * nrItem // 100))  # ceil(per / 100 * n) #
+        return sortedList[max(0, min(nrItem - 1, rank - 1))]
+
+    @staticmethod
+    def convTime2Unit(sec, digits=0):
         sec = float(sec)
-        conv = UtilMgr.convNum
+
+        # digits > 0 keeps fractional digits for small latencies #
+        if digits > 0:
+            conv = lambda num: UtilMgr.convNum(num, True, digits)
+        else:
+            conv = UtilMgr.convNum
 
         try:
             if sec >= 1:
@@ -9567,7 +9582,7 @@ class UtilMgr(object):
         return ctime.strip()
 
     @staticmethod
-    def prepareForImageFile(logFile, itype="", outFile=None):
+    def prepareForImageFile(logFile, itype="", outFile=None, backup=True):
         if outFile:
             outputFile = outFile
         else:
@@ -9592,6 +9607,15 @@ class UtilMgr(object):
                 SysMgr.drawFormat,
             )
 
+        if backup:
+            UtilMgr.backupImageFile(outputFile)
+
+        return outputFile
+
+    @staticmethod
+    def backupImageFile(outputFile):
+        oldPath = "%s_old" % outputFile
+
         try:
             # rename any existing image file out of the way first #
             if os.path.isfile(outputFile):
@@ -9612,8 +9636,6 @@ class UtilMgr(object):
             SysMgr.printErr(
                 "failed to backup '%s' to '%s'" % (outputFile, oldPath), True
             )
-
-        return outputFile
 
     @staticmethod
     def convUnit2Time(data, isFloat=False, verb=True):
@@ -11414,6 +11436,30 @@ function reset_help() {
         except:
             SysMgr.printErr("failed to write a flame graph to %s" % path, True)
             sys.exit(-1)
+
+    @staticmethod
+    def getLinearSlope(xs, ys):
+        # least-squares slope of ys over xs, or None if it is undefined #
+        n = min(len(xs), len(ys))
+        if n < 2:
+            return None
+
+        # center x on the first value for numerical stability #
+        x0 = xs[0]
+        sx = sy = sxx = sxy = 0.0
+        for i in range(n):
+            x = xs[i] - x0
+            y = ys[i]
+            sx += x
+            sy += y
+            sxx += x * x
+            sxy += x * y
+
+        denom = n * sxx - sx * sx
+        if abs(denom) < 1e-9:
+            return None
+
+        return (n * sxy - sx * sy) / denom
 
     @staticmethod
     def getFileSizeStr(path, string=True):
@@ -15327,7 +15373,7 @@ class Timeline(object):
                 plist.append(color)
             return plist
 
-        def __init__(self):
+        def __init__(self, shuffle=True):
             self.WIDTH = 1500
             self.HEIGHT = 770
             self.TIME_AXIS_HEIGHT = 1
@@ -15495,7 +15541,8 @@ class Timeline(object):
 
             self.PALETTE = self._conv_palette(palette)
 
-            random = SysMgr.getPkg("random", False)
+            # keep the order fixed if the caller needs stable colors #
+            random = SysMgr.getPkg("random", False) if shuffle else None
             if random:
                 random.shuffle(self.PALETTE)
 
@@ -57526,8 +57573,18 @@ Commands:
         elif isinstance(flist, list) and len(flist) > 0:
             sys.argv = sys.argv[:2] + flist + sys.argv[3:]
 
+        # drawbug reads a bugrec zip or an extracted directory itself, the
+        # probe below only reads a report file and would print an open error
+        # for a directory although the dashboard is written fine #
+        if SysMgr.checkMode("drawbug") and os.path.isdir(sys.argv[2]):
+            initTime = 0
+        else:
+            initTime = TaskAnalyzer.getInitTime(
+                sys.argv[2], verb=False, check=True
+            )
+
         # thread draw mode #
-        if TaskAnalyzer.getInitTime(sys.argv[2], verb=False, check=True) > 0:
+        if initTime > 0:
             SysMgr.applyLaunchOption()
 
             if SysMgr.isFuncMode():
@@ -69489,6 +69546,8 @@ Commands:
                 "drawtime": ("Timeline", "Linux/MacOS/Windows"),
                 "drawviolin": ("Data", "Linux/MacOS/Windows"),
                 "drawscatter": ("Scatter", "Linux/MacOS/Windows"),
+                "drawlat": ("Latency", "Linux/MacOS/Windows"),
+                "drawbug": ("Bugrec", "Linux/MacOS/Windows"),
                 "drawvss": ("VSS", "Linux/MacOS/Windows"),
                 "drawvssavg": ("VSS", "Linux/MacOS/Windows"),
                 "drawconn": ("IPC Conn", "Linux/Android"),
@@ -70838,6 +70897,16 @@ Examples:
     - {2:1} except for PSI plots
         # {0:1} {1:1} {4:1} -q NOPSIPLOT
 
+    - {2:1} without the PSI threshold lines for CPU(10), memory(1) and I/O(5)
+        # {0:1} {1:1} {4:1} -q NOPSITHRESH
+
+    - {2:1} showing the top N changed tasks of drawdiff(default: 10)
+        # {0:1} {1:1} {4:1} -q TOPDIFF:5
+
+    - {2:1} with the plotted line data saved next to the image(JSON or CSV)
+        # {0:1} {1:1} {4:1} -q SAVEDATA
+        # {0:1} {1:1} {4:1} -q SAVEDATA:CSV
+
     - {2:1} with CPU plots excluding task blocking time
         # {0:1} {1:1} {4:1} -q NOPROCBLK
 
@@ -70941,14 +71010,14 @@ Examples:
     - {2:1} forcefully
         # {0:1} {1:1} {3:1} -f
 
-    - {2:1} using uptime for perf graph
+    - {2:1} using uptime for resource graph
         # {0:1} {1:1} {3:1} -q NOTIMEFORMAT
 
-    - {2:1} using datetime for perf graph
+    - {2:1} using datetime for resource graph
         # {0:1} {1:1} {3:1} -q DATETIME
         # {0:1} {1:1} {3:1} -q NODATETIME
 
-    - {2:1} with specific task life events for perf graph
+    - {2:1} with specific task life events for resource graph
         # {0:1} {1:1} {3:1} -q LIFEEVENT, LFONTSIZE:2
         # {0:1} {1:1} {3:1} -q LIFEEVENT, INEVENT:"*system*", INEVENT:"*cat*"
         # {0:1} {1:1} {3:1} -q LIFEEVENT, EXEVENT:"*arp*", EXEVENT:"*pkill*"
@@ -80465,6 +80534,157 @@ Examples:
 
                     helpStr += drawSubStr + drawExamStr + myStr
 
+                elif SysMgr.checkMode("drawlat"):
+                    helpStr = _getDesc(
+                        "Draw latency histogram and percentiles from event-level "
+                        "-J output of BPF/trace commands",
+                        t=5,
+                    )
+
+                    # the shared draw options and examples describe report
+                    # graphs, they do not apply to this command #
+                    myStr = """
+Input:
+    JSON Lines: one JSON object per line, made by the -J option of a command
+    that prints one event per line. The latency is taken from the first of
+    these that exists in the line.
+        1. -q YFIELD:<FIELD>   any numeric field (raw value, no unit scaling)
+        2. elapsed_s           seconds           (bpfsnoop, bpfsyscallsnoop,
+                                                  bpftcplat)
+        3. connect_lat_ms      milliseconds      (bpftcplat -q TRACKCONN)
+        4. timediff            seconds, "type":"exit" only   (strace)
+        5. elapsed             seconds, "context":"exit"|"complete" only (btrace)
+    The "time", "comm" and the syscall or function name ("syscall", "func",
+    "name" or "symbol") are used for grouping and filtering if they exist.
+
+    Event-level output only. Aggregated output such as bpfbinderlat,
+    bpfrunqtop, bpfblktop and bpfrestop has no latency per event and is
+    not supported.
+    strace prints a multi-line JSON with -J, which cannot be read. Use
+    "-J -Q" to print one object per line.
+
+Options:
+    -o  <DIR|FILE>              set output path
+    -F  [svg/png/pdf/ps/eps/html] set image format (default: svg)
+    -J                          print the statistics as JSON
+    -q  YFIELD:<FIELD>          use a custom field as the latency (raw, no unit scaling)
+    -q  COMMFILTER:<PAT>        use only events whose comm matches the pattern (fnmatch)
+    -q  NAMEFILTER:<PAT>        use only events whose name matches the pattern
+    -q  COLORBY:<FIELD>         group by field: comm (default) / name / proto /
+                                call_type / from_comm / to_comm
+    -q  LOGSCALE                use log scale on the event count axis
+    -q  NOPERCENTILE            hide the p50/p90/p99 lines and columns
+    -q  BUCKETS:<N>             number of histogram buckets (default 40, 5~200)
+    -q  TOPN:<N>                number of groups to show (default 10)
+    -q  SAVEDATA{{:CSV}}          save the plotted data next to the image (JSON or CSV)
+    -q  DPI:<NUM>               set image DPI
+    -q  RESOLUTION:<W*H>        set image size
+    -q  SYSFONT{{:PATH}}          use the system font or the font file
+
+Notes:
+    - Buckets are log-spaced if the range spans more than 2 orders of magnitude.
+    - A line is skipped, and counted in one warning per file, if its latency
+      is not a number, is NaN or infinite, or is negative. Zero is accepted.
+      A YFIELD value is raw, so only NaN, infinite and non-numeric ones are
+      skipped for it. Lines that are not JSON are ignored silently.
+    - Percentiles use the nearest-rank method.
+    - With -J, two JSON documents are printed: the statistics and a map of
+      the input file to the image path.
+
+Examples:
+    - Draw the latency histogram of syscalls
+        # {0:1} bpfsyscallsnoop read -J -o /tmp/sc.json -R 30
+        # {0:1} {1:1} /tmp/sc.json
+
+    - Draw the latency histogram of syscalls traced by strace
+        # {0:1} strace -I "/bin/ls /etc" -J -Q -o /tmp/st.json
+        # {0:1} {1:1} /tmp/st.json
+
+    - Draw the connection latency of TCP
+        # {0:1} bpftcplat -q TRACKCONN -J -o /tmp/tcp.json -R 30
+        # {0:1} {1:1} /tmp/tcp.json
+
+    - Group by syscall name and use 60 buckets
+        # {0:1} {1:1} /tmp/sc.json -q COLORBY:name,BUCKETS:60
+
+    - Filter by process name and use log scale on the count axis
+        # {0:1} {1:1} /tmp/sc.json -q COMMFILTER:myapp,LOGSCALE
+
+    - Use a custom field as the latency
+        # {0:1} {1:1} /tmp/data.json -q YFIELD:rqTotalNs
+
+    - Draw an interactive HTML graph and save the data
+        # {0:1} {1:1} /tmp/sc.json -F html -q SAVEDATA
+
+    - Print the statistics as JSON
+        # {0:1} {1:1} /tmp/sc.json -J
+                    """.format(
+                        cmd,
+                        mode,
+                    )
+
+                    helpStr += myStr
+
+                elif SysMgr.checkMode("drawbug"):
+                    helpStr = _getDesc(
+                        "Build a single self-contained HTML dashboard from a "
+                        "bugrec result (zip file or extracted directory)",
+                        t=5,
+                    )
+
+                    myStr = """
+Sections:
+    A verdict banner on top (red: serious log events or crash/ANR files,
+    amber: not verified or informational only, green: checked, nothing
+    serious), then Summary, Top graph (perf_*.out drawn by the draw command),
+    Screen (screenshots and screen info), Video (player), Crashes & ANRs
+    (the files of the bundle's event/ directory, parsed), Crash/ANR flame graph,
+    Log (error lines),
+    Log summary (andtop -I), Properties, Settings, Packages, Collected state
+    (andcmd results), Other files. A section is omitted if the bundle has
+    no related file.
+
+Options:
+    -o  <DIR|FILE>              set the output path (default: next to the input)
+    -q  MAXLOGLINES:<N>         number of error / critical log lines to show (default 300)
+    -q  MAXFILELINES:<N>        number of lines to show for each text file (default 20000)
+    -q  MAXIMGSIZE:<SIZE>       max size of an embedded image (default 4M)
+    -q  MAXVIDEOSIZE:<SIZE>     max size of a video to copy (default 1G, not an embed limit)
+    -q  MAXLOGSIZE:<SIZE>       max size of the log to analyze (default 256M)
+    -q  MAXTEXTSIZE:<SIZE>      max size to read from each text file (default 32M)
+    -q  FULLPKGINFO             show the whole packageinfo.txt, not only a summary
+    -q  MAXEVENTFILES:<N>       number of crash/ANR files to parse (default 50)
+    -q  MAXEVENTLINES:<N>       lines shown for each crash/ANR file (default 500)
+    -q  JSONREPORT              print the summary as one JSON document on stdout
+                                  (verdict, device, log, events, ...), even with -o
+    -q  NOANDTOP                skip the andtop -I log summary
+    -q  ANDTOPTIMEOUT:<SEC>     timeout for the andtop -I log summary (default 120)
+    -q  BUGSUBTIMEOUT:<SEC>     timeout for drawing each top graph (default 180)
+
+Notes:
+    - The page has no external reference, so it can be viewed offline.
+    - A video is never embedded; it is copied into <output name>_video/ next
+      to the page and played from there, so move both together.
+    - The log is read line by line and is never embedded as a whole.
+    - Every text from the bundle is HTML-escaped, and member names that are
+      absolute, contain '..' or are symlinks are skipped.
+
+Examples:
+    - Make a dashboard from a bugrec zip file
+        # {0:1} {1:1} guider_bugrec_xxx.zip
+
+    - Make a dashboard from an extracted directory into /tmp
+        # {0:1} {1:1} guider_bugrec_xxx -o /tmp
+
+    - Show more error lines and the whole package info
+        # {0:1} {1:1} guider_bugrec_xxx.zip -q MAXLOGLINES:2000,FULLPKGINFO
+                    """.format(
+                        cmd,
+                        mode,
+                    )
+
+                    helpStr += myStr
+
                 elif SysMgr.checkMode("drawscatter"):
                     helpStr = _getDesc(
                         "Draw scatter plot from BPF/trace command -J output "
@@ -80488,6 +80708,10 @@ Options:
     -q  NAMEFILTER:<PAT>        show only events whose name matches pattern
     -q  COLORBY:<FIELD>         color dots by field: comm (default) / name / proto / call_type
     -q  YFIELD:<FIELD>          use custom field as Y axis (raw, no unit scaling)
+
+Notes:
+    - A line is skipped, and counted in one warning per file, if its value
+      is not a number or is NaN or infinite. A negative value is kept.
 
 Examples:
     - Draw elapsed time scatter plot from bpfsyscallsnoop JSON output
@@ -80693,6 +80917,13 @@ Examples:
     - {2:1} with reversed stack
         # {0:1} {1:1} {3:1} -q REVERSESTACK
 
+    - {2:1} without frames narrower than 0.01% of all samples
+        # {0:1} {1:1} {3:1} -q MINWIDTH:0.01
+
+    - {2:1} from collapsed stacks ('root;caller;leaf COUNT' per line)
+        # {0:1} {1:1} stacks.folded
+        # {0:1} {1:1} stacks.folded.gz
+
     - Print a flame graph structure in JSON format
         # {0:1} {1:1} {3:1} -q JSONREPORT, SKIPSVG
         # {0:1} {1:1} {3:1} -q JSONREPORT, SAVEJSON, SKIPSVG -J -Q
@@ -80763,6 +80994,9 @@ Examples:
 
     - {2:1} between two files in reversed order
         # {0:1} {1:1} guider1.sample guider2.sample -q REVERSEFILE
+
+    - {2:1} showing only stacks changed by 1% or more of all samples
+        # {0:1} {1:1} guider1.sample guider2.sample -q MINDIFF:1
                         """
                         ).format(
                             cmd,
@@ -180606,8 +180840,20 @@ typedef struct {
         return value
 
     @staticmethod
-    def makeSvgString(callTree, callCnt):
-        palette = Timeline.Config().PALETTE
+    def makeSvgString(callTree, callCnt, minWidth=0):
+        # use the unshuffled palette so that colors are stable across runs #
+        palette = Timeline.Config(shuffle=False).PALETTE
+        nrPalette = len(palette)
+        zlib = SysMgr.getPkg("zlib", False)
+        hiddenCnt = [0]
+
+        def _getColor(name):
+            # same name always gets the same color #
+            if zlib:
+                idx = zlib.crc32(name.encode("utf-8")) & 0xFFFFFFFF
+            else:
+                idx = sum([ord(c) for c in name])
+            return palette[idx % nrPalette]
 
         def _iterNode(
             array,
@@ -180628,6 +180874,11 @@ typedef struct {
                     per = (cnt / float(totalCnt)) * 100
                 else:
                     per = 0
+
+                # skip tiny frames with their subtrees #
+                if minWidth and per < minWidth:
+                    hiddenCnt[0] += 1
+                    continue
 
                 # detect diff type from current node or inherit from parent #
                 currentDiffType = diffType
@@ -180684,7 +180935,7 @@ typedef struct {
                         color = "rgba(0,100,0,%.2f)" % opacity
                     displayName = name
                 else:
-                    color = palette[len(array) % len(palette)]
+                    color = _getColor(node)
                     displayName = name
 
                 tagStr += "%s<title>%s (%s samples, %.1f%%)</title>\n" % (
@@ -180710,6 +180961,13 @@ typedef struct {
 
         tagList = []
         _iterNode(tagList, callTree, callCnt)
+
+        if hiddenCnt[0]:
+            SysMgr.printInfo(
+                "hid %s frames narrower than MINWIDTH:%s%% with their children"
+                % (UtilMgr.convNum(hiddenCnt[0]), minWidth)
+            )
+
         return "\n".join(tagList)
 
     @staticmethod
@@ -180806,6 +181064,16 @@ typedef struct {
             "LTSAMPLEPER", False, 0, False, False, True
         )
         showFiltered = "SHOWFILTERED" in SysMgr.environList
+
+        # get minimum width(%) of frames to draw (0 = draw all) #
+        minWidth = UtilMgr.getEnvironNum(
+            "MINWIDTH", False, 0, False, False, True
+        )
+
+        # get minimum difference(%) to be marked as changed (0 = all) #
+        minDiff = UtilMgr.getEnvironNum(
+            "MINDIFF", False, 0, False, False, True
+        )
 
         addProcComm = "ADDPROCCOMM" in SysMgr.environList
         addThreadComm = "ADDTHREADCOMM" in SysMgr.environList
@@ -181141,9 +181409,34 @@ typedef struct {
 
             totalDiffCnt = 0
 
+            # get the minimum count to be treated as a real change #
+            minDiffCnt = 0
+            if minDiff:
+                baseCnt = max(
+                    long(sum(list(orig.values())) * scaleVal),
+                    sum(list(new.values())),
+                )
+                minDiffCnt = baseCnt * minDiff / 100.0
+
+            # stacks whose change is too small are handled as common #
+            smallSet = set()
+            if minDiffCnt:
+                for stack in set(list(orig.keys()) + list(new.keys())):
+                    gap = abs(
+                        long(orig.get(stack, 0) * scaleVal) - new.get(stack, 0)
+                    )
+                    if 0 < gap < minDiffCnt:
+                        smallSet.add(stack)
+
             # Process orig stacks
             for stack, cnt in orig.items():
                 cnt = long(cnt * scaleVal)
+
+                if stack in smallSet:
+                    callList[stack + " <- *** COMMON ***"] = max(
+                        cnt, new.get(stack, 0)
+                    )
+                    continue
 
                 commonCnt = min(cnt, new.get(stack, 0))
                 if commonCnt:
@@ -181157,6 +181450,10 @@ typedef struct {
 
             # Process new stacks for increases
             for stack, cnt in new.items():
+                if stack in smallSet:
+                    callList.setdefault(stack + " <- *** COMMON ***", cnt)
+                    continue
+
                 origCnt = long(orig.get(stack, 0) * scaleVal)
 
                 # add diff part (increase: new > orig) #
@@ -181166,7 +181463,13 @@ typedef struct {
                     callList[stack + " <- *** DIFF_INC ***"] = diffCnt
 
             if not callList or totalDiffCnt == 0:
-                SysMgr.printErr("no difference between files")
+                if minDiff:
+                    SysMgr.printErr(
+                        "no difference over MINDIFF:%s%% between files"
+                        % minDiff
+                    )
+                else:
+                    SysMgr.printErr("no difference between files")
                 sys.exit(0)
 
             totalCommonCnt = 0
@@ -181580,7 +181883,7 @@ typedef struct {
             return
 
         try:
-            svgStr = Debugger.makeSvgString(callTree, callCnt)
+            svgStr = Debugger.makeSvgString(callTree, callCnt, minWidth)
         except SystemExit:
             sys.exit(0)
         except:
@@ -181710,7 +182013,85 @@ typedef struct {
         return tree, totals, maxLevel
 
     @staticmethod
+    def getFoldedStatsFile(logFile):
+        """
+        Load collapsed stacks such as 'root;caller;leaf 12' (root first).
+        Return a dict of 'leaf <- caller <- root' stacks, or None if
+        the file is not in the collapsed format.
+        """
+
+        try:
+            fd = UtilMgr.getTextLines(logFile, retfd=True)
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return None
+
+        samples = {}
+        nrFolded = 0
+
+        try:
+            for line in fd:
+                line = UtilMgr.safeDecode(line)
+                if not isinstance(line, str):
+                    return None
+
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+
+                # check the format of guider reports #
+                if " | " in line or line.startswith(
+                    ("[Top ", "[Trace ", "[Fperf ", "[Call ", "[System ")
+                ):
+                    return None
+
+                try:
+                    stack, cnt = line.rsplit(" ", 1)
+                    cnt = long(cnt)
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    return None
+
+                frames = [f for f in stack.strip().split(";") if f]
+                if not frames or cnt <= 0:
+                    return None
+
+                if len(frames) > 1:
+                    nrFolded += 1
+
+                frames.reverse()
+                stack = " <- ".join(frames)
+                samples[stack] = samples.get(stack, 0) + cnt
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return None
+        finally:
+            try:
+                fd.close()
+            except:
+                pass
+
+        # at least one real stack is needed to avoid misdetection #
+        if not nrFolded:
+            return None
+
+        return samples
+
+    @staticmethod
     def getCallStatsFile(logFile, verb=False):
+        # collapsed stacks #
+        folded = Debugger.getFoldedStatsFile(logFile)
+        if folded:
+            if verb:
+                SysMgr.printStat(
+                    "loaded %s collapsed stacks from '%s'"
+                    % (UtilMgr.convNum(len(folded)), logFile)
+                )
+            return folded, None
+
         try:
             fd = UtilMgr.getTextLines(logFile, verb=verb, retfd=True)
         except SystemExit:
@@ -204871,6 +205252,9 @@ class TaskAnalyzer(object):
     procTreeData = {}
     procPrioData = {}
     procTempData = {}
+    procWarnKind = set()
+    # the ranking of drawdiff, kept for the one JSON document of -J #
+    diffRankResult = None
     dbusData = {"totalCnt": 0, "totalErr": 0}
     dbgObj = None
     tmpObj = None
@@ -207566,6 +207950,10 @@ class TaskAnalyzer(object):
                         drawFunc = TaskAnalyzer.drawViolin
                     elif SysMgr.checkMode("drawscatter", True):
                         drawFunc = TaskAnalyzer.drawScatter
+                    elif SysMgr.checkMode("drawlat", True):
+                        drawFunc = TaskAnalyzer.drawLat
+                    elif SysMgr.checkMode("drawbug", True):
+                        drawFunc = TaskAnalyzer.drawBug
                     elif SysMgr.checkMode("drawhist", True):
                         drawFunc = TaskAnalyzer.drawHist
                     else:
@@ -207600,6 +207988,9 @@ class TaskAnalyzer(object):
                             )
 
                     if SysMgr.jsonEnable:
+                        # drawdiff keeps its ranking next to the graphs #
+                        if TaskAnalyzer.diffRankResult is not None:
+                            resDict["diffRank"] = TaskAnalyzer.diffRankResult
                         SysMgr.printPipe(
                             UtilMgr.convDict2Str(resDict, gpretty=True)
                         )
@@ -209641,6 +210032,14 @@ class TaskAnalyzer(object):
             for idx, item in enumerate(SysMgr.procBuffer):
                 if item.lstrip("\n ").startswith("[Top Info]"):
                     break
+            else:
+                # the last block is used as is, same as before #
+                if SysMgr.procBuffer:
+                    SysMgr.printWarn(
+                        "failed to find '[Top Info]' in '%s' "
+                        "for TOPSUM" % logFile,
+                        True,
+                    )
             metaData = SysMgr.procBuffer[:idx]
             SysMgr.procBuffer = SysMgr.procBuffer[idx:]
 
@@ -209722,6 +210121,15 @@ class TaskAnalyzer(object):
         lifeEvent = "LIFEEVENT" in SysMgr.environList
         nolifestat = "LIFESTAT" not in SysMgr.environList
         cleanChar = "CLEANCHAR" in SysMgr.environList
+
+        # sections that are parsed only when the graph layout (-L) asks for
+        # them, so the parsing of the other sections never changes #
+        isPmuLayout = TaskAnalyzer.hasLayoutTarget("HWPMU")
+        isGpuMemLayout = TaskAnalyzer.hasLayoutTarget("GPUMEM")
+        pmuRows = {}
+        pmuLast = None
+        gmRows = {}
+        gmLast = None
 
         convSize = UtilMgr.convUnit2Size
 
@@ -210513,6 +210921,68 @@ class TaskAnalyzer(object):
                         mpath[gname] = intervalList
                     intervalList = None
 
+            # [Top PMU Info] printed by printPMUInterval(), one row per event:
+            #   "{name:>10} | {min/avg/max/tot:^30} |" + "{val:>6} " * nrInt
+            # a long row is continued on the next line as
+            #   <blanks> + "| " + more values #
+            elif context == "PMU" and isPmuLayout:
+                if line.startswith("[Top "):
+                    pmuLast = None
+                elif slen == 3:
+                    pmuLast = sline[0].strip()
+                    if pmuLast in ("", "STAT"):
+                        pmuLast = None
+                    else:
+                        pmuRows[pmuLast] = sline[2].split()
+                elif slen == 2:
+                    if pmuLast:
+                        pmuRows[pmuLast] += sline[1].split()
+                elif slen > 3:
+                    pmuLast = None
+                    TaskAnalyzer.warnProcLine("PMU row", line)
+                else:
+                    pmuLast = None
+
+            # [Top GPUMEM Info] printed by printGpuMemInterval(), one row per
+            # task:
+            #   "{comm:>cl} ({pid:>pd}/{ppid:>pd}/{nr:>4}/{pri:>4})| {max:>5} |"
+            #   + "{val:>6} " * nrInt  ("-" if the task has no value)
+            # a long row is continued on the next line as
+            #   <blanks> + "| " + more values #
+            elif context == "GPUMEM" and isGpuMemLayout:
+                if line.startswith("[Top "):
+                    gmLast = None
+                elif slen == 3:
+                    gmLast = None
+                    m = re.match(r"\s*(?P<comm>.+?)\(\s*(?P<pid>[0-9]+)", line)
+                    if not m:
+                        continue
+
+                    d = m.groupdict()
+                    comm = d["comm"].strip()[:commLen]
+
+                    if SysMgr.filterGroup and not TaskAnalyzer.checkFilter(
+                        comm, d["pid"]
+                    ):
+                        continue
+
+                    gmLast = "%s(%s)" % (comm, d["pid"])
+                    gmRows[gmLast] = {
+                        "pid": d["pid"],
+                        "max": sline[1].strip(),
+                        "tokens": sline[2].split(),
+                    }
+                elif slen == 2:
+                    if gmLast:
+                        gmRows[gmLast]["tokens"] += sline[1].split()
+                elif slen > 3:
+                    gmLast = None
+                    TaskAnalyzer.warnProcLine("GPUMEM row", line)
+                else:
+                    gmLast = None
+
+        nrIntervals = len(timeline)
+
         try:
             for evt in eventData:
                 ltime, utime, dtime, event = evt
@@ -210707,7 +211177,7 @@ class TaskAnalyzer(object):
                 mdUsage = TaskAnalyzer.printMemDumpInterval(True)[0]
 
         graphStats = {
-            "graphTitle": "Guider Perf Graph",
+            "graphTitle": "Guider Resource Graph",
             "blkProcUsage": blkProcUsage,
             "blkRead": blkRead[imin:imax],
             "blkWait": blkWait[imin:imax],
@@ -210745,6 +211215,14 @@ class TaskAnalyzer(object):
             "totalRam": totalRam,
             "totalSwap": totalSwap,
         }
+
+        # nothing is added unless the layout asks for the sections #
+        if isPmuLayout or isGpuMemLayout:
+            graphStats.update(
+                TaskAnalyzer.getExtraStats(
+                    pmuRows, gmRows, nrIntervals, imin, imax
+                )
+            )
 
         return graphStats, chartStats
 
@@ -211812,6 +212290,46 @@ class TaskAnalyzer(object):
             res.set_zorder(1)
 
     @staticmethod
+    def fitLegendsInFigure(fig, margin=0.005, minRatio=0.3):
+        """
+        shrink the width of every axes whose legend, which is anchored
+        outside of the axes, runs over the right edge of the figure.
+        nothing is changed for a legend that already fits. it must be
+        called after all the drawing is done because the axes position is
+        reset while drawing.
+        """
+        try:
+            renderer = fig.canvas.get_renderer()
+            figRight = fig.bbox.x1
+            figWidth = float(fig.bbox.width)
+
+            for ax in fig.axes:
+                legend = ax.get_legend()
+                if not legend:
+                    continue
+
+                legRight = legend.get_window_extent(renderer).x1
+                if legRight <= figRight:
+                    continue
+
+                overflow = (legRight - figRight) / figWidth + margin
+
+                pos = ax.get_position()
+
+                # the legend moves left along with the right edge of the
+                # axes, and its anchor sits at 1.05 of the axes width #
+                newWidth = pos.width - overflow / 1.05
+
+                # keep a usable plot even if the legend is huge #
+                newWidth = max(newWidth, minRatio * pos.width)
+
+                ax.set_position([pos.x0, pos.y0, newWidth, pos.height])
+        except SystemExit:
+            sys.exit(0)
+        except:
+            pass
+
+    @staticmethod
     def getProcThrInfo(pid, tid, tcomm):
         pcomm = SysMgr.commCache.get(pid, "?")
         pinfo = "%s(%s)" % (pcomm, pid)
@@ -212364,6 +212882,71 @@ class TaskAnalyzer(object):
             SysMgr.printErr("failed to inject AI analysis", True)
             return False
 
+    @staticmethod
+    def printDiffRank(rows):
+        # print the tasks whose averages changed most between two reports #
+        topN = UtilMgr.getEnvironNum("TOPDIFF", False, 10, False, True)
+        if topN < 1:
+            return
+
+        for row in rows:
+            row["delta"] = row["new"] - row["old"]
+            if row["old"]:
+                row["pct"] = row["delta"] / abs(row["old"]) * 100
+            else:
+                row["pct"] = None
+
+        ranked = [r for r in rows if r["delta"]]
+        ranked.sort(key=lambda r: abs(r["delta"]), reverse=True)
+
+        # rank each item separately because units are different #
+        items = []
+        for row in ranked:
+            if row["item"] not in items:
+                items.append(row["item"])
+
+        result = {}
+        for item in items:
+            result[item] = [r for r in ranked if r["item"] == item][:topN]
+
+        if SysMgr.jsonEnable:
+            # the caller adds it to the one result document of -J, a
+            # second document would break a reader of the whole output #
+            TaskAnalyzer.diffRankResult = result
+            return
+
+        for item in items:
+            SysMgr.printPipe(
+                "\n[Top Diff %s] (averages, new - old)\n%s" % (item, "=" * 80)
+            )
+            # rows of several pairs carry their own pair label #
+            hasPair = any("pair" in r for r in result[item])
+            SysMgr.printPipe(
+                "%-40s %12s %12s %12s %9s%s"
+                % (
+                    "Name",
+                    "Old",
+                    "New",
+                    "Delta",
+                    "%",
+                    "  Pair" if hasPair else "",
+                )
+            )
+            for row in result[item]:
+                pct = "-" if row["pct"] is None else "%+.1f" % row["pct"]
+                SysMgr.printPipe(
+                    "%-40s %12.1f %12.1f %+12.1f %9s%s"
+                    % (
+                        row["name"][:40],
+                        row["old"],
+                        row["new"],
+                        row["delta"],
+                        pct,
+                        ("  %s" % row["pair"]) if hasPair else "",
+                    )
+                )
+            SysMgr.printPipe("=" * 80)
+
     def drawStats(
         self,
         flist=[],
@@ -212431,12 +213014,62 @@ class TaskAnalyzer(object):
             prevFname = ""
 
             concatenated = "CONCATENATE" in SysMgr.environList
+            diffRank = []
+            commonLen = 0
+
+            # all the diff groups are drawn on one figure, so with more than
+            # two files every pair must be cut to the same length. the stats
+            # are parsed once here and the pairs are compared afterwards #
+            parsedStats = {}
+            failedStats = set()
+            if diff and len(targets) > 2:
+                for lfile in targets:
+                    try:
+                        gstats, _ = TaskAnalyzer.getStatsFile(
+                            lfile, onlyStart=concatenated, applyOpt=applyOpt
+                        )
+                        if gstats:
+                            parsedStats[lfile] = gstats
+                        else:
+                            failedStats.add(lfile)
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        failedStats.add(lfile)
+
+                lenList = [
+                    (lfile, len(parsedStats[lfile].get("timeline", [])))
+                    for lfile in targets
+                    if lfile in parsedStats
+                ]
+                if len(lenList) > 2:
+                    commonLen = min(l for _, l in lenList)
+                    if len(set(l for _, l in lenList)) > 1:
+                        SysMgr.printWarn(
+                            "%s input files have different sample counts (%s), "
+                            "so only the first %s of each are compared"
+                            % (
+                                len(lenList),
+                                ", ".join(
+                                    "%s(%s)" % (f, l) for f, l in lenList
+                                ),
+                                commonLen,
+                            ),
+                            True,
+                        )
 
             for fidx, lfile in enumerate(targets):
+                # it was already tried and reported in the first pass #
+                if lfile in failedStats:
+                    continue
+
                 try:
-                    gstats, _ = TaskAnalyzer.getStatsFile(
-                        lfile, onlyStart=concatenated, applyOpt=applyOpt
-                    )
+                    if lfile in parsedStats:
+                        gstats = parsedStats[lfile]
+                    else:
+                        gstats, _ = TaskAnalyzer.getStatsFile(
+                            lfile, onlyStart=concatenated, applyOpt=applyOpt
+                        )
                     if not gstats:
                         continue
                 except SystemExit:
@@ -212454,6 +213087,21 @@ class TaskAnalyzer(object):
                         len(prevStats.get("timeline", [])),
                         len(gstats.get("timeline", [])),
                     )
+
+                    if commonLen:
+                        # the same length for every pair #
+                        statLen = commonLen
+                    else:
+                        # samples are matched by index, not by time #
+                        prevLen = len(prevStats.get("timeline", []))
+                        curLen = len(gstats.get("timeline", []))
+                        if prevLen != curLen:
+                            SysMgr.printWarn(
+                                "%s(%s) and %s(%s) have different sample "
+                                "counts, so only the first %s are compared"
+                                % (prevFname, prevLen, lfile, curLen, statLen),
+                                True,
+                            )
 
                     groupName = "DiffGroup%s" % fidx
                     diffName = "%s-%s" % (lfile, prevFname)
@@ -212492,6 +213140,35 @@ class TaskAnalyzer(object):
 
                         prevMerged = _getMergedStats(prevStats, atype)
                         curMerged = _getMergedStats(gstats, atype)
+
+                        # keep the averages of both sides for the summary #
+                        for comm in set(prevMerged) | set(curMerged):
+                            oldVals = prevMerged.get(comm, [])
+                            newVals = curMerged.get(comm, [])
+                            rankRow = {
+                                "group": groupName,
+                                "item": "%s.%s" % (n, atype or "usage"),
+                                "name": comm,
+                                "old": (
+                                    float(sum(oldVals)) / len(oldVals)
+                                    if oldVals
+                                    else 0.0
+                                ),
+                                "new": (
+                                    float(sum(newVals)) / len(newVals)
+                                    if newVals
+                                    else 0.0
+                                ),
+                            }
+
+                            # tell the rows of each pair apart #
+                            if len(targets) > 2:
+                                rankRow["pair"] = "%s -> %s" % (
+                                    os.path.basename(prevFname),
+                                    os.path.basename(lfile),
+                                )
+
+                            diffRank.append(rankRow)
 
                         if atype == "rssUsage":
                             maxName = "maxRss"
@@ -212632,6 +213309,9 @@ class TaskAnalyzer(object):
                         graphStats[key] = val
                     else:
                         graphStats["%s:%s" % (fname, key)] = val
+
+            if diff and diffRank:
+                TaskAnalyzer.printDiffRank(diffRank)
 
             if concatenated:
                 if not SysMgr.intervalEnable:
@@ -213344,6 +214024,8 @@ class TaskAnalyzer(object):
         _drawEvent=None,
         _drawEventLane=None,
         logEvents=None,
+        _drawPmu=None,
+        _drawGpuMem=None,
     ):
         pos = 0
         total = 0
@@ -213430,6 +214112,10 @@ class TaskAnalyzer(object):
                         _drawPsi(graphStats, xtype, pos, size)
                 elif targetc == "PRIO" or targetc.startswith("P"):
                     _drawPrio(graphStats, xtype, pos, size)
+                elif targetc == "HWPMU" and _drawPmu:
+                    _drawPmu(graphStats, xtype, pos, size)
+                elif targetc == "GPUMEM" and _drawGpuMem:
+                    _drawGpuMem(graphStats, xtype, pos, size)
                 else:
                     SysMgr.printErr(
                         "failed to draw graph "
@@ -215619,6 +216305,11 @@ class TaskAnalyzer(object):
                 "io": "cyan",
             }
 
+            # pressure levels in % for which the system is regarded as
+            # stalled, keyed by resource name #
+            psiThreshMap = {"cpu": 10, "mem": 1, "io": 5}
+            psiThreshColor = {}
+
             # draw PSI stats #
             psiStats = graphStats.get("psiUsage", {})
             for psiRes, psiStat in sorted(psiStats.items()):
@@ -215660,6 +216351,9 @@ class TaskAnalyzer(object):
                     )
                     color = line[0].get_color()
 
+                    if pattr == "some":
+                        psiThreshColor[psiRes] = color
+
                     if hasLabel and maxUsage > 0:
                         text(
                             timeline[maxIdx],
@@ -215681,6 +216375,38 @@ class TaskAnalyzer(object):
 
             TaskAnalyzer.drawYticks(ax, ymax, margin=True)
 
+            # draw threshold lines after the y range is fixed so that they
+            # never change the scale, and skip the ones out of the range #
+            if "NOPSITHRESH" not in SysMgr.environList and timeline:
+                try:
+                    ytop = ax.get_ylim()[1]
+                    for psiRes, thresh in sorted(psiThreshMap.items()):
+                        if psiRes not in psiThreshColor or thresh > ytop:
+                            continue
+
+                        tcolor = psiThreshColor[psiRes]
+                        axhline(
+                            y=thresh,
+                            linewidth=0.5,
+                            linestyle="--",
+                            color=tcolor,
+                            alpha=0.5,
+                        )
+                        if hasLabel:
+                            text(
+                                timeline[0],
+                                thresh,
+                                "%s %d%%" % (psiRes.upper(), thresh),
+                                fontsize=self.lfsize,
+                                color=tcolor,
+                                alpha=0.7,
+                                va="bottom",
+                            )
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    SysMgr.printWarn("failed to draw PSI threshold", True)
+
             xticks(fontsize=self.xfsize)
             if len(timeline) > 1:
                 xlim([timeline[0], timeline[-1]])
@@ -215695,6 +216421,186 @@ class TaskAnalyzer(object):
             _drawSystemdAndBottom(
                 graphStats, timeline, ax, xtype, nrTask, effectProcList
             )
+
+        def _drawExtra(graphStats, xtype, pos, size, name, plotFunc):
+            # common frame of the opt-in panels (-L hwpmu, -L gpumem) #
+            ax = subplot2grid((6, 1), (pos, 0), rowspan=size, colspan=1)
+            ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+            suptitle(graphStats["graphTitle"], fontsize=8)
+
+            labelList = []
+            hasLabel = "NOLABEL" not in SysMgr.environList
+
+            timeline = _getMinTimeline(graphStats)
+            lent = len(timeline)
+            ymax = 0
+
+            for key, val in graphStats.items():
+                if not key.endswith("timeline"):
+                    continue
+
+                fname, prefix = _splitGraphKey(key)
+
+                ymax = max(
+                    ymax,
+                    plotFunc(
+                        graphStats,
+                        fname,
+                        prefix,
+                        timeline,
+                        lent,
+                        labelList,
+                        hasLabel,
+                    ),
+                )
+
+            if not labelList:
+                text(
+                    0.5,
+                    0.5,
+                    "no %s data" % name,
+                    transform=ax.transAxes,
+                    ha="center",
+                    fontsize=self.xfsize,
+                    alpha=0.5,
+                )
+
+            TaskAnalyzer.drawLabel(labelList, draw=True, anchor=(1.12, 1.05))
+
+            grid(which="both", linestyle=":", linewidth=0.2)
+            tick_params(direction="in")
+
+            # these panels are short, so use fewer y ticks than the others #
+            if ymax > 0:
+                TaskAnalyzer.drawYticks(ax, ymax, unit=4, margin=True)
+
+            xticks(fontsize=self.xfsize)
+            if len(timeline) > 1:
+                xlim([timeline[0], timeline[-1]])
+
+            try:
+                ticklabel_format(useOffset=False)
+            except:
+                pass
+
+            TaskAnalyzer.drawName(ax, name)
+
+            _drawSystemdAndBottom(
+                graphStats, timeline, ax, xtype, nrTask, effectProcList
+            )
+
+        def _drawPmu(graphStats, xtype, pos, size):
+            def _plotPmu(
+                graphStats, fname, prefix, timeline, lent, labelList, hasLabel
+            ):
+                # every event has its own unit, so each series is drawn as
+                # the percentage of its own maximum and the real maximum is
+                # written in the label #
+                pmuUsage = graphStats.get("%spmuUsage" % fname, {})
+                ymax = 0
+
+                for name, usage in sorted(pmuUsage.items()):
+                    usage = usage[:lent]
+                    if not usage:
+                        continue
+
+                    maxUsage = max(usage)
+                    if maxUsage <= 0:
+                        continue
+
+                    per = [v * 100.0 / maxUsage for v in usage]
+                    maxIdx = usage.index(maxUsage)
+                    ymax = 100
+
+                    if name == "IPC":
+                        maxStr = "%.2f" % maxUsage
+                    elif name == "MinFlt":
+                        maxStr = UtilMgr.convNum(long(maxUsage))
+                    else:
+                        maxStr = UtilMgr.convSize2Unit(long(maxUsage))
+
+                    color = plot(
+                        timeline[: len(per)],
+                        per,
+                        "-",
+                        linewidth=0.7,
+                        marker=".",
+                        markersize=1,
+                    )[0].get_color()
+
+                    if hasLabel:
+                        text(
+                            timeline[maxIdx],
+                            per[maxIdx],
+                            "%s%s" % (prefix, name),
+                            fontsize=self.lfsize,
+                            color=color,
+                            fontweight="bold",
+                            ha=_getTextAlign(maxIdx, timeline),
+                            rotation=35,
+                        )
+
+                    labelList.append(
+                        "%sPMU(%s) - max:%s" % (prefix, name, maxStr)
+                    )
+
+                return ymax
+
+            _drawExtra(graphStats, xtype, pos, size, "PMU", _plotPmu)
+
+        def _drawGpuMem(graphStats, xtype, pos, size):
+            def _plotGpuMem(
+                graphStats, fname, prefix, timeline, lent, labelList, hasLabel
+            ):
+                gpuMemUsage = graphStats.get("%sgpuMemUsage" % fname, {})
+                ymax = 0
+                tcnt = 0
+
+                for name, item in sorted(
+                    gpuMemUsage.items(),
+                    key=lambda e: e[1]["maxUsage"],
+                    reverse=True,
+                ):
+                    if SysMgr.nrTop and tcnt >= SysMgr.nrTop:
+                        break
+
+                    usage = item["usage"][:lent]
+                    maxUsage = item["maxUsage"]
+                    if not usage or maxUsage <= 0:
+                        continue
+
+                    tcnt += 1
+                    ymax = max(ymax, maxUsage)
+                    maxIdx = usage.index(maxUsage)
+
+                    lw, pe = _getPlotAttr(name)
+                    color = plot(
+                        timeline[: len(usage)],
+                        usage,
+                        "-",
+                        linewidth=lw,
+                        path_effects=pe,
+                    )[0].get_color()
+
+                    if hasLabel:
+                        text(
+                            timeline[maxIdx],
+                            maxUsage,
+                            "%s%s" % (prefix, name),
+                            fontsize=self.lfsize,
+                            color=color,
+                            fontweight="normal",
+                            ha=_getTextAlign(maxIdx, timeline),
+                            rotation=35,
+                        )
+
+                    labelList.append(
+                        "%s%s - max:%sMB" % (prefix, name, maxUsage)
+                    )
+
+                return ymax
+
+            _drawExtra(graphStats, xtype, pos, size, "GPUMEM", _plotGpuMem)
 
         def _drawIo(graphStats, xtype, pos, size):
             def __drawSystemIo(
@@ -216838,7 +217744,34 @@ class TaskAnalyzer(object):
                                 ha=_getTextAlign(maxIdx, timeline),
                             )
 
-                        labelList.append("%s [LEAK] - %s" % (key, diffsize))
+                        # get the growth rate in MB/h from non-zero samples #
+                        rateStr = ""
+                        try:
+                            pts = [
+                                (t, v)
+                                for t, v in zip(timeline, usage)
+                                if v is not None
+                            ]
+                            slope = UtilMgr.getLinearSlope(
+                                [t for t, v in pts], [v for t, v in pts]
+                            )
+                            # a short window only shows noise, so the
+                            # rate is shown for at least a minute #
+                            span = pts[-1][0] - pts[0][0] if pts else 0
+                            if slope is not None and span >= 60:
+                                rate = long(slope * 3600)
+                                rateStr = " (%s%s/h)" % (
+                                    "+" if rate >= 0 else "-",
+                                    convSize(abs(rate) << 20),
+                                )
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            pass
+
+                        labelList.append(
+                            "%s [LEAK] - %s%s" % (key, diffsize, rateStr)
+                        )
 
                 # Process RSS #
                 elif SysMgr.rssEnable or SysMgr.pssEnable or SysMgr.ussEnable:
@@ -217339,6 +218272,8 @@ class TaskAnalyzer(object):
                 _drawEvent,
                 _drawEventLane,
                 logEvents,
+                _drawPmu,
+                _drawGpuMem,
             )
 
         # draw system info #
@@ -217389,6 +218324,10 @@ class TaskAnalyzer(object):
         # remove stats to free memory #
         graphStats.clear()
 
+        # a leak label carries the growth rate and can run out of the figure #
+        if SysMgr.leakEnable:
+            TaskAnalyzer.fitLegendsInFigure(gcf())
+
         return TaskAnalyzer.saveImage(
             logFile, "graph", outFile=outFile, fd=outFd if outFd else None
         )
@@ -217423,6 +218362,155 @@ class TaskAnalyzer(object):
         )
 
         return totalCpuCond, maxCpuCond, avgCpuCond, minCpuCond
+
+    @staticmethod
+    def loadLatencyEvents(
+        inputList,
+        yfield_opt,
+        commFilter,
+        nameFilter,
+        colorSrc,
+        colorExtra,
+        dropNegative=False,
+    ):
+        """
+        Parse event-level JSONL files (-J output of BPF/trace commands) into
+        a list of (time, latency, comm, name, colorKey) tuples.
+
+        Y-field selection priority:
+          1. YFIELD option (raw value)
+          2. elapsed_s, 3. connect_lat_ms (ms -> s), 4. strace exit timediff,
+          5. btrace exit/complete elapsed
+
+        A line whose time or latency is not a number is skipped, and so is
+        a latency that is NaN or infinite, or negative if dropNegative is
+        set. The skipped lines are counted and reported once per file.
+        Returns (events, usedConnectLat).
+        """
+        import json as _json
+        import math as _math
+        from fnmatch import fnmatch as _fnmatch
+
+        if nameFilter:
+            _name_pats = nameFilter.split(",")
+        else:
+            _name_pats = None
+
+        _color_src = colorSrc
+        _colorby_extra = colorExtra
+
+        # parse all events #
+        events = []
+        _used_connect_lat = False
+        for fpath in inputList:
+            # lines of this file that cannot be used #
+            nrBadNum = 0
+            nrBadFinite = 0
+            nrBadNeg = 0
+            try:
+                with open(fpath, "r") as _fd:
+                    for _line in _fd:
+                        _line = _line.strip()
+                        if not _line:
+                            continue
+                        try:
+                            evt = _json.loads(_line)
+                        except Exception:
+                            continue
+                        # a line that is not an object has no latency #
+                        if not isinstance(evt, dict):
+                            continue
+                        # determine Y value:
+                        #   YFIELD → elapsed_s → connect_lat_ms
+                        #   → strace exit timediff → btrace elapsed
+                        if yfield_opt:
+                            elapsed = evt.get(yfield_opt)
+                        elif evt.get("elapsed_s") is not None:
+                            elapsed = evt["elapsed_s"]
+                        elif "connect_lat_ms" in evt:
+                            elapsed = evt["connect_lat_ms"] / 1000.0
+                            _used_connect_lat = True
+                        elif evt.get("type") == "exit" and "timediff" in evt:
+                            # strace exit: timediff = syscall call duration #
+                            elapsed = evt["timediff"]
+                        elif (
+                            evt.get("context") in ("exit", "complete")
+                            and "elapsed" in evt
+                        ):
+                            # btrace exit/complete: elapsed string in seconds #
+                            try:
+                                elapsed = float(evt["elapsed"])
+                            except (TypeError, ValueError):
+                                elapsed = None
+                        else:
+                            elapsed = None
+                        if elapsed is None:
+                            continue
+                        comm = evt.get("comm", "")
+                        name = (
+                            evt.get("syscall")
+                            or evt.get("func")
+                            or evt.get("name")  # strace
+                            or evt.get("symbol")  # btrace
+                            or evt.get("proto")
+                            or evt.get("call_type")
+                            or ""
+                        )
+                        ts = evt.get("time") or 0.0
+                        try:
+                            ts = float(ts)  # btrace time is a string #
+                        except (TypeError, ValueError):
+                            ts = 0.0
+
+                        # one bad value must not drop the rest of the file #
+                        try:
+                            elapsed = float(elapsed)
+                        except (TypeError, ValueError, OverflowError):
+                            nrBadNum += 1
+                            continue
+                        if _math.isnan(elapsed) or _math.isinf(elapsed):
+                            nrBadFinite += 1
+                            continue
+                        if dropNegative and elapsed < 0:
+                            nrBadNeg += 1
+                            continue
+                        if _math.isnan(ts) or _math.isinf(ts):
+                            ts = 0.0
+                        if commFilter and not _fnmatch(comm, commFilter):
+                            continue
+                        # pylab star-import replaces any() with numpy's, which
+                        # treats a generator as always true, so use a loop #
+                        if _name_pats and not [
+                            p for p in _name_pats if _fnmatch(name, p)
+                        ]:
+                            continue
+                        # extract color key at parse time (avoids storing raw_evt) #
+                        if _color_src in _colorby_extra:
+                            color_key = evt.get(_color_src) or "(unknown)"
+                        else:
+                            color_key = None  # resolved below from comm/name
+                        events.append(
+                            (float(ts), float(elapsed), comm, name, color_key)
+                        )
+            except Exception:
+                SysMgr.printWarn("failed to read '%s'" % fpath, reason=True)
+
+            nrBad = nrBadNum + nrBadFinite + nrBadNeg
+            if nrBad:
+                SysMgr.printWarn(
+                    "skipped %s line(s) of '%s' (%s non-numeric, "
+                    "%s non-finite, %s negative)"
+                    % (
+                        UtilMgr.convNum(nrBad),
+                        fpath,
+                        UtilMgr.convNum(nrBadNum),
+                        UtilMgr.convNum(nrBadFinite),
+                        UtilMgr.convNum(nrBadNeg),
+                    ),
+                    True,
+                )
+
+        return events, _used_connect_lat
 
     @staticmethod
     def drawScatter(inputFile=[], diff=False):
@@ -217478,82 +218566,15 @@ class TaskAnalyzer(object):
         else:
             _color_src = "name"  # use event["name"] (default)
 
-        if nameFilter:
-            _name_pats = nameFilter.split(",")
-        else:
-            _name_pats = None
-
         # parse all events #
-        events = []
-        _used_connect_lat = False
-        for fpath in inputList:
-            try:
-                with open(fpath, "r") as _fd:
-                    for _line in _fd:
-                        _line = _line.strip()
-                        if not _line:
-                            continue
-                        try:
-                            evt = _json.loads(_line)
-                        except Exception:
-                            continue
-                        # determine Y value:
-                        #   YFIELD → elapsed_s → connect_lat_ms
-                        #   → strace exit timediff → btrace elapsed
-                        if yfield_opt:
-                            elapsed = evt.get(yfield_opt)
-                        elif evt.get("elapsed_s") is not None:
-                            elapsed = evt["elapsed_s"]
-                        elif "connect_lat_ms" in evt:
-                            elapsed = evt["connect_lat_ms"] / 1000.0
-                            _used_connect_lat = True
-                        elif evt.get("type") == "exit" and "timediff" in evt:
-                            # strace exit: timediff = syscall call duration #
-                            elapsed = evt["timediff"]
-                        elif (
-                            evt.get("context") in ("exit", "complete")
-                            and "elapsed" in evt
-                        ):
-                            # btrace exit/complete: elapsed string in seconds #
-                            try:
-                                elapsed = float(evt["elapsed"])
-                            except (TypeError, ValueError):
-                                elapsed = None
-                        else:
-                            elapsed = None
-                        if elapsed is None:
-                            continue
-                        comm = evt.get("comm", "")
-                        name = (
-                            evt.get("syscall")
-                            or evt.get("func")
-                            or evt.get("name")  # strace
-                            or evt.get("symbol")  # btrace
-                            or evt.get("proto")
-                            or evt.get("call_type")
-                            or ""
-                        )
-                        ts = evt.get("time") or 0.0
-                        try:
-                            ts = float(ts)  # btrace time is a string #
-                        except (TypeError, ValueError):
-                            ts = 0.0
-                        if commFilter and not _fnmatch(comm, commFilter):
-                            continue
-                        if _name_pats and not any(
-                            _fnmatch(name, p) for p in _name_pats
-                        ):
-                            continue
-                        # extract color key at parse time (avoids storing raw_evt) #
-                        if _color_src in _colorby_extra:
-                            color_key = evt.get(_color_src) or "(unknown)"
-                        else:
-                            color_key = None  # resolved below from comm/name
-                        events.append(
-                            (float(ts), float(elapsed), comm, name, color_key)
-                        )
-            except Exception:
-                SysMgr.printWarn("failed to read '%s'" % fpath, reason=True)
+        events, _used_connect_lat = TaskAnalyzer.loadLatencyEvents(
+            inputList,
+            yfield_opt,
+            commFilter,
+            nameFilter,
+            _color_src,
+            _colorby_extra,
+        )
 
         if not events:
             SysMgr.printErr("no events found in input")
@@ -217974,6 +218995,3187 @@ class TaskAnalyzer(object):
             )
 
         return TaskAnalyzer.saveImage(fileName, "scatter")
+
+    @staticmethod
+    def getLatencyHist(values, nrBucket=40):
+        """
+        Return (edges, counts, isLog) of a histogram for a list of numbers.
+        Bucket edges are log-spaced if every value is positive and the range
+        spans more than 2 orders of magnitude, otherwise linear. The maximum
+        value belongs to the last bucket.
+        """
+        import bisect
+        import math
+
+        if not values:
+            return [], [], False
+
+        vmin = min(values)
+        vmax = max(values)
+        nrBucket = max(1, int(nrBucket))
+
+        if vmin == vmax:
+            # widen a single-value range so that the bar has a width #
+            span = abs(vmin) * 0.1 or 1.0
+            edges = [vmin - span, vmax + span]
+            return edges, [len(values)], False
+
+        isLog = vmin > 0 and vmax / vmin > 100
+        if isLog:
+            lmin = math.log(vmin)
+            step = (math.log(vmax) - lmin) / nrBucket
+            edges = [math.exp(lmin + step * i) for i in range(nrBucket + 1)]
+        else:
+            step = (vmax - vmin) / float(nrBucket)
+            edges = [vmin + step * i for i in range(nrBucket + 1)]
+
+        # fix float error of the boundaries #
+        edges[0] = vmin
+        edges[-1] = vmax
+
+        counts = [0] * nrBucket
+        for val in values:
+            idx = bisect.bisect_right(edges, val) - 1
+            counts[max(0, min(nrBucket - 1, idx))] += 1
+
+        return edges, counts, isLog
+
+    @staticmethod
+    def drawLat(inputFile=[], diff=False):
+        """
+        Draw a latency histogram with percentiles from event-level JSONL
+        output (-J) of BPF/trace commands such as bpfsnoop, bpfsyscallsnoop,
+        bpftcplat (TRACKCONN), strace and btrace. The input parser and the
+        Y-field selection are shared with drawscatter.
+        """
+        # pylint: disable=undefined-variable
+
+        TaskAnalyzer.initDrawEnv()
+
+        fileName, inputName, inputList = UtilMgr.getInputNames(inputFile)
+
+        if not inputList:
+            SysMgr.printErr("no input for drawlat")
+            sys.exit(-1)
+
+        # read options #
+        commFilter = SysMgr.environList.get("COMMFILTER", [None])[0]
+        nameFilter = SysMgr.environList.get("NAMEFILTER", [None])[0]
+        colorBy = SysMgr.environList.get("COLORBY", ["comm"])[0].lower()
+        logScale = "LOGSCALE" in SysMgr.environList
+        noPercentile = "NOPERCENTILE" in SysMgr.environList
+        yfield_opt = SysMgr.environList.get("YFIELD", [None])[0]
+        nrBucket = UtilMgr.getEnvironNum("BUCKETS", False, 40, False, True)
+        nrBucket = max(5, min(200, nrBucket))
+        topN = max(1, UtilMgr.getEnvironNum("TOPN", False, 10, False, True))
+
+        colorExtra = ("proto", "call_type", "from_comm", "to_comm")
+        if colorBy in colorExtra:
+            colorSrc = colorBy
+        elif colorBy == "name":
+            colorSrc = "name"
+        else:
+            colorSrc = "comm"
+
+        # a negative latency has no place on the histogram, a YFIELD value
+        # is raw and may legitimately be negative #
+        events, usedConnectLat = TaskAnalyzer.loadLatencyEvents(
+            inputList,
+            yfield_opt,
+            commFilter,
+            nameFilter,
+            colorSrc,
+            colorExtra,
+            dropNegative=not yfield_opt,
+        )
+
+        if not events:
+            SysMgr.printErr(
+                "no event with a latency value found in input. "
+                "drawlat supports only event-level -J output of "
+                "bpfsnoop, bpfsyscallsnoop, bpftcplat (TRACKCONN), "
+                "strace and btrace, not aggregated output such as "
+                "bpfbinderlat, bpfrunqtop, bpfblktop and bpfrestop "
+                "(use -q YFIELD:<field> for a custom field)"
+            )
+            sys.exit(-1)
+
+        # group the latency values #
+        groups = {}
+        allVals = []
+        for _, elapsed, comm, name, colorKey in events:
+            if colorKey is not None:
+                key = colorKey
+            elif colorSrc == "comm":
+                key = comm or "(unknown)"
+            else:
+                key = name or "(unknown)"
+            groups.setdefault(key, []).append(elapsed)
+            allVals.append(elapsed)
+
+        allVals.sort()
+        nrEvent = len(allVals)
+
+        # unit of the Y values: YFIELD is raw, others are seconds #
+        isTime = not yfield_opt
+        if isTime:
+            if allVals[-1] < 1e-3:
+                scale, unit = 1e6, "µs"
+            elif allVals[-1] < 1.0:
+                scale, unit = 1e3, "ms"
+            else:
+                scale, unit = 1.0, "s"
+        else:
+            scale, unit = 1.0, ""
+
+        def _fmt(val):
+            if isTime:
+                return UtilMgr.convTime2Unit(val, 2)
+            return "%g" % val
+
+        def _getStat(vals):
+            svals = sorted(vals)
+            return {
+                "count": len(svals),
+                "min": svals[0],
+                "avg": sum(svals) / len(svals),
+                "p50": UtilMgr.getPercentile(svals, 50),
+                "p90": UtilMgr.getPercentile(svals, 90),
+                "p99": UtilMgr.getPercentile(svals, 99),
+                "max": svals[-1],
+            }
+
+        total = _getStat(allVals)
+        stats = dict((k, _getStat(v)) for k, v in groups.items())
+        ranked = sorted(stats.items(), key=lambda x: (-x[1]["count"], x[0]))
+
+        # print the statistics table #
+        if SysMgr.jsonEnable:
+            result = {"total": total, "groups": dict(ranked[:topN])}
+            SysMgr.printPipe(UtilMgr.convDict2Str({"drawlat": result}))
+        else:
+            cols = ["count", "min", "avg"]
+            if not noPercentile:
+                cols += ["p50", "p90", "p99"]
+            cols += ["max"]
+
+            title = "[Latency Statistics] (by %s%s)" % (
+                colorSrc,
+                "" if isTime else ", %s" % yfield_opt,
+            )
+            line = "%-32s" % "Name"
+            for col in cols:
+                line += " %10s" % col.capitalize()
+            SysMgr.printPipe("\n%s\n%s\n%s" % (title, "=" * len(line), line))
+            SysMgr.printPipe("-" * len(line))
+
+            rows = [("(all)", total)] + ranked[:topN]
+            for name, stat in rows:
+                line = "%-32s" % name[:32]
+                for col in cols:
+                    if col == "count":
+                        line += " %10s" % UtilMgr.convNum(stat[col])
+                    else:
+                        line += " %10s" % _fmt(stat[col])
+                SysMgr.printPipe(line)
+            if len(ranked) > topN:
+                SysMgr.printPipe("(+%d more)" % (len(ranked) - topN))
+            SysMgr.printPipe("=" * len(line))
+
+        # keep the top groups by count, merge the rest #
+        legendGroups = [(k, groups[k]) for k, _ in ranked[:topN]]
+        if len(ranked) > topN:
+            others = []
+            for k, _ in ranked[topN:]:
+                others.extend(groups[k])
+            legendGroups.append(("(+%d more)" % (len(ranked) - topN), others))
+
+        edges, counts, isLogX = TaskAnalyzer.getLatencyHist(
+            [v * scale for v in allVals], nrBucket
+        )
+
+        colors = [
+            "#00e5ff",
+            "#ff6b6b",
+            "#69ff47",
+            "#ffd740",
+            "#ea80fc",
+            "#ff6e40",
+            "#40c4ff",
+            "#b9f6ca",
+            "#ff4081",
+            "#ffab40",
+        ]
+
+        fig = figure(facecolor="#1a1a2e")
+        ax = fig.add_subplot(1, 1, 1)
+        ax.set_facecolor("#1e2d45")
+        ax.grid(
+            True,
+            color="#2a3f5f",
+            linestyle="-",
+            linewidth=0.3,
+            alpha=0.6,
+            zorder=0,
+        )
+
+        # stacked bars per group using the common bucket edges #
+        import bisect
+
+        widths = [edges[i + 1] - edges[i] for i in range(len(edges) - 1)]
+        bottom = [0] * len(widths)
+        for idx, (gname, gvals) in enumerate(legendGroups):
+            gcnt = [0] * len(widths)
+            for val in gvals:
+                bidx = bisect.bisect_right(edges, val * scale) - 1
+                gcnt[max(0, min(len(widths) - 1, bidx))] += 1
+
+            if gname.startswith("(+"):
+                color = "#9e9e9e"
+            else:
+                color = colors[idx % len(colors)]
+
+            ax.bar(
+                edges[:-1],
+                gcnt,
+                width=widths,
+                bottom=bottom,
+                align="edge",
+                color=color,
+                alpha=0.85,
+                linewidth=0,
+                label="%s (%s)" % (gname, UtilMgr.convNum(len(gvals))),
+                zorder=2,
+            )
+            bottom = [b + c for b, c in zip(bottom, gcnt)]
+
+        if isLogX:
+            ax.set_xscale("log")
+        if logScale:
+            ax.set_yscale("log")
+
+        # percentile lines #
+        if not noPercentile:
+            for label, key, color, style in (
+                ("p50", "p50", "#69f0ae", "--"),
+                ("p90", "p90", "#ffd54f", "-."),
+                ("p99", "p99", "#ef5350", ":"),
+            ):
+                ax.axvline(
+                    total[key] * scale,
+                    color=color,
+                    linestyle=style,
+                    linewidth=1.0,
+                    zorder=3,
+                    label="%s  %s" % (label, _fmt(total[key])),
+                )
+        ax.axvline(
+            total["max"] * scale,
+            color="#ff1744",
+            linestyle="-",
+            linewidth=0.8,
+            zorder=3,
+            label="max  %s" % _fmt(total["max"]),
+        )
+
+        if yfield_opt:
+            xlabel = "%s (raw)" % yfield_opt
+        elif usedConnectLat:
+            xlabel = "Connect Latency (%s)" % unit
+        else:
+            xlabel = "Elapsed Time (%s)" % unit
+
+        ax.set_xlabel(xlabel, color="#cccccc", fontsize=8)
+        ax.set_ylabel("Events", color="#cccccc", fontsize=8)
+        ax.set_title(
+            "Guider Latency Histogram (%s events)" % UtilMgr.convNum(nrEvent),
+            color="#eeeeee",
+            fontsize=9,
+        )
+        ax.tick_params(colors="#aaaaaa", labelsize=7)
+        for side in ("bottom", "left", "top", "right"):
+            ax.spines[side].set_color("#444466")
+        fig.patch.set_facecolor("#1a1a2e")
+
+        nrLegend = len(legendGroups) + (4 if not noPercentile else 1)
+        ax.legend(
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.12),
+            ncols=max(2, min(6, (nrLegend + 3) // 4)),
+            prop={"family": "monospace", "size": 6},
+            framealpha=0.4,
+            facecolor="#1a1a2e",
+            edgecolor="#444466",
+            labelcolor="#cccccc",
+        )
+        fig.subplots_adjust(left=0.10, right=0.95, top=0.93, bottom=0.24)
+
+        return TaskAnalyzer.saveImage(fileName, "lat")
+
+    class BugBundle(object):
+        """
+        Read-only view of a bugrec bundle, either a zip file or an extracted
+        directory. Member names are validated when the bundle is scanned (no
+        absolute path, no '..' component, no symlink) and content is only
+        read through bounded reads or copied to a fixed temporary name chosen
+        by the caller, so nothing inside the bundle can pick a write target.
+        """
+
+        MAXMEMBERS = 20000
+
+        def __init__(self, path):
+            self.path = path
+            self.zfd = None
+            self.members = {}
+            self.order = []
+            self.skipped = []
+            # members dropped after the first "too many members" entry #
+            self.skippedMore = 0
+
+            if os.path.isdir(path):
+                self._scanDir(path)
+            else:
+                self._scanZip(path)
+
+        @staticmethod
+        def isSafeName(name):
+            if not name or "\x00" in name:
+                return False
+
+            name = name.replace("\\", "/")
+            if name.startswith("/") or (len(name) > 1 and name[1] == ":"):
+                return False
+
+            return ".." not in name.split("/")
+
+        def _scanZip(self, path):
+            zipfile = SysMgr.getPkg("zipfile")
+            self.zfd = zipfile.ZipFile(path, "r")
+
+            for info in self.zfd.infolist():
+                name = info.filename
+                if name.endswith("/"):
+                    continue
+
+                if len(self.order) >= self.MAXMEMBERS:
+                    # count what is left so the page can say how much of the
+                    # bundle was never looked at #
+                    if (
+                        not self.skipped
+                        or self.skipped[-1][1] != "too many members"
+                    ):
+                        self.skipped.append((name, "too many members"))
+                    else:
+                        self.skippedMore += 1
+                    continue
+
+                if not TaskAnalyzer.BugBundle.isSafeName(name):
+                    self.skipped.append((name, "unsafe name"))
+                    continue
+
+                # S_IFMT(0170000) == S_IFLNK(0120000) in the unix mode #
+                if ((info.external_attr >> 16) & 61440) == 40960:
+                    self.skipped.append((name, "symlink"))
+                    continue
+
+                if name in self.members:
+                    self.skipped.append((name, "duplicated name"))
+                    continue
+
+                self.members[name] = (info.file_size, info)
+                self.order.append(name)
+
+        def _scanDir(self, path):
+            # a directory that cannot be listed would hide its members, so
+            # it is recorded as skipped instead of being ignored #
+            def _onError(err):
+                try:
+                    name = getattr(err, "filename", None) or path
+                    rel = os.path.relpath(name, path).replace(os.sep, "/")
+                except (ValueError, TypeError):
+                    rel = "?"
+                self.skipped.append((rel, "not readable"))
+
+            for root, dirs, files in os.walk(path, onerror=_onError):
+                dirs.sort()
+                for fname in sorted(files):
+                    full = os.path.join(root, fname)
+                    rel = os.path.relpath(full, path).replace(os.sep, "/")
+
+                    if len(self.order) >= self.MAXMEMBERS:
+                        if (
+                            not self.skipped
+                            or self.skipped[-1][1] != "too many members"
+                        ):
+                            self.skipped.append((rel, "too many members"))
+                        else:
+                            self.skippedMore += 1
+                            # a huge tree is not walked to the end #
+                            if self.skippedMore >= 100000:
+                                return
+                        continue
+
+                    # skip dashboards written by a previous run #
+                    if fname.endswith("_bug.html") or fname.endswith(
+                        "_bug_old.html"
+                    ):
+                        continue
+
+                    if os.path.islink(full) or not os.path.isfile(full):
+                        self.skipped.append((rel, "not a regular file"))
+                        continue
+
+                    try:
+                        size = os.path.getsize(full)
+                    except OSError:
+                        self.skipped.append((rel, "not readable"))
+                        continue
+
+                    # a file that cannot be opened is not examined either #
+                    try:
+                        open(full, "rb").close()
+                    except (IOError, OSError):
+                        self.skipped.append((rel, "not readable"))
+                        continue
+
+                    self.members[rel] = (size, full)
+                    self.order.append(rel)
+
+        def openMember(self, name):
+            ref = self.members[name][1]
+            if self.zfd:
+                return self.zfd.open(ref)
+            return open(ref, "rb")
+
+        def read(self, name, limit):
+            """return (data, isTruncated) for at most limit bytes"""
+            fd = self.openMember(name)
+            try:
+                data = fd.read(limit + 1)
+            finally:
+                fd.close()
+            return data[:limit], len(data) > limit
+
+        def copyTo(self, name, dest, limit, progress=None):
+            """
+            copy a member to dest, return (nrBytes, isTruncated)
+            If progress is the total size in bytes, the position is shown.
+            """
+            fd = self.openMember(name)
+            total = 0
+            isTrunc = False
+            try:
+                with open(dest, "wb") as ofd:
+                    while 1:
+                        chunk = fd.read(1048576)
+                        if not chunk:
+                            break
+                        if total + len(chunk) > limit:
+                            ofd.write(chunk[: limit - total])
+                            total = limit
+                            isTrunc = True
+                            break
+                        ofd.write(chunk)
+                        total += len(chunk)
+
+                        if progress:
+                            UtilMgr.printProgress(
+                                min(total, progress), progress
+                            )
+            finally:
+                fd.close()
+
+            if progress:
+                UtilMgr.printProgress(progress, progress)
+                UtilMgr.deleteProgress()
+
+            return total, isTrunc
+
+        def close(self):
+            if self.zfd:
+                try:
+                    self.zfd.close()
+                except:
+                    pass
+                self.zfd = None
+
+    @staticmethod
+    def escBugHtml(value, isAttr=False):
+        """escape untrusted bundle text for HTML text and attribute context"""
+        if not UtilMgr.isString(value):
+            value = str(value)
+
+        # "&" must be replaced first, UtilMgr.convHTMLChar() replaces it
+        # last and so escapes the entities it has just made twice #
+        value = value.replace("\x00", "")
+        value = value.replace("&", "&amp;")
+        value = value.replace("<", "&lt;").replace(">", "&gt;")
+        if isAttr:
+            value = value.replace('"', "&quot;").replace("'", "&#39;")
+
+        return value
+
+    # names of the text files saved by the andcmd/bdtop/ftop COLLECT list #
+    BUG_COLLECT_LIST = (
+        "windowstat",
+        "taskstat",
+        "surfacestat",
+        "servicestat",
+        "alarmlist",
+        "dozeinfo",
+        "procstats",
+        "joblist",
+        "broadcastlist",
+        "batteryinfo",
+        "anrinfo",
+        "cpuinfo",
+        "displayinfo",
+        "featurelist",
+        "librarylist",
+        "userlist",
+        "powerinfo",
+        "wakelock",
+        "selinux",
+        "binderstats",
+        "windowinfo",
+        "binder",
+        "openfile",
+        "memprof",
+    )
+
+    @staticmethod
+    def getBugMemberKind(name):
+        """return the kind of a bugrec bundle member from its file name"""
+        low = os.path.basename(name).lower()
+
+        # crash and ANR files copied by bugrec into its 'event' directory:
+        # only the directory decides, so that a member of another kind
+        # (e.g. a flame graph) keeps its kind everywhere else in the bundle #
+        if "event" in name.replace("\\", "/").lower().split("/")[:-1]:
+            return "event"
+
+        if low.endswith("tag_log_level.txt"):
+            return "taglevel"
+        elif low == "log.txt" or low.endswith("_log.txt"):
+            return "log"
+        elif re.search(r"(?:^|_)perf(?:_total)?(?:_[0-9]+)?\.out$", low):
+            return "perf"
+        elif re.search(
+            r"(?:^|_)screenshot[0-9]*(?:_[0-9]+)?\.(?:png|jpe?g)$", low
+        ):
+            return "shot"
+        elif re.search(r"(?:^|_)video(?:_[0-9]+)?\.mp4$", low):
+            return "video"
+        elif low.endswith("flamegraph.svg"):
+            return "flame"
+        elif re.search(r"(?:^|_)screen\.out$", low):
+            return "screen"
+        elif re.search(r"(?:^|_)description\.txt$", low):
+            return "desc"
+
+        m = re.search(
+            r"(?:^|_)(prop|settings|packagelist|packageinfo)\.txt$", low
+        )
+        if m:
+            return m.group(1)
+
+        m = re.search(
+            r"(?:^|_)(%s)\.(?:txt|out)$"
+            % "|".join(TaskAnalyzer.BUG_COLLECT_LIST),
+            low,
+        )
+        if m:
+            return "and:%s" % m.group(1)
+
+        return "other"
+
+    @staticmethod
+    def parseBugProps(text):
+        """parse 'getprop' style '[key]: [value]' lines into a list of pairs"""
+        pattern = re.compile(r"^\[([^\]]+)\]:\s*\[(.*)\]\s*$")
+
+        res = []
+        for line in text.split("\n"):
+            m = pattern.match(line.rstrip("\r"))
+            if m:
+                res.append((m.group(1), m.group(2)))
+        return res
+
+    # event categories of the log scan, in the order of the report. The
+    # first element is the name, the second a regex source that is matched
+    # case-sensitively with search(), the third tells whether the category is
+    # serious (listed as a critical event) or only informational (counted,
+    # with a few sample lines). The chatter category is counted and
+    # otherwise ignored, it must stay first so that its harmless lines never
+    # reach the serious ones #
+    BUG_LOG_CHATTER = (
+        "LMKD_CHATTER",
+        r"lmkd data connection (?:established|dropped|closing)"
+        r"|closing lmkd data connection",
+    )
+    BUG_LOG_CATS = (
+        ("ANR", r"ANR in |am_anr", True),
+        ("JAVA_CRASH", r"FATAL EXCEPTION|am_crash", True),
+        (
+            "NATIVE_CRASH",
+            r"Fatal signal \d+|\*\*\* \*\*\* \*\*\*"
+            r"|Tombstone written to|\btombstoned\b",
+            True,
+        ),
+        (
+            "PROC_DIED",
+            r"Process \S+ \(pid \d+\) has died|am_proc_died",
+            True,
+        ),
+        (
+            "LMK_KILL",
+            r"lmkd: ?.*Kill|lowmemorykiller: ?Kill|\bKilling '",
+            True,
+        ),
+        ("OOM", r"Out of memory|OutOfMemoryError|\bOOM\b", True),
+        (
+            "WATCHDOG",
+            r"WATCHDOG KILLING SYSTEM PROCESS"
+            r"|Watchdog: (?:\*\*\*|Blocked in|Triggering)",
+            True,
+        ),
+        (
+            "KERNEL",
+            r"kernel BUG|Kernel panic|Internal error: Oops"
+            r"|Unable to handle kernel",
+            True,
+        ),
+        ("AVC_DENIED", r"avc: +denied", False),
+        ("STRICTMODE", r"StrictMode: StrictMode policy violation", False),
+        ("FRAME_SKIP", r"Choreographer.*Skipped \d+ frames", False),
+        ("BINDER_DIED", r"binderDied|DeadObject", False),
+    )
+
+    # a line can match a category only if it contains one of these literals;
+    # the cheap gate keeps the combined regex off the vast majority of the
+    # lines (it is more than ten times slower than the gate). Every
+    # alternative of BUG_LOG_CHATTER / BUG_LOG_CATS needs one of them, which
+    # the unit tests pin #
+    BUG_LOG_GATE = (
+        "ANR in ",
+        "am_anr",
+        "am_crash",
+        "am_proc_died",
+        "FATAL EXCEPTION",
+        "Fatal signal",
+        "*** *** ***",
+        "Tombstone written to",
+        "tombstoned",
+        "has died",
+        "lmkd",
+        "lowmemorykiller",
+        "Killing '",
+        "Out of memory",
+        "OutOfMemoryError",
+        "OOM",
+        "WATCHDOG KILLING",
+        "Watchdog: ",
+        "kernel BUG",
+        "Kernel panic",
+        "Internal error: Oops",
+        "Unable to handle kernel",
+        "avc:",
+        "StrictMode: StrictMode policy violation",
+        "Choreographer",
+        "binderDied",
+        "DeadObject",
+    )
+
+    # logcat level line: the date may carry a year (-v year) and the pid
+    # may be preceded by a uid (-v uid) #
+    BUG_LOG_LEVEL_PATTERN = (
+        r"^((?:\d{4}-)?\d\d-\d\d \d\d:\d\d:\d\d\.\d+)"
+        r"(?:\s+\d+)?\s+\d+\s+\d+\s+([VDIWEFS])\s+(.*)$"
+    )
+
+    @staticmethod
+    def needsBugTopSum(path, maxSize=67108864):
+        """
+        return True if the top report at path has the interval blocks but no
+        summary section. bugrec writes its report with NOINTSUMMARY, and the
+        plain draw reads its timeline only from the summary section, so it
+        fails with 'failed to find interval data' while TOPSUM, which
+        summarizes the interval blocks itself, works. The whole file is
+        scanned because the summary section of a normal report comes last.
+        Anything unclear returns False, which keeps the plain draw first.
+        """
+        try:
+            if os.path.getsize(path) > maxSize:
+                return False
+
+            hasInterval = False
+            with open(path, "rb") as fd:
+                for line in fd:
+                    if line.startswith(b"[Top Summary"):
+                        return False
+                    elif line.startswith(b"[Top Info]"):
+                        hasInterval = True
+            return hasInterval
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return False
+
+    @staticmethod
+    def getBugLogStatus(res):
+        """
+        return (level, text) about the serious events of a scanBugLog result.
+        The level is "bad" (events found), "ok" (the whole log was scanned
+        and nothing was found) or "unknown" (absence cannot be claimed
+        because the log was cut or does not look like a logcat file)
+        """
+        lines = res["lines"]
+        lv = res["levels"]
+        parsed = sum(lv[k] for k in "VDIWEFS")
+        cats = res["cats"]
+
+        found = [
+            "%s %s" % (UtilMgr.convNum(cats[n]["count"]), n)
+            for n, _, serious in TaskAnalyzer.BUG_LOG_CATS
+            if serious and cats[n]["count"]
+        ]
+        if found:
+            return "bad", "Serious events found: %s" % ", ".join(found)
+
+        checked = ", ".join(
+            n for n, _, serious in TaskAnalyzer.BUG_LOG_CATS if serious
+        )
+        if not lines:
+            return "unknown", "Not verified: the log is empty"
+        elif parsed * 2 < lines:
+            return (
+                "unknown",
+                "Not verified: only %s of %s lines look like logcat "
+                "threadtime lines, so absence of events cannot be claimed "
+                "(checked categories: %s)"
+                % (UtilMgr.convNum(parsed), UtilMgr.convNum(lines), checked),
+            )
+        elif res["truncated"]:
+            return (
+                "unknown",
+                "Not verified: only the first %s lines were scanned, none of "
+                "them has a serious event (checked categories: %s)"
+                % (UtilMgr.convNum(lines), checked),
+            )
+
+        return (
+            "ok",
+            "No serious event found in %s lines (checked categories: %s)"
+            % (UtilMgr.convNum(lines), checked),
+        )
+
+    # kinds of the crash and ANR files of a bugrec bundle #
+    BUG_EVENT_KINDS = {
+        "native": "Native crash",
+        "java": "Java crash",
+        "anr": "ANR",
+        "lowmem": "Low memory",
+        "other": "Other",
+    }
+
+    @staticmethod
+    def readBugEventText(data, maxSize):
+        """
+        return the text of a crash or ANR file read from a bundle, which may
+        be gzip-compressed (dropbox keeps its entries as .txt.gz). The bytes
+        are bounded both before and after the decompression.
+        """
+        isTrunc = False
+
+        # gzip magic number #
+        if data[:2] == b"\x1f\x8b":
+            gzip = SysMgr.getPkg("gzip", False)
+            io = SysMgr.getPkg("io", False)
+            if gzip and io:
+                fd = gzip.GzipFile(fileobj=io.BytesIO(data))
+                try:
+                    data = fd.read(maxSize + 1)
+                finally:
+                    fd.close()
+                if len(data) > maxSize:
+                    data = data[:maxSize]
+                    isTrunc = True
+
+        return UtilMgr.safeDecode(data), isTrunc
+
+    @staticmethod
+    def getBugEventKind(text):
+        """return the key of BUG_EVENT_KINDS for the text of a crash file"""
+        head = text[:16384]
+
+        if "DALVIK THREADS" in head or "----- pid " in head[:4096]:
+            return "anr"
+        elif re.search(
+            r"^Subject: .*ANR|^Subject: .*not responding", head, re.M
+        ):
+            return "anr"
+        elif "*** *** ***" in head or re.search(r"^signal \d+ \(", head, re.M):
+            return "native"
+        elif re.search(r"^Subject: Low on memory", head, re.M):
+            return "lowmem"
+        elif re.search(r"^\s+at \S+", text[:65536], re.M) and (
+            re.search(r"^[\w.$]+(?:Exception|Error)\b", text[:65536], re.M)
+            or head.startswith("Process:")
+        ):
+            return "java"
+        elif head.startswith("Process:"):
+            return "java"
+
+        return "other"
+
+    @staticmethod
+    def parseBugEvent(name, data, maxSize, maxLines=200, nrFrames=3):
+        """
+        parse a crash or ANR file with the parsers of guider and return a
+        dict for the event table. A file that cannot be parsed still gets a
+        row with the error, so one broken file never aborts the section.
+        The parsers print warnings and extend SysMgr.sysinfoBuffer, which
+        are silenced and restored here so that the caller is not affected.
+        """
+        res = {
+            "file": os.path.basename(name),
+            "kind": "other",
+            "label": TaskAnalyzer.BUG_EVENT_KINDS["other"],
+            "process": "",
+            "pid": "",
+            "time": "",
+            "signal": "",
+            "subject": "",
+            "frames": [],
+            "nrThreads": 0,
+            "nrBlocked": 0,
+            "text": [],
+            "textTruncated": False,
+            "readTruncated": False,
+            "size": len(data),
+            "error": "",
+            "abort": "",
+            "nameTime": "",
+        }
+
+        try:
+            text, isTrunc = TaskAnalyzer.readBugEventText(data, maxSize)
+        except SystemExit:
+            sys.exit(0)
+        except:
+            res["error"] = "failed to read: %s" % sys.exc_info()[1]
+            return res
+
+        res["readTruncated"] = isTrunc
+        kind = TaskAnalyzer.getBugEventKind(text)
+        res["kind"] = kind
+        res["label"] = TaskAnalyzer.BUG_EVENT_KINDS[kind]
+
+        lines = text.split("\n")
+        if lines and not lines[-1]:
+            lines.pop()
+        lines = [l.rstrip("\r") for l in lines]
+        if len(lines) > maxLines:
+            res["textTruncated"] = True
+            res["nrLines"] = len(lines)
+            lines = lines[:maxLines]
+        res["text"] = lines
+
+        # dropbox-style headers are plain 'Key: value' lines #
+        head = {}
+        for l in text[:4096].split("\n"):
+            m = re.match(r"^(Process|PID|Subject|Build|Package): (.*)$", l)
+            if m and m.group(1) not in head:
+                head[m.group(1)] = m.group(2).strip()
+        if head.get("Process"):
+            res["process"] = head["Process"]
+        if head.get("PID"):
+            res["pid"] = head["PID"]
+        if head.get("Subject"):
+            res["subject"] = head["Subject"]
+
+        # dropbox names carry the time of the entry: <tag>@<epoch ms> #
+        m = re.search(r"@(\d{10,13})(?:\.|$)", os.path.basename(name))
+        if m:
+            try:
+                ms = long(m.group(1))
+                if ms > 99999999999:
+                    ms = ms / 1000.0
+                res["nameTime"] = time.strftime(
+                    "%Y-%m-%d %H:%M:%S", time.gmtime(ms)
+                )
+            except SystemExit:
+                sys.exit(0)
+            except:
+                pass
+
+        # the parsers write to stdout/log and to SysMgr.sysinfoBuffer #
+        saved = (
+            SysMgr.sysinfoBuffer,
+            SysMgr.logEnable,
+            SysMgr.printEnable,
+        )
+        SysMgr.logEnable = False
+        SysMgr.printEnable = False
+        try:
+            if kind == "anr":
+                info = SysMgr.parseANR(text, retAll=True)
+                if not isinstance(info, dict):
+                    info = {}
+
+                tasks = list(info.get("tasks", {}).values())
+                res["nrThreads"] = len(tasks)
+                res["nrBlocked"] = len(
+                    [t for t in tasks if t.get("status") == "Blocked"]
+                )
+                if info.get("Subject") and not res["subject"]:
+                    res["subject"] = str(info["Subject"])
+                if info.get("pid") and not res["pid"]:
+                    res["pid"] = str(info["pid"])
+
+                # the main thread of the ANR process #
+                mainTask = None
+                for t in tasks:
+                    if t.get("Threadname") == "main" and t.get("backtrace"):
+                        if not mainTask or str(t.get("tid")) == str(
+                            info.get("pid")
+                        ):
+                            mainTask = t
+                if mainTask:
+                    if mainTask.get("Processname") and not res["process"]:
+                        res["process"] = str(mainTask["Processname"])
+                    ts = mainTask.get("Timestamp")
+                    if ts and str(ts) != "None":
+                        res["time"] = str(ts)
+                    res["frames"] = [
+                        (str(b[2]), str(b[0]))
+                        for b in mainTask["backtrace"][:nrFrames]
+                    ]
+            elif kind in ("native", "java"):
+                info = SysMgr.parseTombstone(text)
+                if isinstance(info, dict) and info:
+                    # the process is named in 'name: <thread> >>> <proc> <<<'
+                    # (native) or by the 'Process:' header (java) #
+                    proc = info.get("Processname") or ""
+                    if not proc and ">>>" in str(info.get("name", "")):
+                        proc = str(info["name"]).split(">>>", 1)[1]
+                        proc = proc.strip(" <")
+                    if proc and not res["process"]:
+                        res["process"] = proc
+                    if info.get("pid") and not res["pid"]:
+                        res["pid"] = str(info["pid"])
+                    if info.get("signal"):
+                        res["signal"] = str(info["signal"])
+
+                    ts = info.get("Timestamp") or ""
+                    if ts and not res["time"]:
+                        res["time"] = str(ts)
+
+                    frames = []
+                    for b in info.get("backtrace", []):
+                        if b[0] == "REASON" and kind == "java":
+                            if not res["subject"]:
+                                res["subject"] = str(b[2])[:300]
+                            continue
+                        if b[2]:
+                            frames.append((str(b[2]), str(b[0])))
+                    res["frames"] = frames[:nrFrames]
+
+                # an abort message is the first thing to read in a tombstone #
+                m = re.search(r"^Abort message: '?(.*?)'?\s*$", text, re.M)
+                if m:
+                    res["abort"] = m.group(1)[:300]
+        except SystemExit:
+            sys.exit(0)
+        except:
+            res["error"] = "failed to parse: %s" % sys.exc_info()[1]
+        finally:
+            SysMgr.sysinfoBuffer, SysMgr.logEnable, SysMgr.printEnable = saved
+
+        return res
+
+    @staticmethod
+    def parseBugHeaderCount(text):
+        """
+        parse a Crash / ANR / OOMKill value of the report header into
+        (capture, lifetime, ok). The header prints either one number, or
+        'N(Tick) / B(Boot) / T(Total)' where Boot counts what happened since
+        the profile started and Total is everything the device has kept, so
+        only Boot belongs to the capture. A single number has no window and
+        is a lifetime value. ok is False if the text has no number at all.
+        """
+        nums = re.findall(r"([0-9][0-9,]*)\s*(?:\((Tick|Boot|Total)\))?", text)
+        if not nums:
+            return 0, 0, False
+
+        cnt = {}
+        for num, tag in nums:
+            try:
+                val = int(num.replace(",", ""))
+            except ValueError:
+                return 0, 0, False
+            cnt[tag] = val
+
+        if "Boot" in cnt or "Tick" in cnt:
+            # Boot is the sum of the ticks, use the larger of the two #
+            capture = max(cnt.get("Boot", 0), cnt.get("Tick", 0))
+            lifetime = max(cnt.get("Total", 0), capture)
+        else:
+            capture = 0
+            lifetime = cnt.get("", 0)
+
+        return capture, lifetime, True
+
+    @staticmethod
+    def getBugVerdict(findings, sections):
+        """
+        decide the colour and the text of the banner from what the sections
+        found. 'bad' means serious events or crash/ANR files, 'unknown' means
+        something is not verified or only informational, 'ok' is used only
+        if every check ran and found nothing serious.
+        """
+        serious = 0
+        info = 0
+        unknown = []
+        found = []
+        infoFound = {}
+
+        sids = [sid for sid, _, _ in sections]
+        hasLog = bool(findings["log"])
+        for _, res, status, text in findings["log"]:
+            serious += res["critTotal"]
+            if status == "unknown":
+                unknown.append(text)
+
+            for n, _, isSerious in TaskAnalyzer.BUG_LOG_CATS:
+                cnt = res["cats"][n]["count"]
+                if not cnt:
+                    continue
+                if isSerious:
+                    found.append((n, cnt))
+                else:
+                    info += cnt
+                    infoFound[n] = infoFound.get(n, 0) + cnt
+
+        # a low-memory report or an unknown file is worth a look but is
+        # not a crash by itself #
+        serious_kinds = ("native", "java", "anr")
+        nrEvents = len(
+            [e for e in findings["events"] if e["kind"] in serious_kinds]
+        )
+        nrOtherEvents = len(findings["events"]) - nrEvents
+        info += nrOtherEvents
+        evErr = [e["file"] for e in findings["events"] if e["error"]]
+        nrFailed = len(findings["failed"])
+        degraded = list(findings.get("degraded", []))
+
+        # the counters of the report header: Boot belongs to the capture,
+        # a single number or the Total is a lifetime value of the device.
+        # Every top report of the bundle is read, the largest value of each
+        # counter counts, so the order of the reports does not matter #
+        members = list(findings.get("perfMembers") or [])
+        if not members and findings["perf"]:
+            members = [dict(findings["perf"], file="")]
+        inCapture = []
+        inTotal = []
+        badCount = []
+        noHeader = []
+        for mem in members:
+            if not any(k in mem for k in ("crash", "anr", "oomkill")):
+                noHeader.append(mem.get("file") or "?")
+        for key, label in (
+            ("anr", "ANR"),
+            ("crash", "crash"),
+            ("oomkill", "OOM kill"),
+        ):
+            capture = lifetime = 0
+            capVals = []
+            totVals = []
+            invalid = False
+            for mem in members:
+                if key not in mem:
+                    continue
+                cap, life, valid = TaskAnalyzer.parseBugHeaderCount(mem[key])
+                if not valid:
+                    invalid = True
+                    continue
+                capture = max(capture, cap)
+                lifetime = max(lifetime, life)
+                capVals.append((cap, mem.get("file") or ""))
+                totVals.append((life, mem.get("file") or ""))
+            # the reports that hold the value that is shown #
+            capFiles = [f for v, f in capVals if capture and v == capture]
+            totFiles = [f for v, f in totVals if lifetime and v == lifetime]
+            if invalid:
+                badCount.append(label)
+            elif capture:
+                inCapture.append((label, capture, capFiles))
+            elif lifetime:
+                inTotal.append((label, lifetime, totFiles))
+
+        # members that were skipped were never looked at, whatever they hold #
+        skipped = list(findings.get("skipped") or [])
+        nrMore = findings.get("skippedMore", 0)
+
+        if serious or nrEvents:
+            color = "bad"
+            title = "Problems found"
+        elif inCapture:
+            color = "unk"
+            title = "Problems reported by the device"
+        elif (
+            unknown
+            or nrFailed
+            or degraded
+            or not hasLog
+            or noHeader
+            or skipped
+        ):
+            color = "unk"
+            title = "Not verified"
+        elif info or inTotal or badCount:
+            color = "unk"
+            title = "Nothing serious, with informational findings"
+        else:
+            color = "ok"
+            title = "Nothing serious found"
+
+        reasons = []
+        if serious:
+            reasons.append(
+                "%s serious log event(s): %s"
+                % (
+                    UtilMgr.convNum(serious),
+                    ", ".join(
+                        "%s %s" % (UtilMgr.convNum(c), n) for n, c in found
+                    ),
+                )
+            )
+        if findings["events"]:
+            kinds = {}
+            for e in findings["events"]:
+                kinds[e["label"]] = kinds.get(e["label"], 0) + 1
+            reasons.append(
+                "%d crash/ANR file(s): %s"
+                % (
+                    len(findings["events"]),
+                    ", ".join(
+                        "%d %s" % (c, k) for k, c in sorted(kinds.items())
+                    ),
+                )
+            )
+        if infoFound and not serious:
+            reasons.append(
+                "informational: %s"
+                % ", ".join(
+                    "%s %s" % (UtilMgr.convNum(c), n)
+                    for n, c in sorted(infoFound.items())
+                )
+            )
+        if not hasLog:
+            reasons.append(
+                "the bundle has no log, so log events were not checked"
+            )
+        for text in unknown:
+            reasons.append(text)
+        if nrFailed:
+            reasons.append(
+                "section(s) failed to build: %s"
+                % ", ".join(findings["failed"])
+            )
+        for text in degraded:
+            reasons.append(text)
+
+        # name the reports only if there are several of them #
+        def _where(files):
+            files = [f for f in files if f]
+            if len(members) < 2 or not files:
+                return ""
+            more = len(files) - 3
+            return " (in %s%s)" % (
+                ", ".join(files[:3]),
+                " and %d more" % more if more > 0 else "",
+            )
+
+        if inCapture:
+            reasons.append(
+                "the report header counts %s during the capture%s"
+                % (
+                    ", ".join(
+                        "%s %s" % (UtilMgr.convNum(c), n)
+                        for n, c, _ in inCapture
+                    ),
+                    _where(sum([f for _, _, f in inCapture], [])),
+                )
+            )
+        if inTotal:
+            reasons.append(
+                "the report header shows %s in total on the device, "
+                "not necessarily from the capture%s"
+                % (
+                    ", ".join(
+                        "%s %s" % (UtilMgr.convNum(c), n)
+                        for n, c, _ in inTotal
+                    ),
+                    _where(sum([f for _, _, f in inTotal], [])),
+                )
+            )
+        if noHeader:
+            reasons.append(
+                "the header of the top report %s could not be read, so its "
+                "ANR, crash and OOM kill counters were not verified"
+                % ", ".join(noHeader[:5])
+            )
+        if skipped:
+            sumReason = {}
+            for _, why in skipped:
+                sumReason[why] = sumReason.get(why, 0) + 1
+            if nrMore:
+                sumReason["too many members"] = (
+                    sumReason.get("too many members", 0) + nrMore
+                )
+            total = len(skipped) + nrMore
+            parts = []
+            for why, cnt in sorted(sumReason.items()):
+                if why == "too many members":
+                    parts.append(
+                        "%s too many members, only the first %s were examined"
+                        % (
+                            UtilMgr.convNum(cnt),
+                            UtilMgr.convNum(TaskAnalyzer.BugBundle.MAXMEMBERS),
+                        )
+                    )
+                else:
+                    parts.append("%s %s" % (UtilMgr.convNum(cnt), why))
+            names = ["%s" % n[:80] for n, _ in skipped[:5]]
+            reasons.append(
+                "%s member(s) of the bundle were not examined (%s): %s%s"
+                % (
+                    UtilMgr.convNum(total),
+                    "; ".join(parts),
+                    ", ".join(names),
+                    (
+                        " and %s more" % UtilMgr.convNum(total - len(names))
+                        if total > len(names)
+                        else ""
+                    ),
+                )
+            )
+        if badCount:
+            reasons.append(
+                "the report header has an unreadable %s count"
+                % ", ".join(badCount)
+            )
+        if evErr:
+            reasons.append(
+                "crash/ANR file(s) not parsed: %s" % ", ".join(evErr[:5])
+            )
+
+        return {
+            "color": color,
+            "title": title,
+            "reasons": reasons,
+            "serious": serious,
+            "info": info,
+            "nrEvents": nrEvents,
+            "nrAllEvents": len(findings["events"]),
+            "nrFailed": nrFailed,
+            "nrDegraded": len(degraded),
+            "sections": sids,
+        }
+
+    @staticmethod
+    def makeBugBanner(verdict, findings, esc):
+        """return the HTML of the verdict banner, every text is escaped"""
+        sids = verdict["sections"]
+
+        def _link(sid, text):
+            if sid in sids:
+                return '<a href="#sec-%s">%s</a>' % (sid, esc(text))
+            return esc(text)
+
+        out = ['<div class="vd %s">' % verdict["color"]]
+        out.append('<div class="vt">%s</div>' % esc(verdict["title"]))
+        for reason in verdict["reasons"]:
+            out.append('<div class="vs">%s</div>' % esc(reason))
+
+        cards = []
+        errTotal = 0
+        warnTotal = 0
+        for _, res, _, _ in findings["log"]:
+            errTotal += res["errTotal"]
+            warnTotal += res["levels"]["W"]
+        if findings["log"]:
+            cards.append(
+                ("Error lines (E/F)", UtilMgr.convNum(errTotal), "log")
+            )
+            cards.append(("Warnings", UtilMgr.convNum(warnTotal), "log"))
+        if verdict["nrAllEvents"] or "event" in sids:
+            cards.append(
+                ("Crash/ANR files", str(verdict["nrAllEvents"]), "event")
+            )
+        perf = findings["perf"]
+        members = findings.get("perfMembers") or []
+        for key, label in (
+            ("anr", "ANR (report)"),
+            ("crash", "Crash (report)"),
+            ("oomkill", "OOMKill (report)"),
+        ):
+            if key in perf:
+                val = perf[key]
+                # with several reports show the one that counts most, the
+                # same value the verdict goes by #
+                if len(members) > 1:
+                    best = None
+                    for mem in members:
+                        if key not in mem:
+                            continue
+                        cap, life, ok = TaskAnalyzer.parseBugHeaderCount(
+                            mem[key]
+                        )
+                        if not ok:
+                            continue
+                        score = (cap, life)
+                        if best is None:
+                            best = (score, mem[key])
+                        elif score > best[0]:
+                            best = (score, mem[key])
+                    if best:
+                        val = best[1]
+                cards.append((label, val, "graph"))
+        for key, label in (("runtime", "Runtime"), ("load", "Load")):
+            if key in perf:
+                cards.append((label, perf[key], "graph"))
+
+        if cards:
+            out.append('<div class="cards">')
+            for label, val, sid in cards:
+                out.append(
+                    '<div class="card"><span class="mut">%s</span><b>%s</b></div>'
+                    % (_link(sid, label), esc(val))
+                )
+            out.append("</div>")
+
+        dev = findings["device"]
+        line = " / ".join(
+            dev[k] for k in ("model", "android", "build type") if dev.get(k)
+        )
+        if line:
+            out.append('<div class="vs">%s</div>' % esc(line))
+
+        out.append("</div>")
+        return "".join(out)
+
+    @staticmethod
+    def makeBugSummary(verdict, findings, sections, wallSec):
+        """return the machine-readable summary added to the -J result"""
+        logs = []
+        for name, res, status, text in findings["log"]:
+            lv = res["levels"]
+            logs.append(
+                {
+                    "file": os.path.basename(name),
+                    "lines": res["lines"],
+                    "parsed": sum(lv[k] for k in "VDIWEFS"),
+                    "levels": dict(lv),
+                    "errTotal": res["errTotal"],
+                    "first": res["first"],
+                    "last": res["last"],
+                    "cats": dict(
+                        (n, c["count"]) for n, c in res["cats"].items()
+                    ),
+                    "status": status,
+                    "statusText": text,
+                    "truncated": bool(res["truncated"]),
+                }
+            )
+
+        events = []
+        for e in findings["events"]:
+            events.append(
+                {
+                    "file": e["file"],
+                    "kind": e["kind"],
+                    "process": e["process"],
+                    "pid": e["pid"],
+                    "time": e["time"] or e["nameTime"],
+                    "signal": e["signal"],
+                    "subject": e["subject"],
+                    "abort": e["abort"],
+                    "error": e["error"],
+                }
+            )
+
+        return {
+            "verdict": {
+                "color": {"bad": "red", "unk": "amber", "ok": "green"}[
+                    verdict["color"]
+                ],
+                "text": verdict["title"],
+                "reasons": verdict["reasons"],
+            },
+            "device": dict(findings["device"]),
+            "perf": dict(findings["perf"]),
+            "perfMembers": [dict(m) for m in findings.get("perfMembers", [])],
+            "log": logs,
+            "events": events,
+            "videos": list(findings["videos"]),
+            "sectionsFailed": list(findings["failed"]),
+            "degraded": list(findings.get("degraded", [])),
+            "wallSec": round(wallSec, 2),
+        }
+
+    @staticmethod
+    def scanBugLog(fd, maxLines, maxBytes, progress=None):
+        """
+        stream a logcat file (threadtime format, with an optional year or
+        uid column) and keep only the summary: per-level counts, first/last
+        timestamp, the first maxLines error (E/F) lines, the serious events
+        of BUG_LOG_CATS (critLines, at most maxLines in total and a share
+        of it per category so that one chatty category never hides another),
+        the counts and a few sample lines of every category (cats) and the
+        noisiest tags among the error lines. The file is never loaded as a
+        whole. If progress is the total size in bytes, the read position is
+        shown with UtilMgr.printProgress at most once per 256KB.
+        """
+        lvPattern = re.compile(TaskAnalyzer.BUG_LOG_LEVEL_PATTERN)
+
+        # one combined pattern with a named group per category keeps the
+        # cost per line at a single search; the chatter comes first so that
+        # its lines are never counted as an event #
+        catDefs = [
+            (
+                TaskAnalyzer.BUG_LOG_CHATTER[0],
+                TaskAnalyzer.BUG_LOG_CHATTER[1],
+                False,
+            )
+        ] + list(TaskAnalyzer.BUG_LOG_CATS)
+        catPattern = re.compile(
+            "|".join("(?P<%s>%s)" % (n, p) for n, p, _ in catDefs)
+        )
+        gatePattern = re.compile(
+            "|".join(re.escape(g) for g in TaskAnalyzer.BUG_LOG_GATE)
+        )
+        gateSearch = gatePattern.search
+        catSearch = catPattern.search
+        seriousCats = [n for n, _, serious in catDefs if serious]
+        perCat = max(5, maxLines // max(1, len(seriousCats)))
+        sampleCnt = 5
+        cats = dict(
+            (n, {"count": 0, "lines": [], "serious": serious})
+            for n, _, serious in catDefs
+        )
+
+        levels = dict((lv, 0) for lv in "VDIWEFS")
+        levels["other"] = 0
+        tags = {}
+        errLines = []
+        critLines = []
+        res = {
+            "lines": 0,
+            "bytes": 0,
+            "first": None,
+            "last": None,
+            "levels": levels,
+            "errTotal": 0,
+            "critTotal": 0,
+            "errLines": errLines,
+            "critLines": critLines,
+            "cats": cats,
+            "unparsed": 0,
+            "tags": tags,
+            "truncated": False,
+        }
+
+        total = 0
+        nrLine = 0
+        nextProgress = 0
+        while 1:
+            # a bounded read keeps a huge line without a newline from
+            # being loaded as a whole #
+            raw = fd.readline(65536)
+            if not raw:
+                break
+
+            total += len(raw)
+            if total > maxBytes:
+                res["truncated"] = True
+                break
+
+            if progress and total >= nextProgress:
+                UtilMgr.printProgress(min(total, progress), progress)
+                nextProgress = total + 262144
+
+            nrLine += 1
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+
+            m = lvPattern.match(line)
+            if m:
+                stamp, lv, rest = m.groups()
+                if res["first"] is None:
+                    res["first"] = stamp
+                res["last"] = stamp
+
+                levels[lv] += 1
+
+                if lv in ("E", "F"):
+                    res["errTotal"] += 1
+
+                    if ":" in rest:
+                        tag = rest.split(":", 1)[0].strip()[:80]
+                    else:
+                        tag = rest[:40]
+
+                    if tag in tags or len(tags) < 5000:
+                        tags[tag] = tags.get(tag, 0) + 1
+
+                    if len(errLines) < maxLines:
+                        errLines.append((nrLine, line[:1000]))
+            elif line.strip():
+                levels["other"] += 1
+
+            cm = gateSearch(line) and catSearch(line)
+            if cm:
+                ent = cats[cm.lastgroup]
+                ent["count"] += 1
+
+                if ent["serious"]:
+                    res["critTotal"] += 1
+
+                    # a category keeps its first perCat lines, and the most
+                    # recent one is kept in the last slot so that the end of
+                    # a long event series is not lost #
+                    if len(ent["lines"]) < perCat:
+                        ent["lines"].append((nrLine, line[:1000]))
+                    else:
+                        ent["lines"][-1] = (nrLine, line[:1000])
+                elif (
+                    len(ent["lines"]) < sampleCnt
+                    and cm.lastgroup != TaskAnalyzer.BUG_LOG_CHATTER[0]
+                ):
+                    # the chatter is only counted, no sample is kept #
+                    ent["lines"].append((nrLine, line[:1000]))
+
+        # the list of serious events in line order, bounded by maxLines: the
+        # lines are taken one per category in turns so that a small limit
+        # still shows every category that has an event #
+        picked = []
+        for rnd in xrange(perCat):
+            for n in seriousCats:
+                lines = cats[n]["lines"]
+                if rnd < len(lines) and len(picked) < maxLines:
+                    picked.append(lines[rnd])
+        picked.sort()
+        critLines += picked
+
+        res["lines"] = nrLine
+        res["bytes"] = total
+        res["unparsed"] = levels["other"]
+
+        if progress:
+            UtilMgr.printProgress(progress, progress)
+            UtilMgr.deleteProgress()
+
+        return res
+
+    @staticmethod
+    def runBugSub(args, timeout, workDir, mergeErr=True, progress=False):
+        """
+        run a child guider process with a deadline
+        return (exitCode, outputText, isTimeout)
+        if progress is set, a spinner is shown while waiting
+        """
+        subprocess = SysMgr.getPkg("subprocess")
+
+        try:
+            scriptPath = os.path.abspath(__file__)
+        except SystemExit:
+            sys.exit(0)
+        except:
+            scriptPath = os.path.abspath(sys.argv[0])
+
+        # the output goes to a file, not to a pipe, so that a chatty child
+        # can never block on a full pipe while this process polls it #
+        logPath = os.path.join(
+            workDir, "sub_%s.log" % long(time.time() * 1000)
+        )
+        isTimeout = False
+        code = -1
+
+        with open(os.devnull, "rb") as ifd:
+            with open(os.devnull, "wb") as efd:
+                with open(logPath, "wb") as ofd:
+                    proc = subprocess.Popen(
+                        [SysMgr.pythonPath, scriptPath] + args,
+                        stdin=ifd,
+                        stdout=ofd,
+                        stderr=subprocess.STDOUT if mergeErr else efd,
+                    )
+
+                    deadline = time.time() + timeout
+                    while proc.poll() is None:
+                        if time.time() > deadline:
+                            isTimeout = True
+                            try:
+                                proc.kill()
+                            except:
+                                pass
+                            break
+                        if progress:
+                            UtilMgr.printProgress()
+
+                        time.sleep(0.1)
+
+                    code = proc.wait()
+
+        if progress:
+            UtilMgr.deleteProgress()
+
+        text = ""
+        try:
+            with open(logPath, "rb") as fd:
+                size = os.path.getsize(logPath)
+                limit = 4194304
+                if size > limit:
+                    fd.seek(size - limit)
+                text = fd.read().decode("utf-8", "replace")
+        except SystemExit:
+            sys.exit(0)
+        except:
+            pass
+
+        return code, UtilMgr.removeColor(text), isTimeout
+
+    @staticmethod
+    def getBugHtmlAssets():
+        """return the inline CSS and JS of the bugrec dashboard"""
+        css = """
+:root{--bg:#fff;--fg:#1c1f24;--mut:#667085;--card:#f6f8fa;--bd:#d0d7de;
+--acc:#0969da;--err:#cf222e;--warn:#9a6700;--ok:#1a7f37}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;
+--mut:#8b949e;--card:#161b22;--bd:#30363d;--acc:#58a6ff;--err:#ff7b72;
+--warn:#d29922;--ok:#3fb950}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);display:flex;
+font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+nav{position:sticky;top:0;align-self:flex-start;height:100vh;overflow:auto;
+min-width:190px;padding:16px;border-right:1px solid var(--bd);
+background:var(--card)}
+nav h1{font-size:15px;margin:0 0 12px}
+nav a{display:block;padding:4px 8px;border-radius:6px;color:var(--fg);
+text-decoration:none}
+nav a:hover{background:var(--bd)}
+main{flex:1;min-width:0;padding:16px 24px 64px}
+section{margin:0 0 28px}
+section>h2{font-size:18px;margin:0 0 10px;padding-bottom:6px;
+border-bottom:1px solid var(--bd)}
+h3{font-size:14px;margin:16px 0 6px}
+.mut{color:var(--mut)}
+.err{color:var(--err);border:1px solid var(--err);border-radius:6px;
+padding:8px 12px;margin:8px 0}
+.note{color:var(--warn);margin:6px 0}
+details.blk{border:1px solid var(--bd);border-radius:6px;margin:8px 0;
+background:var(--card)}
+details.blk>summary{cursor:pointer;padding:8px 12px;font-weight:600}
+details.blk>div.in{padding:4px 12px 12px}
+.tw{overflow:auto;max-height:560px;border:1px solid var(--bd);
+border-radius:6px}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;padding:3px 10px;border-bottom:1px solid var(--bd);
+vertical-align:top;overflow-wrap:break-word;word-break:normal}
+th{position:sticky;top:0;background:var(--card);cursor:pointer;
+user-select:none}
+.mono,.l,pre{font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,
+monospace}
+.box{overflow:auto;max-height:560px;border:1px solid var(--bd);
+border-radius:6px;padding:6px 10px;background:var(--bg)}
+.l{white-space:pre-wrap;word-break:break-all}
+.nw .l{white-space:pre;word-break:normal}
+.ln{display:inline-block;min-width:56px;color:var(--mut);user-select:none}
+.flt{margin:6px 0}
+.flt input{width:100%;max-width:420px;padding:5px 9px;border-radius:6px;
+border:1px solid var(--bd);background:var(--bg);color:var(--fg)}
+img.shot{max-width:100%;height:auto;border:1px solid var(--bd);
+border-radius:6px;cursor:zoom-in}
+img.shot.full{max-width:none;cursor:zoom-out}
+img.gr{width:100%}
+img.gr.full{width:auto}
+iframe.fl{width:100%;height:720px;border:1px solid var(--bd);
+border-radius:6px;background:#fff}
+.cards{display:flex;flex-wrap:wrap;gap:10px;margin:8px 0}
+.card{border:1px solid var(--bd);border-radius:8px;padding:8px 14px;
+background:var(--card);min-width:90px}
+.card b{display:block;font-size:18px}
+.lvE,.lvF{color:var(--err)}.lvW{color:var(--warn)}
+.vd{border:1px solid var(--bd);border-left-width:8px;border-radius:8px;
+padding:10px 14px;margin:0 0 20px;background:var(--card)}
+.vd.bad{border-left-color:var(--err)}.vd.unk{border-left-color:var(--warn)}
+.vd.ok{border-left-color:var(--ok)}
+.vd .vt{font-size:16px;font-weight:600;margin:0 0 4px}
+.vd .vs{color:var(--mut);margin:2px 0}
+.vd a{color:var(--acc);text-decoration:none}
+nav a .bg{float:right;margin-left:8px;padding:0 7px;border-radius:9px;
+background:var(--err);color:#fff;font-size:11px;line-height:18px}
+nav a .bg.w{background:var(--warn)}
+@media (max-width:800px){body{display:block}
+nav{position:static;height:auto;border-right:0;
+border-bottom:1px solid var(--bd)}main{padding:12px}}
+"""
+        js = """
+(function(){
+function all(sel,root){
+return Array.prototype.slice.call((root||document).querySelectorAll(sel));}
+all('input[data-box]').forEach(function(inp){
+inp.addEventListener('input',function(){
+var q=inp.value.toLowerCase();
+var box=document.getElementById(inp.getAttribute('data-box'));
+all('.l',box).forEach(function(l){
+l.hidden=!!q&&l.textContent.toLowerCase().indexOf(q)<0;});});});
+all('input[data-tbl]').forEach(function(inp){
+inp.addEventListener('input',function(){
+var q=inp.value.toLowerCase();
+var tbl=document.getElementById(inp.getAttribute('data-tbl'));
+all('tbody tr',tbl).forEach(function(r){
+r.hidden=!!q&&r.textContent.toLowerCase().indexOf(q)<0;});});});
+all('table.srt th').forEach(function(th,idx){
+th.addEventListener('click',function(){
+var tbl=th.closest('table');var body=tbl.tBodies[0];
+var col=Array.prototype.indexOf.call(th.parentNode.children,th);
+var dir=th.getAttribute('data-dir')==='asc'?-1:1;
+th.setAttribute('data-dir',dir===1?'asc':'desc');
+var rows=Array.prototype.slice.call(body.rows);
+rows.sort(function(a,b){
+var x=a.cells[col].textContent,y=b.cells[col].textContent;
+var nx=parseFloat(x.replace(/,/g,'')),ny=parseFloat(y.replace(/,/g,''));
+if(!isNaN(nx)&&!isNaN(ny)){return (nx-ny)*dir;}
+return x.localeCompare(y)*dir;});
+rows.forEach(function(r){body.appendChild(r);});});});
+all('img.shot').forEach(function(im){
+im.addEventListener('click',function(){im.classList.toggle('full');});});
+})();
+"""
+        return css, js
+
+    @staticmethod
+    def drawBug(inputFile=[], diff=False):
+        """
+        Build a single self-contained HTML dashboard from a bugrec result
+        (a .zip file or the extracted directory). The top graph is drawn by
+        the regular draw command, the log is summarized without loading it as
+        a whole, and every section is built independently so that one broken
+        member cannot abort the dashboard.
+        """
+        fileName, inputName, inputList = UtilMgr.getInputNames(inputFile)
+
+        if not inputList:
+            SysMgr.printErr("no input for drawbug")
+            sys.exit(-1)
+
+        result = {}
+        for path in inputList:
+            ret = TaskAnalyzer.makeBugDashboard(path)
+            if ret:
+                result[path] = ret
+
+        if not result:
+            sys.exit(-1)
+
+        # -q JSONREPORT: one JSON document on the real stdout, whatever -o
+        # is, so that a caller can read it while the page is still written
+        # into the output directory. The -J output would go to a file with
+        # -o and is not printed twice then #
+        if "JSONREPORT" in SysMgr.environList:
+            try:
+                jsonStr = UtilMgr.convDict2Str(
+                    {"drawbug": result}, pretty=not SysMgr.findOption("Q")
+                )
+                if jsonStr:
+                    sys.stdout.write("\n" + jsonStr + "\n")
+                    sys.stdout.flush()
+                SysMgr.jsonEnable = False
+            except SystemExit:
+                sys.exit(0)
+            except:
+                SysMgr.printErr("failed to print the JSON report", True)
+
+        return result
+
+    @staticmethod
+    def makeBugDashboard(path):
+        environList = SysMgr.environList
+
+        def _getSizeOpt(name, default):
+            if name not in environList:
+                return default
+
+            try:
+                return long(UtilMgr.convUnit2Size(environList[name][0], False))
+            except SystemExit:
+                sys.exit(0)
+            except:
+                SysMgr.printWarn(
+                    "failed to get the size of %s, use %s" % (name, default),
+                    True,
+                )
+                return default
+
+        def _getNumOpt(name, default):
+            return max(
+                1, UtilMgr.getEnvironNum(name, False, default, False, True)
+            )
+
+        maxLogLines = _getNumOpt("MAXLOGLINES", 300)
+        maxFileLines = _getNumOpt("MAXFILELINES", 20000)
+        maxImgSize = _getSizeOpt("MAXIMGSIZE", 4194304)
+        maxVideoSize = _getSizeOpt("MAXVIDEOSIZE", 1073741824)
+        maxEventFiles = _getNumOpt("MAXEVENTFILES", 50)
+        maxEventLines = _getNumOpt("MAXEVENTLINES", 500)
+        maxLogSize = _getSizeOpt("MAXLOGSIZE", 268435456)
+        maxTextSize = _getSizeOpt("MAXTEXTSIZE", 33554432)
+        subTimeout = _getNumOpt("BUGSUBTIMEOUT", 180)
+        andTimeout = _getNumOpt("ANDTOPTIMEOUT", 120)
+        fullPkgInfo = "FULLPKGINFO" in environList
+
+        path = os.path.realpath(path)
+        if not os.path.exists(path):
+            SysMgr.printErr("failed to find '%s'" % path)
+            return None
+
+        tempfile = SysMgr.getPkg("tempfile")
+        shutil = SysMgr.getPkg("shutil")
+
+        try:
+            bundle = TaskAnalyzer.BugBundle(path)
+        except SystemExit:
+            sys.exit(0)
+        except:
+            SysMgr.printErr("failed to open bugrec '%s'" % path, True)
+            return None
+
+        if not bundle.order:
+            SysMgr.printErr("no file found in bugrec '%s'" % path)
+            bundle.close()
+            return None
+
+        tmpDir = tempfile.mkdtemp(prefix="guider_drawbug_")
+
+        try:
+            return TaskAnalyzer._makeBugHtml(
+                path,
+                bundle,
+                tmpDir,
+                {
+                    "maxLogLines": maxLogLines,
+                    "maxFileLines": maxFileLines,
+                    "maxImgSize": maxImgSize,
+                    "maxVideoSize": maxVideoSize,
+                    "maxEventFiles": maxEventFiles,
+                    "maxEventLines": maxEventLines,
+                    "maxLogSize": maxLogSize,
+                    "maxTextSize": maxTextSize,
+                    "subTimeout": subTimeout,
+                    "andTimeout": andTimeout,
+                    "fullPkgInfo": fullPkgInfo,
+                },
+            )
+        finally:
+            bundle.close()
+            shutil.rmtree(tmpDir, True)
+
+    @staticmethod
+    def _makeBugHtml(path, bundle, tmpDir, opt):
+        startTime = time.time()
+        E = TaskAnalyzer.escBugHtml
+        environList = SysMgr.environList
+        encodeBase64 = UtilMgr.encodeBase64
+
+        # classify the members #
+        kinds = {}
+        for name in bundle.order:
+            kinds.setdefault(TaskAnalyzer.getBugMemberKind(name), []).append(
+                name
+            )
+
+        # decide the output path first because the video directory is named
+        # after it; an existing output is renamed just before writing #
+        origFmt = SysMgr.drawFormat
+        SysMgr.drawFormat = "html"
+        try:
+            outFile = None
+            if os.path.isdir(path) and not SysMgr.outPath:
+                # keep the dashboard out of the bundle directory #
+                outFile = "%s_bug.html" % path.rstrip("/")
+            outPath = UtilMgr.prepareForImageFile(
+                path, "bug", outFile, backup=False
+            )
+        finally:
+            SysMgr.drawFormat = origFmt
+
+        # facts the sections collect for the banner and the -J summary #
+        findings = {
+            "device": {},
+            "perf": {},
+            "log": [],
+            "events": [],
+            "videos": [],
+            "failed": [],
+            # parts that were built but could not do their job, such as a
+            # top graph that failed to draw #
+            "degraded": [],
+            # the header numbers of every top report, not only the first #
+            "perfMembers": [],
+            # members of the bundle that were never examined #
+            "skipped": list(bundle.skipped),
+            "skippedMore": bundle.skippedMore,
+        }
+
+        counter = [0]
+
+        def _newId(prefix):
+            counter[0] += 1
+            return "%s%d" % (prefix, counter[0])
+
+        def _b64(data):
+            res = encodeBase64(data)
+            if not isinstance(res, str):
+                res = res.decode("ascii")
+            return res
+
+        def _readText(name, limit=None):
+            data, isTrunc = bundle.read(name, limit or opt["maxTextSize"])
+            return data.decode("utf-8", "replace"), isTrunc
+
+        def _fmtSize(size):
+            return UtilMgr.convSize2Unit(size)
+
+        def _details(title, body, isOpen=False):
+            return (
+                '<details class="blk"%s><summary>%s</summary><div class="in">%s</div></details>'
+                % (
+                    " open" if isOpen else "",
+                    title,
+                    body,
+                )
+            )
+
+        def _lineBox(lines, withNum=False, note="", nowrap=False):
+            boxId = _newId("box")
+            out = [
+                '<div class="flt"><input type="search" '
+                'placeholder="filter lines..." data-box="%s"></div>' % boxId
+            ]
+            if note:
+                out.append('<div class="note">%s</div>' % E(note))
+            out.append(
+                '<div class="box%s" id="%s">'
+                % (" nw" if nowrap else "", boxId)
+            )
+            for item in lines:
+                if withNum:
+                    num, text = item
+                    out.append(
+                        '<div class="l"><span class="ln">%d</span>%s</div>'
+                        % (num, E(text) or "&nbsp;")
+                    )
+                else:
+                    out.append(
+                        '<div class="l">%s</div>' % (E(item) or "&nbsp;")
+                    )
+            out.append("</div>")
+            return "".join(out)
+
+        def _table(headers, rows, sortable=True, filterable=True):
+            tid = _newId("tbl")
+            out = []
+            if filterable:
+                out.append(
+                    '<div class="flt"><input type="search" '
+                    'placeholder="filter rows..." data-tbl="%s"></div>' % tid
+                )
+            out.append(
+                '<div class="tw"><table id="%s"%s><thead><tr>%s</tr></thead>'
+                "<tbody>"
+                % (
+                    tid,
+                    ' class="srt"' if sortable else "",
+                    "".join("<th>%s</th>" % E(h) for h in headers),
+                )
+            )
+            for row in rows:
+                out.append(
+                    "<tr>%s</tr>" % "".join("<td>%s</td>" % E(c) for c in row)
+                )
+            out.append("</tbody></table></div>")
+            return "".join(out)
+
+        def _textFile(name, isOpen=False):
+            text, isTrunc = _readText(name)
+            lines = text.split("\n")
+            if lines and not lines[-1]:
+                lines.pop()
+            lines = [l.rstrip("\r") for l in lines]
+
+            note = []
+            if isTrunc:
+                note.append(
+                    "only the first %s of the file is read"
+                    % _fmtSize(opt["maxTextSize"])
+                )
+            if len(lines) > opt["maxFileLines"]:
+                note.append(
+                    "showing %s of %s lines (-q MAXFILELINES:<N>)"
+                    % (
+                        UtilMgr.convNum(opt["maxFileLines"]),
+                        UtilMgr.convNum(len(lines)),
+                    )
+                )
+                lines = lines[: opt["maxFileLines"]]
+
+            title = "%s (%s, %s lines)" % (
+                E(os.path.basename(name)),
+                _fmtSize(bundle.members[name][0]),
+                UtilMgr.convNum(len(lines)),
+            )
+            return _details(
+                title, _lineBox(lines, note="; ".join(note)), isOpen
+            )
+
+        def _imgTag(name, mime):
+            size = bundle.members[name][0]
+            if size > opt["maxImgSize"]:
+                return (
+                    '<div class="note">%s (%s) is not embedded because it is '
+                    "larger than %s (-q MAXIMGSIZE:&lt;SIZE&gt;)</div>"
+                    % (
+                        E(os.path.basename(name)),
+                        _fmtSize(size),
+                        _fmtSize(opt["maxImgSize"]),
+                    )
+                )
+
+            data, isTrunc = bundle.read(name, opt["maxImgSize"])
+            if isTrunc:
+                return '<div class="note">%s is too large to embed</div>' % E(
+                    name
+                )
+
+            return (
+                '<h3>%s <span class="mut">(%s)</span></h3>'
+                '<img class="shot" alt="%s" src="data:%s;base64,%s">'
+                % (
+                    E(os.path.basename(name)),
+                    _fmtSize(len(data)),
+                    E(os.path.basename(name), True),
+                    mime,
+                    _b64(data),
+                )
+            )
+
+        # ---------------------------------------------------------- #
+        # section builders: each returns an HTML string or None
+        # ---------------------------------------------------------- #
+        def _secSummary():
+            base = os.path.basename(path.rstrip("/"))
+            out = ["<h3>%s</h3>" % E(base)]
+
+            m = re.search(r"(\d{4})-(\d\d)-(\d\d)T(\d\d)-(\d\d)-(\d\d)Z", base)
+            rows = [("Bundle", base)]
+            if m:
+                rows.append(
+                    ("Recorded (UTC)", "%s-%s-%s %s:%s:%s" % m.groups())
+                )
+            rows.append(
+                (
+                    "Type",
+                    "directory" if os.path.isdir(path) else "zip file",
+                )
+            )
+            rows.append(("Members", UtilMgr.convNum(len(bundle.order))))
+
+            # device highlights from the property list #
+            if "prop" in kinds:
+                text, _ = _readText(kinds["prop"][0])
+                props = dict(TaskAnalyzer.parseBugProps(text))
+                for label, keys in (
+                    ("Model", ("ro.product.model",)),
+                    ("Device", ("ro.product.device", "ro.product.name")),
+                    ("Hardware", ("ro.hardware",)),
+                    ("Android", ("ro.build.version.release",)),
+                    ("SDK", ("ro.build.version.sdk",)),
+                    ("Build type", ("ro.build.type",)),
+                    ("Fingerprint", ("ro.build.fingerprint",)),
+                ):
+                    for key in keys:
+                        if key in props:
+                            rows.append((label, props[key]))
+                            findings["device"][label.lower()] = props[key]
+                            break
+
+            # report header of the first top report #
+            if "perf" in kinds:
+                want = (
+                    "Launch",
+                    "Version",
+                    "Kernel",
+                    "CPU",
+                    "Date",
+                    "Start",
+                    "End",
+                )
+                # numbers of the same header for the banner, no second read #
+                headNum = ("Runtime", "Load", "OOMKill", "Crash", "ANR")
+                for pidx, pname in enumerate(kinds["perf"]):
+                    data, _ = bundle.read(pname, 65536)
+                    head = data.decode("utf-8", "replace").split("\n")[:80]
+                    seen = set()
+                    nums = {}
+                    for line in head:
+                        # the writer pads the label with spaces, but any run
+                        # of blanks is accepted for the counters #
+                        m = re.match(r"^(\w+)[ \t]+(.+?)\s*$", line)
+                        if m and m.group(1) in headNum:
+                            nums.setdefault(m.group(1).lower(), m.group(2))
+                        # the rows of the Summary come from the first report #
+                        m = re.match(r"^(\w+)\s{2,}(.+?)\s*$", line)
+                        if (
+                            pidx == 0
+                            and m
+                            and m.group(1) in want
+                            and m.group(1) not in seen
+                        ):
+                            seen.add(m.group(1))
+                            rows.append(("Report " + m.group(1), m.group(2)))
+
+                    # the flat keys keep the numbers of the first report, the
+                    # verdict looks at every report #
+                    if pidx == 0:
+                        for key, val in nums.items():
+                            findings["perf"].setdefault(key, val)
+
+                    entry = {"file": os.path.basename(pname)}
+                    for key in ("crash", "anr", "oomkill"):
+                        if key in nums:
+                            entry[key] = nums[key]
+                    findings["perfMembers"].append(entry)
+
+            out.append(_table(("Item", "Value"), rows, False, False))
+
+            if "desc" in kinds:
+                text, _ = _readText(kinds["desc"][0], 20480)
+                out.append(
+                    _details("Description", _lineBox(text.split("\n")), True)
+                )
+
+            if "taglevel" in kinds:
+                text, _ = _readText(kinds["taglevel"][0], 65536)
+                out.append(
+                    _details(
+                        "Log tag levels",
+                        _lineBox(text.split("\n")),
+                    )
+                )
+
+            memRows = [
+                (
+                    n,
+                    _fmtSize(bundle.members[n][0]),
+                    TaskAnalyzer.getBugMemberKind(n),
+                )
+                for n in bundle.order
+            ]
+            out.append(
+                _details(
+                    "Members (%d)" % len(memRows),
+                    _table(("Name", "Size", "Kind"), memRows),
+                )
+            )
+
+            if bundle.skipped:
+                out.append(
+                    '<div class="note">skipped %d member(s): %s</div>'
+                    % (
+                        len(bundle.skipped),
+                        E(
+                            ", ".join(
+                                "%s (%s)" % (n, r)
+                                for n, r in bundle.skipped[:20]
+                            )
+                        ),
+                    )
+                )
+
+            return "".join(out)
+
+        def _secGraph():
+            if "perf" not in kinds:
+                return None
+
+            out = []
+            for idx, name in enumerate(kinds["perf"]):
+                local = os.path.join(tmpDir, "perf%d.out" % idx)
+                outDir = os.path.join(tmpDir, "g%d" % idx)
+                os.mkdir(outDir)
+
+                size, isTrunc = bundle.copyTo(
+                    name, local, opt["maxTextSize"] * 8
+                )
+
+                svgPath = None
+                modes = []
+                logText = ""
+                # a plain report needs no re-summarizing, a bugrec report
+                # that keeps only the interval blocks needs TOPSUM. The
+                # likely mode goes first and the other one is still tried
+                # if it draws nothing, so a wrong guess only costs time #
+                if TaskAnalyzer.needsBugTopSum(local):
+                    modeList = ("TOPSUM", "")
+                else:
+                    modeList = ("", "TOPSUM")
+                for mode in modeList:
+                    args = ["draw", local, "-o", outDir]
+                    if mode:
+                        args += ["-q", mode]
+
+                    code, logText, isTimeout = TaskAnalyzer.runBugSub(
+                        args, opt["subTimeout"], tmpDir, progress=True
+                    )
+                    modes.append(mode or "default")
+
+                    found = sorted(
+                        f for f in os.listdir(outDir) if f.endswith(".svg")
+                    )
+                    if found:
+                        svgPath = os.path.join(outDir, found[0])
+                        break
+
+                    if isTimeout:
+                        logText += "\n[timeout after %ss]" % opt["subTimeout"]
+                        break
+
+                title = "%s (%s)" % (E(os.path.basename(name)), _fmtSize(size))
+                if svgPath:
+                    with open(svgPath, "rb") as fd:
+                        svg = fd.read()
+                    body = (
+                        '<img class="shot gr" alt="top graph" '
+                        'src="data:image/svg+xml;base64,%s">'
+                        '<div class="mut">drawn by the draw command%s</div>'
+                        % (
+                            _b64(svg),
+                            " with TOPSUM" if modes[-1] == "TOPSUM" else "",
+                        )
+                    )
+                    out.append(_details(title, body, idx == 0))
+                else:
+                    tail = [l for l in logText.split("\n") if l.strip()][-12:]
+                    findings["degraded"].append(
+                        "the top graph of %s could not be drawn"
+                        % os.path.basename(name)
+                    )
+                    out.append(
+                        _details(
+                            title,
+                            '<div class="err">failed to draw the graph</div>'
+                            + _lineBox(tail),
+                            idx == 0,
+                        )
+                    )
+
+            return "".join(out)
+
+        def _secScreen():
+            out = []
+            for name in kinds.get("shot", []):
+                low = name.lower()
+                mime = "image/png" if low.endswith(".png") else "image/jpeg"
+                head, _ = bundle.read(name, 8)
+                if not (
+                    head.startswith(b"\x89PNG\r\n\x1a\n")
+                    or head.startswith(b"\xff\xd8\xff")
+                ):
+                    out.append(
+                        '<div class="note">%s is not a valid image</div>'
+                        % E(name)
+                    )
+                    continue
+                out.append(_imgTag(name, mime))
+
+            for name in kinds.get("screen", []):
+                text, _ = _readText(name)
+                lines = text.split("\n")
+
+                hi = []
+                for line in lines:
+                    s = line.strip()
+                    if re.match(
+                        r"(init=|mCurrentFocus|mFocusedApp|"
+                        r"topDisplayFocusedRootTask|mFocusedWindow)",
+                        s,
+                    ):
+                        hi.append(s[:300])
+                if hi:
+                    out.append(
+                        _details("Display highlights", _lineBox(hi[:50]), True)
+                    )
+                out.append(_textFile(name))
+
+            return "".join(out) or None
+
+        # ------------------------------------------------------ #
+        # video: never embedded, copied next to the page instead
+        # ------------------------------------------------------ #
+        def _getVideoDirPath():
+            # "<output name without extension>_video" #
+            return os.path.splitext(outPath)[0] + "_video"
+
+        def _getSafeVideoName(name, used):
+            base = os.path.basename(name.replace("\\", "/"))
+            ext = os.path.splitext(base)[1]
+            stem = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.splitext(base)[0])
+            ext = re.sub(r"[^A-Za-z0-9.]", "_", ext)
+
+            # no hidden file and no '.' or '..' #
+            stem = stem.lstrip(".") or "video"
+            stem = stem[:150]
+
+            cand = stem + ext
+            idx = 1
+            while cand.lower() in used:
+                idx += 1
+                cand = "%s_%d%s" % (stem, idx, ext)
+            used.add(cand.lower())
+
+            return cand
+
+        def _quoteUrl(text):
+            safe = (
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                "0123456789-_.~"
+            )
+            res = []
+            for ch in bytearray(text.encode("utf-8")):
+                c = chr(ch)
+                res.append(c if c in safe else "%%%02X" % ch)
+            return "".join(res)
+
+        def _removeVideoFiles():
+            for fpath in videoState["files"]:
+                try:
+                    os.remove(fpath)
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    pass
+            videoState["files"] = []
+
+            # remove the directory only if this run made it and it is empty #
+            if videoState["madeDir"]:
+                try:
+                    os.rmdir(videoState["dir"])
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    pass
+                videoState["madeDir"] = False
+
+        def _secVideo():
+            names = kinds.get("video", [])
+            if not names:
+                return None
+
+            vdir = _getVideoDirPath()
+            vbase = os.path.basename(vdir)
+            videoState["dir"] = vdir
+
+            used = set()
+            out = []
+            copied = []
+
+            for name in names:
+                size = bundle.members[name][0]
+                title = E(os.path.basename(name))
+
+                if size > opt["maxVideoSize"]:
+                    out.append(
+                        '<div class="note">%s (%s) is not copied because it '
+                        "is larger than %s (-q MAXVIDEOSIZE:&lt;SIZE&gt;)</div>"
+                        % (
+                            title,
+                            _fmtSize(size),
+                            _fmtSize(opt["maxVideoSize"]),
+                        )
+                    )
+                    continue
+
+                if os.path.islink(vdir) or (
+                    os.path.exists(vdir) and not os.path.isdir(vdir)
+                ):
+                    out.append(
+                        '<div class="err">%s cannot be saved because %s is '
+                        "not a directory</div>" % (title, E(vdir))
+                    )
+                    continue
+
+                if not os.path.isdir(vdir):
+                    if not SysMgr.mkdirs(vdir):
+                        out.append(
+                            '<div class="err">failed to make %s for %s</div>'
+                            % (E(vdir), title)
+                        )
+                        continue
+                    videoState["madeDir"] = True
+
+                fname = _getSafeVideoName(name, used)
+                dest = os.path.join(vdir, fname)
+
+                # a stale file or link with the same name is replaced, the
+                # other files in the directory are left alone #
+                try:
+                    if os.path.lexists(dest):
+                        os.remove(dest)
+
+                    realDir = os.path.realpath(vdir)
+                    if os.path.realpath(dest) != os.path.join(realDir, fname):
+                        raise ValueError("unsafe path")
+
+                    videoState["files"].append(dest)
+                    bundle.copyTo(name, dest, opt["maxVideoSize"], size)
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    SysMgr.printWarn(
+                        "failed to save the video '%s'" % fname, True, True
+                    )
+                    if dest in videoState["files"]:
+                        videoState["files"].remove(dest)
+                    try:
+                        if os.path.isfile(dest):
+                            os.remove(dest)
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        pass
+                    out.append(
+                        '<div class="err">failed to save %s: %s</div>'
+                        % (title, E(str(sys.exc_info()[1])))
+                    )
+                    continue
+
+                copied.append((title, size, fname))
+                findings["videos"].append(
+                    {"file": os.path.basename(name), "size": size}
+                )
+
+            if not copied:
+                # nothing to play: do not leave a directory made by this run #
+                _removeVideoFiles()
+                return "".join(out) or None
+
+            for title, size, fname in copied:
+                rel = "%s/%s" % (_quoteUrl(vbase), _quoteUrl(fname))
+                out.append(
+                    '<div class="mut">%s (%s) - <a href="%s" download>'
+                    "download</a></div>"
+                    '<video controls preload="metadata" src="%s" '
+                    'style="max-width:100%%;background:#000"></video>'
+                    % (title, _fmtSize(size), E(rel, True), E(rel, True))
+                )
+
+            out.append(
+                '<div class="note">The video is stored next to this page in '
+                "%s/. Move the page and this folder together. Whether it plays "
+                "depends on the codecs of the browser; use the download link "
+                "if it does not.</div>" % E(vbase)
+            )
+
+            return "".join(out)
+
+        def _secEvent():
+            names = kinds.get("event", [])
+            if not names:
+                return None
+
+            out = []
+            rows = []
+            shown = names[: opt["maxEventFiles"]]
+
+            if len(names) > len(shown):
+                out.append(
+                    '<div class="note">showing %s of %s files '
+                    "(-q MAXEVENTFILES:&lt;N&gt;)</div>"
+                    % (
+                        UtilMgr.convNum(len(shown)),
+                        UtilMgr.convNum(len(names)),
+                    )
+                )
+
+            details = []
+            for name in shown:
+                try:
+                    data, isTrunc = bundle.read(name, opt["maxTextSize"])
+                    ev = TaskAnalyzer.parseBugEvent(
+                        name, data, opt["maxTextSize"], opt["maxEventLines"]
+                    )
+                    ev["readTruncated"] = ev["readTruncated"] or isTrunc
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    ev = {
+                        "file": os.path.basename(name),
+                        "kind": "other",
+                        "label": TaskAnalyzer.BUG_EVENT_KINDS["other"],
+                        "process": "",
+                        "pid": "",
+                        "time": "",
+                        "nameTime": "",
+                        "signal": "",
+                        "subject": "",
+                        "abort": "",
+                        "frames": [],
+                        "nrThreads": 0,
+                        "nrBlocked": 0,
+                        "text": [],
+                        "textTruncated": False,
+                        "readTruncated": False,
+                        "size": bundle.members[name][0],
+                        "error": "failed to read: %s" % sys.exc_info()[1],
+                    }
+
+                findings["events"].append(ev)
+
+                what = ev["signal"] or ev["subject"] or ev["abort"]
+                if ev["kind"] == "anr" and ev["nrThreads"]:
+                    what = ("%s " % what if what else "") + (
+                        "(%d threads, %d blocked)"
+                        % (ev["nrThreads"], ev["nrBlocked"])
+                    )
+                top = " <- ".join(
+                    "%s [%s]" % (f, os.path.basename(l))
+                    for f, l in ev["frames"]
+                )
+                rows.append(
+                    (
+                        ev["label"],
+                        ev["process"],
+                        ev["pid"],
+                        ev["time"] or ev["nameTime"],
+                        what[:200],
+                        top[:300],
+                        ev["file"],
+                    )
+                )
+
+                notes = []
+                if ev["error"]:
+                    notes.append(ev["error"])
+                if ev["readTruncated"]:
+                    notes.append(
+                        "only the first %s of the file is read"
+                        % _fmtSize(opt["maxTextSize"])
+                    )
+                if ev["textTruncated"]:
+                    notes.append(
+                        "showing %s of %s lines (-q MAXEVENTLINES:<N>)"
+                        % (
+                            UtilMgr.convNum(len(ev["text"])),
+                            UtilMgr.convNum(
+                                ev.get("nrLines", len(ev["text"]))
+                            ),
+                        )
+                    )
+                body = ""
+                if ev["error"]:
+                    body += '<div class="err">%s</div>' % E(ev["error"])
+                if ev["abort"]:
+                    body += '<div class="note">Abort message: %s</div>' % E(
+                        ev["abort"]
+                    )
+                body += _lineBox(
+                    ev["text"],
+                    note="; ".join(n for n in notes if n != ev["error"]),
+                )
+                details.append(
+                    _details(
+                        "%s - %s (%s)"
+                        % (
+                            E(ev["label"]),
+                            E(ev["process"] or ev["file"]),
+                            _fmtSize(ev["size"]),
+                        ),
+                        body,
+                    )
+                )
+
+            out.append(
+                _table(
+                    (
+                        "Kind",
+                        "Process",
+                        "PID",
+                        "Time",
+                        "Signal / subject",
+                        "Top frames",
+                        "File",
+                    ),
+                    rows,
+                )
+            )
+            out.extend(details)
+
+            return "".join(out)
+
+        def _secFlame():
+            names = kinds.get("flame", [])
+            if not names:
+                return None
+
+            out = []
+            for name in names:
+                size = bundle.members[name][0]
+                if size > opt["maxImgSize"]:
+                    out.append(
+                        '<div class="note">%s (%s) is not embedded because it is larger than %s</div>'
+                        % (
+                            E(name),
+                            _fmtSize(size),
+                            _fmtSize(opt["maxImgSize"]),
+                        )
+                    )
+                    continue
+
+                data, _ = bundle.read(name, opt["maxImgSize"])
+                # the flame graph carries its own script, so it runs only
+                # inside a sandboxed frame without access to this page #
+                out.append(
+                    _details(
+                        "%s (%s)"
+                        % (E(os.path.basename(name)), _fmtSize(len(data))),
+                        '<iframe class="fl" sandbox="allow-scripts" '
+                        'title="%s" src="data:image/svg+xml;base64,%s"></iframe>'
+                        % (E(os.path.basename(name), True), _b64(data)),
+                        True,
+                    )
+                )
+
+            return "".join(out)
+
+        def _secLog():
+            if "log" not in kinds:
+                return None
+
+            out = []
+            for name in kinds["log"]:
+                fd = bundle.openMember(name)
+                try:
+                    res = TaskAnalyzer.scanBugLog(
+                        fd,
+                        opt["maxLogLines"],
+                        opt["maxLogSize"],
+                        min(bundle.members[name][0], opt["maxLogSize"]),
+                    )
+                finally:
+                    fd.close()
+
+                lv = res["levels"]
+                cards = "".join(
+                    '<div class="card"><span class="lv%s">%s</span><b>%s</b></div>'
+                    % (k, k, UtilMgr.convNum(lv[k]))
+                    for k in ("V", "D", "I", "W", "E", "F", "other")
+                    if lv[k] or k in ("E", "F")
+                )
+                out.append(
+                    '<h3>%s <span class="mut">(%s)</span></h3>'
+                    % (
+                        E(os.path.basename(name)),
+                        _fmtSize(bundle.members[name][0]),
+                    )
+                )
+                out.append(
+                    '<div class="mut">%s lines, %s ~ %s%s</div>'
+                    % (
+                        UtilMgr.convNum(res["lines"]),
+                        E(res["first"] or "-"),
+                        E(res["last"] or "-"),
+                        (
+                            ", scanned only the first %s (-q MAXLOGSIZE:&lt;SIZE&gt;)"
+                            % _fmtSize(opt["maxLogSize"])
+                            if res["truncated"]
+                            else ""
+                        ),
+                    )
+                )
+                # whether the serious-event statement can be trusted #
+                status, statusText = TaskAnalyzer.getBugLogStatus(res)
+                findings["log"].append((name, res, status, statusText))
+                out.append(
+                    '<div class="%s">%s</div>'
+                    % (
+                        {"bad": "err", "ok": "mut", "unknown": "note"}[status],
+                        E(statusText),
+                    )
+                )
+
+                lines = res["lines"]
+                parsedCnt = sum(lv[k] for k in "VDIWEFS")
+                if lines and parsedCnt * 2 < lines:
+                    out.append(
+                        '<div class="err">Only %s of %s lines look like '
+                        "logcat threadtime lines. The level counts, the E/F "
+                        "lines and the tag table of this log are NOT "
+                        "reliable.</div>"
+                        % (UtilMgr.convNum(parsedCnt), UtilMgr.convNum(lines))
+                    )
+
+                out.append('<div class="cards">%s</div>' % cards)
+
+                tags = sorted(
+                    res["tags"].items(), key=lambda x: (-x[1], x[0])
+                )[:10]
+                if tags:
+                    out.append(
+                        _details(
+                            "Noisiest tags among E/F lines",
+                            _table(
+                                ("Tag", "Count"),
+                                [(t, UtilMgr.convNum(c)) for t, c in tags],
+                                False,
+                                False,
+                            ),
+                            True,
+                        )
+                    )
+
+                # counts of every category; the chatter is only counted #
+                catRows = []
+                for n, _, serious in [
+                    TaskAnalyzer.BUG_LOG_CHATTER + (False,)
+                ] + list(TaskAnalyzer.BUG_LOG_CATS):
+                    cnt = res["cats"][n]["count"]
+                    if not cnt:
+                        continue
+                    if n == TaskAnalyzer.BUG_LOG_CHATTER[0]:
+                        kind = "ignored"
+                    else:
+                        kind = "serious" if serious else "info"
+                    catRows.append((n, kind, UtilMgr.convNum(cnt)))
+                if catRows:
+                    out.append(
+                        _details(
+                            "Event categories",
+                            _table(
+                                ("Category", "Kind", "Count"),
+                                catRows,
+                                False,
+                                False,
+                            ),
+                            status == "bad",
+                        )
+                    )
+
+                for key, total, title in (
+                    ("critLines", res["critTotal"], "Serious events"),
+                    ("errLines", res["errTotal"], "Error lines (E/F)"),
+                ):
+                    lines = res[key]
+                    note = ""
+                    if total > len(lines):
+                        note = "showing %s of %s matched lines" % (
+                            UtilMgr.convNum(len(lines)),
+                            UtilMgr.convNum(total),
+                        ) + (
+                            ", the first and the latest of every "
+                            "category (-q MAXLOGLINES:<N>)"
+                            if key == "critLines"
+                            else " (the first ones, -q MAXLOGLINES:<N>)"
+                        )
+                    if lines:
+                        body = _lineBox(lines, True, note)
+                    elif key == "critLines":
+                        body = '<div class="mut">%s</div>' % E(statusText)
+                    else:
+                        body = '<div class="mut">none</div>'
+                    out.append(
+                        _details(
+                            "%s - %s" % (title, UtilMgr.convNum(total)),
+                            body,
+                            key == "critLines" and bool(lines),
+                        )
+                    )
+
+            return "".join(out)
+
+        def _secAndtop():
+            if "log" not in kinds:
+                return None
+
+            if "NOANDTOP" in environList:
+                return '<div class="mut">skipped by -q NOANDTOP</div>'
+
+            name = kinds["log"][0]
+            local = os.path.join(tmpDir, "log.txt")
+            size, isTrunc = bundle.copyTo(name, local, opt["maxLogSize"])
+
+            code, text, isTimeout = TaskAnalyzer.runBugSub(
+                ["andtop", "-I", local, "-a", "-Q"],
+                opt["andTimeout"],
+                tmpDir,
+                False,
+                True,
+            )
+
+            if isTimeout:
+                return (
+                    '<div class="err">andtop -I did not finish within %ss '
+                    "(-q ANDTOPTIMEOUT:&lt;SEC&gt;)</div>" % opt["andTimeout"]
+                )
+
+            # keep the log summary, drop the banner and the trailing
+            # statistics of the andtop process itself #
+            start = text.find("[AndLog Info]")
+            if start < 0:
+                tail = [l for l in text.split("\n") if l.strip()][-10:]
+                return (
+                    '<div class="err">andtop -I produced no log summary '
+                    "(exit code %s)</div>%s" % (code, _lineBox(tail))
+                )
+
+            text = text[start:]
+            end = text.find("[Top Info]")
+            if end > 0:
+                text = text[:end]
+
+            lines = [l.rstrip() for l in text.split("\n")]
+            note = ""
+            if isTrunc:
+                note = "only the first %s of the log was analyzed" % _fmtSize(
+                    opt["maxLogSize"]
+                )
+            if len(lines) > 3000:
+                note = (
+                    note + "; " if note else ""
+                ) + "showing 3,000 of %s lines" % UtilMgr.convNum(len(lines))
+                lines = lines[:3000]
+
+            return _details(
+                "andtop -I %s (per process/tag summary)"
+                % E(os.path.basename(name)),
+                _lineBox(lines, note=note, nowrap=True),
+                False,
+            )
+
+        def _secProps():
+            if "prop" not in kinds:
+                return None
+
+            out = []
+            for name in kinds["prop"]:
+                text, isTrunc = _readText(name)
+                rows = TaskAnalyzer.parseBugProps(text)
+                if rows:
+                    out.append(_table(("Property", "Value"), rows))
+                else:
+                    out.append(_textFile(name))
+            return "".join(out)
+
+        def _secSettings():
+            if "settings" not in kinds:
+                return None
+
+            out = []
+            pattern = re.compile(r"^\[(\w+)\]\s+([^=]+)=(.*)$")
+            for name in kinds["settings"]:
+                text, _ = _readText(name)
+                rows = []
+                for line in text.split("\n"):
+                    m = pattern.match(line.rstrip("\r"))
+                    if m:
+                        rows.append(m.groups())
+                if rows:
+                    out.append(_table(("Namespace", "Key", "Value"), rows))
+                else:
+                    out.append(_textFile(name))
+            return "".join(out)
+
+        def _secPackages():
+            if "packagelist" not in kinds and "packageinfo" not in kinds:
+                return None
+
+            out = []
+            for name in kinds.get("packagelist", []):
+                text, _ = _readText(name)
+                pattern = re.compile(
+                    r"^(\S+): ver\(([^)]*)\), nrproc\((\d+)\)"
+                )
+                rows = []
+                for line in text.split("\n"):
+                    line = line.rstrip("\r")
+                    if not line.strip():
+                        continue
+                    m = pattern.match(line)
+                    if m:
+                        en = re.search(r"enable\((\w+)\)", line)
+                        rows.append(
+                            (
+                                m.group(1),
+                                m.group(2),
+                                m.group(3),
+                                en.group(1) if en else "",
+                            )
+                        )
+                    else:
+                        rows.append((line[:200], "", "", ""))
+                out.append(
+                    _details(
+                        "%s (%d packages)"
+                        % (E(os.path.basename(name)), len(rows)),
+                        _table(
+                            ("Package", "Version", "NrProc", "Enabled"), rows
+                        ),
+                        True,
+                    )
+                )
+
+            for name in kinds.get("packageinfo", []):
+                size = bundle.members[name][0]
+                if opt["fullPkgInfo"]:
+                    out.append(_textFile(name))
+                    continue
+
+                data, _ = bundle.read(name, 262144)
+                lines = data.decode("utf-8", "replace").split("\n")[:60]
+                out.append(
+                    _details(
+                        "%s (%s, summary of the first %d lines; -q FULLPKGINFO shows all)"
+                        % (
+                            E(os.path.basename(name)),
+                            _fmtSize(size),
+                            len(lines),
+                        ),
+                        _lineBox([l.rstrip("\r") for l in lines]),
+                    )
+                )
+            return "".join(out)
+
+        def _secCollect():
+            names = []
+            for kind in sorted(kinds):
+                if kind.startswith("and:"):
+                    names += kinds[kind]
+            if not names:
+                return None
+
+            return "".join(_textFile(n) for n in names)
+
+        def _secOther():
+            names = kinds.get("other", [])
+            if not names:
+                return None
+
+            textExt = (
+                ".txt",
+                ".out",
+                ".log",
+                ".json",
+                ".csv",
+                ".xml",
+                ".conf",
+                ".prop",
+                ".ini",
+            )
+            out = []
+            rest = []
+            for name in names:
+                size = bundle.members[name][0]
+                if name.lower().endswith(textExt) and size <= 2097152:
+                    out.append(_textFile(name))
+                else:
+                    rest.append((name, _fmtSize(size), "not embedded"))
+
+            if rest:
+                out.append(
+                    _table(("Name", "Size", "Note"), rest, False, False)
+                )
+            return "".join(out)
+
+        # ---------------------------------------------------------- #
+        # build the page
+        # ---------------------------------------------------------- #
+        sections = []
+        progressCnt = [0]
+        videoState = {"dir": None, "madeDir": False, "files": []}
+
+        # announce only the slow sections, and only if their data exists #
+        notice = {
+            "graph": ("perf", "drawing the top graph of %s perf report(s)..."),
+            "log": ("log", "scanning the log..."),
+            "andtop": ("log", "running andtop -I on the log (up to %ss)..."),
+            "video": ("video", "copying the video (%s)..."),
+        }
+
+        def _announce(sid):
+            kind, msg = notice[sid]
+            if kind not in kinds or (
+                sid == "andtop" and "NOANDTOP" in environList
+            ):
+                return
+
+            if sid == "graph":
+                msg = msg % len(kinds[kind])
+            elif sid == "andtop":
+                msg = msg % opt["andTimeout"]
+            elif sid == "video":
+                size = sum(
+                    bundle.members[n][0]
+                    for n in kinds[kind]
+                    if bundle.members[n][0] <= opt["maxVideoSize"]
+                )
+                if not size:
+                    return
+                msg = msg % _fmtSize(size)
+
+            SysMgr.printStat(msg)
+
+        def _add(sid, title, func):
+            if sid in notice:
+                _announce(sid)
+
+            try:
+                body = func()
+            except SystemExit:
+                sys.exit(0)
+            except:
+                SysMgr.printWarn(
+                    "failed to build the '%s' section" % title, True, True
+                )
+                body = (
+                    '<div class="err">failed to build this section: %s</div>'
+                    % E(str(sys.exc_info()[1]))
+                )
+                findings["failed"].append(sid)
+
+            if body:
+                sections.append((sid, title, body))
+
+            progressCnt[0] += 1
+            UtilMgr.printProgress(progressCnt[0], nrSection)
+
+        plan = (
+            ("summary", "Summary", _secSummary),
+            ("graph", "Top graph", _secGraph),
+            ("screen", "Screen", _secScreen),
+            ("video", "Video", _secVideo),
+            ("event", "Crashes & ANRs", _secEvent),
+            ("flame", "Crash/ANR flame graph", _secFlame),
+            ("log", "Log", _secLog),
+            ("andtop", "Log summary (andtop)", _secAndtop),
+            ("props", "Properties", _secProps),
+            ("settings", "Settings", _secSettings),
+            ("packages", "Packages", _secPackages),
+            ("collect", "Collected state", _secCollect),
+            ("other", "Other files", _secOther),
+        )
+        nrSection = len(plan)
+
+        try:
+            for sid, title, func in plan:
+                _add(sid, title, func)
+        except:
+            _removeVideoFiles()
+            raise
+
+        UtilMgr.deleteProgress()
+
+        css, js = TaskAnalyzer.getBugHtmlAssets()
+        base = os.path.basename(path.rstrip("/"))
+
+        verdict = TaskAnalyzer.getBugVerdict(findings, sections)
+        banner = TaskAnalyzer.makeBugBanner(verdict, findings, E)
+
+        # a badge only for a number that matters #
+        badge = {}
+        if verdict["serious"]:
+            badge["log"] = (verdict["serious"], "")
+        if verdict["nrAllEvents"]:
+            badge["event"] = (
+                verdict["nrAllEvents"],
+                "" if verdict["nrEvents"] else "w",
+            )
+        if verdict["nrFailed"]:
+            for sid in findings["failed"]:
+                badge.setdefault(sid, ("!", "w"))
+        if verdict["nrDegraded"] and "graph" in [x[0] for x in sections]:
+            badge.setdefault("graph", ("!", "w"))
+
+        nav = "".join(
+            '<a href="#sec-%s">%s%s</a>'
+            % (
+                sid,
+                E(title),
+                (
+                    '<span class="bg %s">%s</span>'
+                    % (badge[sid][1], E(UtilMgr.convNum(badge[sid][0])))
+                    if sid in badge and badge[sid][0]
+                    else ""
+                ),
+            )
+            for sid, title, _ in sections
+        )
+        body = banner + "".join(
+            '<section id="sec-%s"><h2>%s</h2>%s</section>'
+            % (sid, E(title), html)
+            for sid, title, html in sections
+        )
+        page = (
+            '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            "<title>Guider Bugrec - %s</title><style>" % E(base)
+            + css
+            + "</style></head><body><nav><h1>Guider Bugrec</h1>"
+            + nav
+            + "</nav><main>"
+            + body
+            + "</main><script>"
+            + js
+            + "</script></body></html>\n"
+        )
+
+        UtilMgr.backupImageFile(outPath)
+
+        try:
+            with open(outPath, "wb") as fd:
+                fd.write(page.encode("utf-8"))
+        except SystemExit:
+            _removeVideoFiles()
+            sys.exit(0)
+        except:
+            _removeVideoFiles()
+            SysMgr.printErr("failed to write '%s'" % outPath, True)
+            return None
+
+        SysMgr.printStat(
+            "wrote dashboard into '%s'%s"
+            % (outPath, UtilMgr.getFileSizeStr(outPath))
+        )
+
+        result = {
+            "output": outPath,
+            "sections": [sid for sid, _, _ in sections],
+            "members": len(bundle.order),
+        }
+        result.update(
+            TaskAnalyzer.makeBugSummary(
+                verdict, findings, sections, time.time() - startTime
+            )
+        )
+        result["skipped"] = [
+            {"name": n, "reason": r} for n, r in bundle.skipped
+        ]
+        # the members after the first "too many members" entry #
+        if bundle.skippedMore:
+            result["skippedMore"] = bundle.skippedMore
+        return result
 
     @staticmethod
     def parseBpfRestopSeries(inputFile=[], fields=None):
@@ -225543,6 +229745,112 @@ function isAutoNamedPlot(name) {{
             return
 
     @staticmethod
+    def saveFigureData(itype, fname):
+        # export the line series of the current figure next to the image #
+        # pylint: disable=undefined-variable
+
+        json = SysMgr.getPkg("json")
+
+        def _clean(vals):
+            res = []
+            for v in vals:
+                try:
+                    v = float(v)
+                except:
+                    res.append(None)
+                    continue
+                # NaN and infinity are not valid JSON numbers #
+                res.append(v if v == v and abs(v) != float("inf") else None)
+            return res
+
+        fig = gcf()
+        axes = []
+        series = []
+
+        for axIdx, ax in enumerate(fig.get_axes()):
+            axes.append(
+                {
+                    "index": axIdx,
+                    "title": ax.get_title(),
+                    "xlabel": ax.get_xlabel(),
+                    "ylabel": ax.get_ylabel(),
+                    "xlim": _clean(ax.get_xlim()),
+                    "ylim": _clean(ax.get_ylim()),
+                }
+            )
+
+            # lines are named by the legend entry of the same order, which
+            # is the same rule used for the interactive HTML graph #
+            legend = ax.get_legend()
+            names = (
+                [t.get_text() for t in legend.get_texts()] if legend else []
+            )
+
+            for lineIdx, line in enumerate(ax.get_lines()):
+                label = line.get_label()
+                if lineIdx < len(names):
+                    name = names[lineIdx]
+                elif label and not label.startswith("_"):
+                    name = label
+                else:
+                    continue
+
+                xdata = _clean(line.get_xdata())
+                ydata = _clean(line.get_ydata())
+                if len(xdata) < 2 or len(xdata) != len(ydata):
+                    continue
+
+                series.append(
+                    {
+                        "axis": axIdx,
+                        "name": name,
+                        "color": line.get_color(),
+                        "x": xdata,
+                        "y": ydata,
+                    }
+                )
+
+        if not series:
+            SysMgr.printInfo("no line series to save for '%s'" % fname)
+            return
+
+        fmt = SysMgr.environList.get("SAVEDATA", [""])[-1].upper()
+        ext = "csv" if fmt == "CSV" else "json"
+
+        # reuse the backup rule of the image file (*_old) #
+        outPath = UtilMgr.prepareForImageFile(
+            None, outFile="%s.%s" % (os.path.splitext(fname)[0], ext)
+        )
+
+        with open(outPath, "w") as fd:
+            if ext == "csv":
+                fd.write("axis,name,x,y\n")
+                for item in series:
+                    name = '"%s"' % item["name"].replace('"', '""')
+                    for x, y in zip(item["x"], item["y"]):
+                        fd.write(
+                            "%s,%s,%s,%s\n"
+                            % (
+                                item["axis"],
+                                name,
+                                "" if x is None else x,
+                                "" if y is None else y,
+                            )
+                        )
+            else:
+                json.dump(
+                    {"type": itype, "axes": axes, "series": series},
+                    fd,
+                    indent=1,
+                )
+                fd.write("\n")
+
+        SysMgr.printStat(
+            "wrote %s data into '%s'%s"
+            % (itype, outPath, UtilMgr.getFileSizeStr(outPath))
+        )
+
+    @staticmethod
     def saveImage(logFile, itype="", outFile=None, fd=None, histData=None):
         SysMgr.importPkgItems("pylab")
 
@@ -225555,6 +229863,15 @@ function isAutoNamedPlot(name) {{
                 outFd = UtilMgr.prepareForImageFile(logFile, itype, outFile)
 
             fname = outFd.name if hasattr(outFd, "name") else outFd
+
+            # save the plotted data before the figure is cleared #
+            if "SAVEDATA" in SysMgr.environList:
+                try:
+                    TaskAnalyzer.saveFigureData(itype, fname)
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    SysMgr.printErr("failed to save plotted data", True)
 
             # save graph (interactive HTML formats) #
             if SysMgr.drawFormat == "html":
@@ -230250,6 +234567,147 @@ function isAutoNamedPlot(name) {{
             SysMgr.printErr("failed to set '%s' as a last field" % option)
 
     @staticmethod
+    def hasLayoutTarget(name):
+        # check whether the graph layout (-L) asks for the target graph #
+        layout = SysMgr.layout
+        if not layout or not UtilMgr.isString(layout):
+            return False
+
+        for item in layout.split(","):
+            if item.split(":", 1)[0].strip().upper() == name:
+                return True
+
+        return False
+
+    @staticmethod
+    def convPmuUsage(name, tokens):
+        # convert the usage tokens of a [Top PMU Info] row to numbers.
+        # the row was printed by printPMUInterval() as
+        # "{name:>10} | {min/avg/max/tot:^30} | {usage...}" and the usage
+        # is Cycle/Inst/CacheMiss/BrcMiss: size unit (e.g. 1.2G),
+        # IPC: float, MinFlt: number with optional commas.
+        # return None if a token cannot be converted #
+        usage = []
+
+        for tok in tokens:
+            try:
+                if name in ("Cycle", "Inst", "CacheMiss", "BrcMiss"):
+                    val = UtilMgr.convUnit2Size(tok, False)
+                    if not isinstance(val, (int, long, float)):
+                        return None
+                elif name == "IPC":
+                    val = float(tok)
+                elif name == "MinFlt":
+                    val = long(tok.replace(",", ""))
+                else:
+                    return None
+            except SystemExit:
+                sys.exit(0)
+            except:
+                return None
+
+            usage.append(val)
+
+        return usage
+
+    @staticmethod
+    def convGpuMemUsage(tokens):
+        # convert the usage tokens of a [Top GPUMEM Info] row (MB) to
+        # numbers. printGpuMemInterval() prints '-' for an interval where
+        # the task has no value, which is converted to None.
+        # return None if a token cannot be converted #
+        usage = []
+
+        for tok in tokens:
+            if tok == "-":
+                usage.append(None)
+                continue
+
+            try:
+                usage.append(long(tok))
+            except SystemExit:
+                sys.exit(0)
+            except:
+                return None
+
+        return usage
+
+    @staticmethod
+    def getExtraStats(pmuRows, gmRows, nrInt, imin, imax):
+        # convert the raw rows of the opt-in sections. a row that cannot be
+        # converted or does not have a value for every interval is skipped
+        # with a warning, it is never filled with zeros #
+        stats = {}
+
+        pmuUsage = {}
+        for name, tokens in sorted(pmuRows.items()):
+            if len(tokens) != nrInt:
+                TaskAnalyzer.warnProcLine(
+                    "PMU value count",
+                    "%s has %s values for %s intervals"
+                    % (name, len(tokens), nrInt),
+                )
+                continue
+
+            usage = TaskAnalyzer.convPmuUsage(name, tokens)
+            if usage is None:
+                TaskAnalyzer.warnProcLine(
+                    "PMU value", "%s: %s" % (name, " ".join(tokens)[:60])
+                )
+                continue
+
+            pmuUsage[name] = usage[imin:imax]
+
+        if pmuUsage:
+            stats["pmuUsage"] = pmuUsage
+
+        gpuMemUsage = {}
+        for name, item in sorted(gmRows.items()):
+            if len(item["tokens"]) != nrInt:
+                TaskAnalyzer.warnProcLine(
+                    "GPUMEM value count",
+                    "%s has %s values for %s intervals"
+                    % (name, len(item["tokens"]), nrInt),
+                )
+                continue
+
+            usage = TaskAnalyzer.convGpuMemUsage(item["tokens"])
+            if usage is None:
+                TaskAnalyzer.warnProcLine(
+                    "GPUMEM value",
+                    "%s: %s" % (name, " ".join(item["tokens"])[:60]),
+                )
+                continue
+
+            usage = usage[imin:imax]
+            vals = [v for v in usage if v is not None]
+            gpuMemUsage[name] = {
+                "pid": item["pid"],
+                "maxUsage": max(vals) if vals else 0,
+                "usage": usage,
+            }
+
+        if gpuMemUsage:
+            stats["gpuMemUsage"] = gpuMemUsage
+
+        return stats
+
+    @staticmethod
+    def warnProcLine(kind, procLine):
+        # warn only once per kind that a line looks like a known section
+        # but did not match, because it is dropped from the summary #
+        if kind in TaskAnalyzer.procWarnKind:
+            return
+        TaskAnalyzer.procWarnKind.add(kind)
+
+        SysMgr.printWarn(
+            "failed to parse %s line, so it is ignored. "
+            "the report format may differ: '%s'"
+            % (kind, procLine.strip()[:100]),
+            True,
+        )
+
+    @staticmethod
     def parseProcLine(index, procLine):
         TA = TaskAnalyzer
         procIntData = TA.procIntData[index]
@@ -230281,7 +234739,10 @@ function isAutoNamedPlot(name) {{
                 ),
                 procLine,
             )
-            if m:
+            if not m:
+                if "[Time:" in procLine:
+                    TA.warnProcLine("interval header", procLine)
+            else:
                 d = m.groupdict()
                 procIntData["time"] = d["time"]
                 procIntData["inter"] = d["inter"]
@@ -230510,6 +234971,8 @@ function isAutoNamedPlot(name) {{
                     psiStats = {k: float(v) if v else 0 for k, v in d.items()}
 
                     TA.procTempData["psi"] = psiStats
+                else:
+                    TA.warnProcLine("PSI", procLine)
             elif content.startswith("[PMU"):
                 m = re.match(
                     (
@@ -230530,6 +234993,8 @@ function isAutoNamedPlot(name) {{
                     d = m.groupdict()
 
                     TA.procTempData["pmu"] = d
+                else:
+                    TA.warnProcLine("PMU", procLine)
 
         # GPU #
         elif lenToken == 5:
@@ -230659,7 +235124,7 @@ function isAutoNamedPlot(name) {{
                 except:
                     TA.procTotData["total"]["netdev"][dev]["tran"] = tran
             except:
-                pass
+                TA.warnProcLine("network", procLine)
 
             return
 
@@ -230759,6 +235224,7 @@ function isAutoNamedPlot(name) {{
                         else:
                             usage = long(thr)
                 except:
+                    TA.warnProcLine("cgroup", procLine)
                     return
 
                 TA.procTotData["total"].setdefault(target, {})
