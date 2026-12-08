@@ -111,7 +111,7 @@ _CMD_TO_TOOL: dict[str, str] = {cmd: meta["mcp_tool"] for cmd, meta in CATALOG.i
 # so a TypedDict return annotation lets MCPServer derive a precise outputSchema
 # instead of the free-form object schema a bare `dict[str, Any]` would get.
 # ---------------------------------------------------------------------------
-class GuiderResult(TypedDict):
+class _GuiderResultBase(TypedDict):
     ok: bool
     command: str
     timestamp: float
@@ -120,6 +120,13 @@ class GuiderResult(TypedDict):
     truncated: bool
     warnings: list[str]
     error: str | None
+
+
+class GuiderResult(_GuiderResultBase, total=False):
+    # present only for visualize: files the call created/rewrote, and the
+    # parsed call tree when report=True
+    output_files: list[str]
+    report: Any
 
 
 # ---------------------------------------------------------------------------
@@ -401,6 +408,115 @@ def memoryAnalyze(
 # ---------------------------------------------------------------------------
 _DRAWAVG_COMMANDS = {"drawavg", "drawcpuavg", "drawmemavg", "drawvssavg", "drawrssavg"}
 
+# Commands that read their data from one or more files given as plain
+# positional args (guider merges/compares them itself). The drawavg family
+# additionally REQUIRES at least 2 files.
+_MULTI_INPUT_COMMANDS = _DRAWAVG_COMMANDS | {
+    "drawflame", "drawflamediff", "drawdiff", "drawhist", "drawviolin",
+    "drawscatter", "drawlat",
+}
+# drawflamediff compares exactly two sample sets
+_EXACT_INPUT_COUNT = {"drawflamediff": 2}
+
+# File extensions guider's draw commands can emit
+_DRAW_OUTPUT_EXTS = (".svg", ".png", ".pdf", ".ps", ".eps", ".html", ".json")
+
+# -q options under which a successful draw legitimately writes no file
+_NO_FILE_OPTS = {"SKIPSVG", "JSONREPORT", "TREE"}
+
+# JSON report mode: guider prints the whole call tree, which is far larger than
+# the default 500 KB stdout cap. Read up to this much, then return the report
+# only if it still fits _REPORT_MAX_BYTES once parsed (never a truncated blob).
+_REPORT_READ_BYTES = 8 * 1024 * 1024
+_REPORT_MAX_BYTES = 512 * 1024
+_REPORT_ECHO_BYTES = 2000  # text shown when the report cannot be attached
+
+
+def _snapshot_dir(path: str) -> dict[str, tuple[int, int, int]]:
+    """Map each regular file directly under `path` to (mtime_ns, size, inode)."""
+    snap: dict[str, tuple[int, int, int]] = {}
+    try:
+        with os.scandir(path) as it:
+            for ent in it:
+                try:
+                    if ent.is_file(follow_symlinks=False):
+                        st = ent.stat(follow_symlinks=False)
+                        # guider renames the old output and writes a new inode,
+                        # so the inode catches a rewrite that keeps the same
+                        # size and a coarse mtime
+                        snap[ent.path] = (st.st_mtime_ns, st.st_size, st.st_ino)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return snap
+
+
+def _is_backup_name(path: str) -> bool:
+    """True for the '<name>_old.<ext>' copy guider leaves when it replaces an
+    existing output (UtilMgr.prepareForImageFile)."""
+    return os.path.splitext(os.path.basename(path))[0].endswith("_old")
+
+
+def _changed_outputs(
+    before: dict[str, tuple[int, int, int]],
+    after: dict[str, tuple[int, int, int]],
+) -> list[str]:
+    """New or rewritten draw output files, excluding *_old backups."""
+    out = []
+    for path, sig in after.items():
+        if before.get(path) == sig:
+            continue
+        if not path.lower().endswith(_DRAW_OUTPUT_EXTS) or _is_backup_name(path):
+            continue
+        out.append(path)
+    return sorted(out)
+
+
+def _output_watch_dirs(
+    command: str, output_dir: str, input_paths: list[str]
+) -> list[str]:
+    """Directories guider may write a draw output into.
+
+    With -o <dir> guider writes there. Without it, guider writes next to each
+    input file (UtilMgr.prepareForImageFile); drawconn has no input file and
+    writes to the working directory.
+    """
+    if output_dir:
+        return [os.path.realpath(output_dir)]
+    if command == "drawconn":
+        return [os.getcwd()]
+    dirs = []
+    for p in input_paths:
+        d = os.path.dirname(os.path.realpath(p))
+        if d and d not in dirs:
+            dirs.append(d)
+    # several inputs without -o are merged under the name "merged", which
+    # guider resolves against its working directory (UtilMgr.getInputNames),
+    # i.e. this server's, not the inputs' directory
+    if len(input_paths) > 1:
+        cwd = os.path.realpath(os.getcwd())
+        if cwd not in dirs:
+            dirs.append(cwd)
+    return dirs
+
+
+def _validated_output_files(
+    paths: list[str], inputs: list[str]
+) -> list[str]:
+    """Drop anything the adapter would refuse to read, plus the inputs
+    themselves (an input rewritten in place is not a produced output)."""
+    real_inputs = {os.path.realpath(p) for p in inputs}
+    keep = []
+    for p in paths:
+        real = os.path.realpath(p)
+        if real in real_inputs:
+            continue
+        if adapter._is_sensitive_path(real):  # pylint: disable=protected-access
+            continue
+        keep.append(real)
+    return keep
+
 
 def visualize(
     command: str,
@@ -412,29 +528,49 @@ def visualize(
     draw_layout: str = "",
     top_number: int = 0,
     output_dir: str = "",
+    report: bool = False,
 ) -> GuiderResult:
     """
     Generate performance graphs and visualizations from recorded data files.
 
     Commands: <<COMMANDS>>
 
+    The result's `output_files` lists the absolute paths of the graph files
+    this call created or rewrote (a previous output that guider renamed to
+    `*_old.*` is not listed).
+
     Note: drawconn does NOT read a data file — it's a live scan of the
     current IPC pipe/socket connections. Pass an optional PID via `target`
     to focus the graph on one process; leave both input_file and target
     empty to show all connections.
 
-    The drawavg-family commands (drawavg, drawcpuavg, drawmemavg, drawvssavg,
-    drawrssavg) average data across MULTIPLE recorded files and require
-    `input_files` (a list of >= 2 paths) instead of `input_file`.
+    Multiple input files: drawflame (merged into one graph), drawflamediff
+    (exactly 2 files, baseline first), drawdiff, drawhist, drawviolin,
+    drawscatter and drawlat accept an `input_files` list. The drawavg-family
+    commands (drawavg, drawcpuavg, drawmemavg, drawvssavg, drawrssavg) average
+    data across MULTIPLE recorded files and require `input_files` (>= 2 paths).
+    For these commands, a single `input_file` is accepted as a one-element list
+    (except the drawavg family and drawflamediff).
 
     Every other command requires input_file.
 
+    report=True (drawflame): instead of an SVG, return the call tree as
+    parsed JSON under `report` (guider -q JSONREPORT,SKIPSVG). Nodes are
+    {"cnt": samples, "child": {...}}. Use -q MINWIDTH:<percent> in extra_opts
+    to keep it small; a tree larger than 512 KB is not returned.
+    report=True (drawbug): the dashboard is still written (see output_files)
+    and the machine-readable summary is returned under `report`: verdict
+    (red/amber/green and reasons), device, perf headline numbers, log
+    (levels, event category counts, status), events (crash/ANR files),
+    videos, skipped members, sectionsFailed. Use it to triage a bugrec
+    without reading the HTML.
+
     Args:
         command:     guider sub-command name (e.g. "drawflame")
-        input_file:  path to the recorded data file (-I); required for every
-                     command except drawconn and the drawavg-family
-        input_files: list of >= 2 recorded data file paths, passed as
-                     positional args; required for the drawavg-family commands
+        input_file:  path to the recorded data file; required for every
+                     command except drawconn and those that take input_files
+        input_files: list of recorded data file paths, passed as positional
+                     args; see the multiple-input commands above
         target:      optional PID to focus on; used only by drawconn
                      (ignored by every other command)
         extra_opts:  list of -q KEY[:VALUE] option strings
@@ -446,30 +582,160 @@ def visualize(
                      drawmem/drawmemavg, whose default view has no per-process
                      top-N panel; use drawcpu/drawvss/drawrss for that.
         output_dir:  directory to write the generated graph file to (-o)
+        report:      drawflame or drawbug: return the JSON report (see above)
     """
     if command not in _ALLOWED["visualize"]:
         return _wrong_tool_error(command, "visualize")
 
+    opts = list(extra_opts or [])
+
+    if report:
+        if command not in ("drawflame", "drawbug"):
+            return _err(
+                "report=True is only supported by drawflame and drawbug"
+            )
+        have = {o.split(":", 1)[0].strip().upper() for o in opts}
+        # drawbug still writes its page: only drawflame skips the image #
+        wanted = (
+            ("JSONREPORT",)
+            if command == "drawbug"
+            else ("JSONREPORT", "SKIPSVG")
+        )
+        for key in wanted:
+            if key not in have:
+                opts.append(key)
+
     common_kwargs = {
-        "extra_opts": list(extra_opts or []),
+        "extra_opts": opts,
         "draw_format": draw_format or None,
         "draw_layout": draw_layout or None,
         "top_number": top_number or None,
         "output_dir": output_dir or None,
         "json_output": False,  # visualization produces HTML/SVG output files
     }
+    if report:
+        common_kwargs["max_output_bytes"] = _REPORT_READ_BYTES
+        # with -o guider writes the JSON report of drawflame into
+        # <dir>/guider.out instead of stdout, where it cannot be attached to
+        # the result. drawbug prints its report on stdout even with -o (it
+        # needs -o for its page) #
+        if command != "drawbug":
+            common_kwargs["output_dir"] = None
+
+    # collect the input files this call will read (for output-dir discovery)
+    inputs: list[str] = []
+    if command == "drawconn":
+        pass
+    elif command in _MULTI_INPUT_COMMANDS:
+        if input_files and input_file:
+            return _err("pass either input_file or input_files, not both")
+        inputs = list(input_files or ([input_file] if input_file else []))
+        if command in _DRAWAVG_COMMANDS and len(inputs) < 2:
+            return _err(f"'{command}' requires input_files with at least 2 file paths")
+        if not inputs:
+            return _err(f"'{command}' requires input_file or input_files")
+        exact = _EXACT_INPUT_COUNT.get(command)
+        if exact and len(inputs) != exact:
+            return _err(f"'{command}' requires input_files with exactly {exact} file paths")
+    else:
+        if input_files:
+            return _err(f"'{command}' takes a single input_file, not input_files")
+        if not input_file:
+            return _err("input_file is required for visualize commands")
+        inputs = [input_file]
+
+    # snapshot candidate output directories before running so files this call
+    # produced can be told apart from pre-existing ones
+    watch = _output_watch_dirs(command, output_dir, inputs)
+    before = {d: _snapshot_dir(d) for d in watch}
 
     if command == "drawconn":
         result = adapter.run(command, main_arg=target or None, **common_kwargs)
-    elif command in _DRAWAVG_COMMANDS:
-        if not input_files or len(input_files) < 2:
-            return _err(f"'{command}' requires input_files with at least 2 file paths")
-        result = adapter.run(command, input_files=input_files, **common_kwargs)
+    elif command in _MULTI_INPUT_COMMANDS:
+        result = adapter.run(command, input_files=inputs, **common_kwargs)
     else:
-        if not input_file:
-            return _err("input_file is required for visualize commands")
         result = adapter.run(command, input_file=input_file, **common_kwargs)
+
+    produced: list[str] = []
+    for d in watch:
+        produced += _changed_outputs(before[d], _snapshot_dir(d))
+    result["output_files"] = _validated_output_files(produced, inputs)
+
+    if report:
+        _attach_report(result, command)
+    elif (
+        command != "drawconn"
+        and result.get("ok")
+        and not result["output_files"]
+        and not ({o.split(":", 1)[0].strip().upper() for o in opts} & _NO_FILE_OPTS)
+    ):
+        # guider exits 0 even when a draw command fails (e.g. matplotlib missing,
+        # unparsable input); a draw that wrote no file must not read as success
+        result["ok"] = False
+        result["error"] = (
+            "no output file was produced"
+            + (": " + result["warnings"][-1][:300] if result.get("warnings") else "")
+            + " (see data for guider's output)"
+        )
     return _wrap(result)
+
+
+def _attach_report(result: dict[str, Any], command: str = "drawflame") -> None:
+    """Parse the JSONREPORT stdout of drawflame or drawbug into result["report"].
+
+    On any problem the raw text stays in result["data"] untouched except for
+    the usual cap, and a warning explains why no report was attached.
+    """
+    data = result.get("data")
+    if not isinstance(data, str):
+        return
+    if result.get("truncated"):
+        result.setdefault("warnings", []).append(
+            "report not attached: JSON output exceeded the read limit; "
+            "re-run with -q MINWIDTH:<percent> or stricter filters"
+        )
+        result["data"] = data[:_REPORT_ECHO_BYTES]
+        return
+    objects = adapter._parse_json_stream(data)  # pylint: disable=protected-access
+    if not objects:
+        result.setdefault("warnings", []).append(
+            "report not attached: no JSON found in guider output"
+        )
+        result["data"] = data[:_REPORT_ECHO_BYTES]
+        return
+    # take the report object itself: a size marker in guider's log lines such
+    # as "start checking 'x' [64]..." parses as a one-element JSON array and
+    # would otherwise be picked up as the first object
+    key = "drawbug" if command == "drawbug" else "STACK"
+    tree = next(
+        (o for o in objects if isinstance(o, dict) and key in o), None
+    )
+    if tree is None:
+        result.setdefault("warnings", []).append(
+            "report not attached: no %s found in guider output"
+            % ("drawbug summary" if command == "drawbug" else "call tree (STACK)")
+        )
+        result["data"] = data[:_REPORT_ECHO_BYTES]
+        return
+    if command == "drawbug":
+        # {"drawbug": {<input>: {<summary>}}}: hand over the summary of the
+        # first input, the page itself is listed in output_files #
+        try:
+            tree = list(tree["drawbug"].values())[0]
+        except (AttributeError, IndexError, KeyError, TypeError):
+            pass
+    size = len(json.dumps(tree, ensure_ascii=False, default=str))
+    if size > _REPORT_MAX_BYTES:
+        result.setdefault("warnings", []).append(
+            "report not attached: call tree is %d KB (limit %d KB); "
+            "re-run with -q MINWIDTH:<percent> or stricter filters"
+            % (size // 1024, _REPORT_MAX_BYTES // 1024)
+        )
+        result["data"] = ""
+        return
+    result["report"] = tree
+    # the JSON now lives under `report`; do not echo it a second time
+    result["data"] = ""
 
 
 # ---------------------------------------------------------------------------

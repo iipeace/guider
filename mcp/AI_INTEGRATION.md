@@ -127,7 +127,7 @@ The MCP server process is completely transparent — you never interact with it 
 | `networkTrace` | TCP/packet tracing | bpftcpretrans, bpftcplife, bpfdroptop |
 | `androidPerf` | Android Perfetto/Binder/ATrace | perfetto, bdtop, logand, hprof |
 | `memoryAnalyze` | Memory leak/dup detection | checkdup, leaktop, leaktrace, mtrace |
-| `visualize` | Flame graphs, charts, histograms | drawflame, drawcpu, drawscatter |
+| `visualize` | Flame graphs, charts, histograms, latency histograms, bugrec dashboard | drawflame, drawcpu, drawscatter, drawlat, drawbug |
 | `logAnalyze` | Log streaming/analysis | logkmsg, logdlt, logjrl, convlog |
 | `runCommand` | Generic whitelisted runner | any non-blocked command |
 | `guiderHelp` | Command catalog (no subprocess) | always available |

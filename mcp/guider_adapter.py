@@ -31,6 +31,10 @@ from guider_catalog import BLOCKED_COMMANDS, BLOCKED_OPTS, CATALOG, get_catalog_
 # Constants
 # ---------------------------------------------------------------------------
 MAX_OUTPUT_BYTES: int = 500 * 1024          # 500 KB — truncate beyond this
+# Upper bound for a caller-requested larger read limit (run(max_output_bytes=)).
+# Used only by callers that post-process the output down to MAX_OUTPUT_BYTES
+# themselves (e.g. visualize's JSON report mode); never returned as-is.
+MAX_OUTPUT_READ_LIMIT: int = 16 * 1024 * 1024
 MAX_CONCURRENT_CALLS: int = 3               # global concurrency limit
 MAX_DURATION_SEC: int = 300                 # matches openapi/guider-rest.py's Field(ge=1, le=300)
 MAX_EXTRA_OPTS_COUNT: int = 50              # fail fast on a runaway/hallucinated opts list
@@ -96,6 +100,7 @@ _MAIN_ARG_PATH_COMMANDS = {
     "drawhist", "drawio", "drawleak", "drawmem", "drawmemavg", "drawnet",
     "drawpri", "drawpsi", "drawreq", "drawrss", "drawrssavg", "drawscatter",
     "drawstack", "drawtime", "drawviolin", "drawvss", "drawvssavg",
+    "drawlat", "drawbug",
 }
 
 # Commands whose main_arg embeds a path alongside a non-path field via a
@@ -305,6 +310,7 @@ class GuiderAdapter:
         draw_layout: str | None = None,
         top_number: int | None = None,
         output_dir: str | None = None,
+        max_output_bytes: int | None = None,
     ) -> dict[str, Any]:
         """
         Run a guider command and return a structured result envelope.
@@ -315,9 +321,10 @@ class GuiderAdapter:
             interval:     sampling interval in seconds (-i N)
             extra_opts:   list of extra -q KEY[:VALUE] strings
             input_file:   -I <file> for offline analysis commands
-            input_files:  positional multi-file input for drawavg-family commands
-                          (e.g. drawavg/drawcpuavg/drawmemavg/drawvssavg/drawrssavg,
-                          which require >= 2 files); mutually exclusive with input_file
+            input_files:  positional multi-file input for draw commands
+                          (drawavg-family requires >= 2 files; drawflame/drawflamediff/
+                          drawdiff/drawhist/drawviolin/drawscatter/drawlat accept 1+);
+                          mutually exclusive with input_file
             target_pid:   -g <pid/name> for per-process targeting
             device_id:    Android device serial (validated)
             timeout_sec:  wall-clock timeout; defaults to duration+30
@@ -327,6 +334,11 @@ class GuiderAdapter:
             draw_layout:  -L <RES:PER> graph layout spec for draw commands
             top_number:   -T <N> top-N number for draw commands
             output_dir:   -o <dir> output directory for draw commands
+            max_output_bytes: stdout truncation limit; defaults to
+                          MAX_OUTPUT_BYTES and is clamped to
+                          [MAX_OUTPUT_BYTES, MAX_OUTPUT_READ_LIMIT]. A caller
+                          raising it must shrink the result itself before
+                          returning it to the model.
 
         Returns:
             dict with keys: ok, command, timestamp, duration_sec,
@@ -587,6 +599,11 @@ class GuiderAdapter:
                     return envelope
             output_dir = real_out
 
+        # stdout truncation limit (never below the default cap)
+        out_limit = MAX_OUTPUT_BYTES
+        if max_output_bytes:
+            out_limit = min(MAX_OUTPUT_READ_LIMIT, max(MAX_OUTPUT_BYTES, int(max_output_bytes)))
+
         # determine duration
         run_duration: int | None = None
         if meta["streaming"]:
@@ -644,8 +661,8 @@ class GuiderAdapter:
             raw = out.decode("utf-8", errors="replace")
 
             # truncation check
-            if len(out) > MAX_OUTPUT_BYTES:
-                raw = out[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
+            if len(out) > out_limit:
+                raw = out[:out_limit].decode("utf-8", errors="replace")
                 envelope["truncated"] = True
 
             # parse JSON
