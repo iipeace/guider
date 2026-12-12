@@ -7,7 +7,7 @@ __module__ = "guider"
 __credits__ = "Peace Lee"
 __license__ = "GPLv2"
 __version__ = "3.9.9"
-__revision__ = "261208"
+__revision__ = "261212"
 __maintainer__ = "Peace Lee"
 __email__ = "iipeace5@gmail.com"
 __repository__ = "https://github.com/iipeace/guider"
@@ -32024,7 +32024,16 @@ class LogMgr(object):
             )
 
     @staticmethod
-    def getKmsg(line=0):
+    def getKmsg(line=None):
+        """Return the kernel log records as a list of formatted lines.
+        line: how many of the LAST records to return. Omitted/None means all
+        of them; an explicit 0 (or a negative number) means none. It used to
+        default to 0 and slice logs[-0:], which is the WHOLE list, so a
+        caller that asked for 0 lines (e.g. DMESG:0, NRKLOG:0) got everything.
+        """
+        if line is not None and line <= 0:
+            return []
+
         try:
             fd = os.open(SysMgr.kmsgPath, os.O_RDONLY | os.O_NONBLOCK)
         except:
@@ -32044,7 +32053,7 @@ class LogMgr(object):
             os.close(fd)
 
         retList = []
-        for log in logs[-line:]:
+        for log in logs if line is None else logs[-line:]:
             pos = log.find(";")
 
             meta = log[:pos].split(",")
@@ -32071,7 +32080,9 @@ class LogMgr(object):
 
                 retList.append("[%s] (%s) %s: %s" % (ltime, level, name, log))
 
-        return retList[-line:]
+        # line is None -> all records; line > 0 is guaranteed past the guard
+        # at the top, so [-line:] is a real "last N" here #
+        return retList if line is None else retList[-line:]
 
     @staticmethod
     def printKmsg(console=False):
@@ -55723,6 +55734,12 @@ class SysMgr(object):
     llmPeriodicInterval = 0  # interval in seconds (0 = disabled)
     llmAiThreads = []  # list of active AI analysis threads (for join at exit)
     thrEvtCorrTs = {}  # {event_name: [uptime_timestamps]}
+    thrEvtAlias = (
+        {}
+    )  # {stable_event_key: event_name used while the event stays active}
+    watcherCmdList = (
+        {}
+    )  # {pid of a watcher child: the command line it was launched with}
     thrEvtCorrGroups = (
         {}
     )  # {group_name: {members, window, minMatch, commands, oneshot, refresh}}
@@ -55968,6 +55985,9 @@ class SysMgr(object):
     overcommitFd = None
     fifoFdList = {}  # {path: fd} for non-blocking FIFO monitoring
     bpfThrFds = {}  # {metric_name: {key: fd}} for BPF threshold monitoring
+    bpfThrProgFds = (
+        []
+    )  # fds (programs, perf events) opened by the last initBpfThreshold()
 
     absColorEnable = False
     affinityEnable = False
@@ -56754,10 +56774,16 @@ Commands:
 
     @staticmethod
     def getStatVars(obj, diff=0):
+        ioStr = ""
         if obj:
-            mcpuStr, sysCpuStr = SysMgr.getCpuUsageStr(
-                obj, diff if diff else SysMgr.uptimeDiff
-            )
+            _diff = diff if diff else SysMgr.uptimeDiff
+            mcpuStr, sysCpuStr = SysMgr.getCpuUsageStr(obj, _diff)
+
+            """ iowait of the same interval as [SYS]: it is a separate field AFTER the [SYS: cpu/mem] one, so whatever
+            reads that field keeps reading it as before """
+            _io = getattr(obj, "iowaitDiff", 0) / (_diff if _diff > 0.9 else 1)
+            _io = min(max(_io, 0), 100)
+            ioStr = " [IO: %d%%]" % _io
 
             rssStr = obj.getMemUsage()
 
@@ -56767,9 +56793,10 @@ Commands:
         else:
             procInfo = mcpuStr = rssStr = sysCpuStr = sysMemStr = "?"
 
-        sysStatStr = "[SYS: %s/%s] [%s: %s/%s]" % (
+        sysStatStr = "[SYS: %s/%s]%s [%s: %s/%s]" % (
             sysCpuStr,
             sysMemStr,
+            ioStr,
             procInfo,
             mcpuStr,
             rssStr,
@@ -56785,6 +56812,7 @@ Commands:
             if diff == 0:
                 diff = 0.1
             cpuUsage = [0, 0, 0, 100]
+            obj.iowaitDiff = 0
 
         ttime = cpuUsage[0] / diff
         utime = cpuUsage[1] / diff
@@ -56796,7 +56824,9 @@ Commands:
         mcpuStr = "%s(U%d%%+S%d%%)" % (mcpu, utime, stime)
 
         ctime = 100 - (cpuUsage[3] / diff)
-        ctime = ctime if ctime > 0 else 0
+        """ a CPU that went offline/online between two reads makes the idle delta negative or far too large: the
+        usage of the whole system stays inside 0..100 """
+        ctime = min(max(ctime, 0), 100)
         sysCpuStr = "%d%%" % ctime
         if color:
             sysCpuStr = UtilMgr.convCpuColor(ctime, sysCpuStr)
@@ -57790,9 +57820,34 @@ Commands:
             SysMgr.saveSysStats()
 
     @staticmethod
-    def addEventInfo(event, pid):
+    def addEventInfo(event, pid, cmd=None):
         SysMgr.eventCommandList.setdefault(event, [])
         SysMgr.eventCommandList[event].append(pid)
+        if cmd is not None:
+            SysMgr.watcherCmdList[pid] = cmd
+
+    @staticmethod
+    def hasLiveWatcher(event, cmd=None):
+        """Return True if a watcher child registered for the event name is still running: a watcher is launched only
+        once per event name, otherwise the threshold update (CMD_UPDATE, UPDATETHRESHOLD) that applies the same entries
+        again would run every one of them twice.
+
+        The event name only holds the filter and the name of the entry, so two entries that differ in the path, the
+        thread or the target have the SAME name: cmd (the command line that is to be launched) tells them apart, and
+        only a live watcher that runs the same command line counts"""
+        try:
+            for pid in SysMgr.eventCommandList.get(event, []):
+                if not SysMgr.isAlive(pid):
+                    continue
+                if cmd is None:
+                    return True
+                if SysMgr.watcherCmdList.get(pid) == cmd:
+                    return True
+        except SystemExit:
+            sys.exit(0)
+        except:
+            pass
+        return False
 
     @staticmethod
     def updateEventStatus():
@@ -58004,15 +58059,25 @@ Commands:
         condMin = 0
         condMax = SysMgr.maxSize
 
+        """ TRIM is a time in seconds and the timeline has second granularity: accept a fractional value (it is
+        truncated), TRIMIDX is an index and stays an integer """
+        if "TRIM" in SysMgr.environList:
+
+            def _conv(val):
+                return long(float(val))
+
+        else:
+            _conv = long
+
         try:
             if len(trim) == 1:
-                condMin = long(trim[0])
+                condMin = _conv(trim[0])
             elif len(trim) >= 2:
                 if trim[0].strip():
-                    condMin = long(trim[0])
+                    condMin = _conv(trim[0])
 
                 if trim[1].strip():
-                    condMax = long(trim[1])
+                    condMax = _conv(trim[1])
         except SystemExit:
             sys.exit(0)
         except:
@@ -64834,13 +64899,24 @@ Commands:
 
                 cmd = [logList[name]] + common
 
+                if SysMgr.hasLiveWatcher(event, cmd):
+                    SysMgr.printInfo(
+                        "the watcher for '%s' is already running" % event
+                    )
+                    continue
+
                 mute = "UNMUTE" not in SysMgr.environList
 
                 ret = SysMgr.launchGuider(
-                    cmd, mute=mute, pipe=False, stderr=True
+                    cmd,
+                    mute=mute,
+                    pipe=False,
+                    stderr=True,
+                    killOnParentExit=True,
+                    keepFilter=False,
                 )
                 if ret > 0:
-                    SysMgr.addEventInfo(event, ret)
+                    SysMgr.addEventInfo(event, ret, cmd)
 
     @staticmethod
     def closeFifoFds():
@@ -64859,9 +64935,15 @@ Commands:
 
     @staticmethod
     def closeBpfThrFds():
+        """every fd is closed ONCE: the maps are listed in both bpfThrFds and bpfThrProgFds, and a second close of a
+        number that was already closed (and may belong to another thread by then) would close that other fd
+        """
+        _closed = set()
+
         def _close_item(val):
             if isinstance(val, int) and not isinstance(val, bool):
-                if val >= 0:
+                if val >= 0 and val not in _closed:
+                    _closed.add(val)
                     try:
                         os.close(val)
                     except Exception:
@@ -64877,6 +64959,23 @@ Commands:
             for v in list(SysMgr.bpfThrFds.values()):
                 _close_item(v)
             SysMgr.bpfThrFds = {}
+
+        """ detach the programs of the previous initBpfThreshold(): closing their program and perf event fds is all that
+        is needed for the kernel to stop running them. Only the fds opened by that call are closed (not
+        BpfMgr.detachAll(), which closes every fd of the process), and they are also dropped from the shared list so
+        that nothing closes them a second time """
+        if SysMgr.bpfThrProgFds:
+            _old = set(SysMgr.bpfThrProgFds)
+            for fd in SysMgr.bpfThrProgFds:
+                if fd in _closed:
+                    continue
+                _closed.add(fd)
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            BpfMgr._openFds = [x for x in BpfMgr._openFds if x not in _old]
+            SysMgr.bpfThrProgFds = []
 
     @staticmethod
     def closeProcFds():
@@ -65027,6 +65126,19 @@ Commands:
 
     @staticmethod
     def initBpfThreshold(data):
+        """Initialize BPF-based threshold monitoring (see _initBpfThresholdBody) and remember the program/perf event
+        fds it opened, so that the next initialization (CMD_RELOAD, CMD_UPDATE, UPDATETHRESHOLD) can close them
+        instead of leaving the previous programs attached next to the new ones
+        """
+        SysMgr.closeBpfThrFds()
+        base = len(BpfMgr._openFds)
+        try:
+            SysMgr._initBpfThresholdBody(data)
+        finally:
+            SysMgr.bpfThrProgFds = list(BpfMgr._openFds[base:])
+
+    @staticmethod
+    def _initBpfThresholdBody(data):
         """Initialize BPF-based threshold monitoring (RUNQLAT/BLKLAT/FUNCCOUNT/FUNCLAT/FUNCDATA).
 
         Creates BPF maps and loads/attaches programs for each active metric type.
@@ -65034,6 +65146,11 @@ Commands:
         """
         SysMgr.closeBpfThrFds()
         SysMgr.bpfThrWarnedSet = set()
+
+        """ the maps below are recreated and start from zero: drop the baselines of the previous maps, otherwise the
+        per-pid deltas stay <= 0 until the new cumulative values catch up with the old ones """
+        TaskAnalyzer._bpf_perpid_prev.clear()
+        TaskAnalyzer._bpf_perpid_idle.clear()
 
         # skip root check if no entry actually needs BPF programs loaded
         # only recognized metric names trigger BPF initialization
@@ -65205,6 +65322,13 @@ Commands:
                                 )
                                 if perpid_fd >= 0:
                                     pid_entries[func] = perpid_fd
+                                else:
+                                    SysMgr.printWarn(
+                                        "BPF threshold: failed to create the per-process map for FUNCCOUNT '%s', "
+                                        "the process/thread filter is ignored (system-wide count)"
+                                        % func,
+                                        always=True,
+                                    )
                             prog_insns = BpfMgr.genSimpleCountProg(
                                 cnt_fd, perpid_fd
                             )
@@ -65278,6 +65402,13 @@ Commands:
                                 )
                                 if perpid_fd >= 0:
                                     pid_entries[func] = perpid_fd
+                                else:
+                                    SysMgr.printWarn(
+                                        "BPF threshold: failed to create the per-process map for '%s', "
+                                        "the process/thread filter is ignored (system-wide)"
+                                        % func,
+                                        always=True,
+                                    )
                             entry_insns = BpfMgr.genEntryTimeProg(ts_fd)
                             exit_insns = BpfMgr.genReturnLatProg(
                                 ts_fd, hist_fd, perpid_fd
@@ -65406,6 +65537,13 @@ Commands:
                             entries[func] = cnt_fd
                             if perpid_fd >= 0:
                                 pid_entries[func] = perpid_fd
+                            elif _has_filter:
+                                SysMgr.printWarn(
+                                    "BPF threshold: failed to create the per-process map for '%s', "
+                                    "the process/thread filter is ignored (system-wide)"
+                                    % func,
+                                    always=True,
+                                )
                             _lbl = (
                                 "enabled"
                                 if val.get("apply") == "true"
@@ -65573,11 +65711,23 @@ Commands:
 
                 cmd = [funcList[name]] + common
 
+                if SysMgr.hasLiveWatcher(event, cmd):
+                    SysMgr.printInfo(
+                        "the watcher for '%s' is already running" % event
+                    )
+                    continue
+
                 ret = SysMgr.launchGuider(
-                    cmd, mute=mute, pipe=False, stderr=True, copyOpt=False
+                    cmd,
+                    mute=mute,
+                    pipe=False,
+                    stderr=True,
+                    copyOpt=False,
+                    killOnParentExit=True,
+                    keepFilter=False,
                 )
                 if ret > 0:
-                    SysMgr.addEventInfo(event, ret)
+                    SysMgr.addEventInfo(event, ret, cmd)
 
     @staticmethod
     def initFdTraceWatcher(data):
@@ -65758,13 +65908,24 @@ Commands:
 
                 cmd = ["bpfsnoop", tp] + common
 
+                if SysMgr.hasLiveWatcher(event, cmd):
+                    SysMgr.printInfo(
+                        "the watcher for '%s' is already running" % event
+                    )
+                    continue
+
                 mute = "UNMUTE" not in SysMgr.environList
 
                 ret = SysMgr.launchGuider(
-                    cmd, mute=mute, pipe=False, stderr=True
+                    cmd,
+                    mute=mute,
+                    pipe=False,
+                    stderr=True,
+                    killOnParentExit=True,
+                    keepFilter=False,
                 )
                 if ret > 0:
-                    SysMgr.addEventInfo(event, ret)
+                    SysMgr.addEventInfo(event, ret, cmd)
 
     @staticmethod
     def applyThreshold(update=False):
@@ -73995,6 +74156,14 @@ Examples:
     - {2:1} with runtime-enable BPF threshold via CMD_ENABLETHR (set preload:true + tgroup:<name> in bpf entry)
         # {0:1} {1:1} -C guider.conf (CMD_ENABLETHR:<name> activates; CMD_DISABLETHR:<name> deactivates)
 
+    - {2:1} with event-driven watchers for logs, functions and open file descriptors (see "log" / "func" / "fdtrace" in guider.conf)
+        # {0:1} {1:1} -C guider.conf
+      (each watcher runs in a child process and sends a notification to this process when its filter matches;
+       the log filter patterns joined by "+" are OR-ed, and a child is requested to exit when this process dies;
+       the BPF items need root privilege and a kernel with BPF support, a metric without any armed entry is drained
+       every interval so that its stale counts are not evaluated when it is armed again;
+       p50/p99/maxlat of the BPF histograms have the power-of-two resolution and are the lower bound of the bucket)
+
     - {2:1} without threshold condition until CMD_RELOAD event is received
         # {0:1} {1:1} -q NOTHRESHOLD
 
@@ -75490,6 +75659,7 @@ Options:
                         + "\n"
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Unlike fperf (sampling), bpftop captures every invocation accurately
@@ -76040,6 +76210,9 @@ Options:
 """
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
+    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);
+                                enlarge it when the 'events lost' warning appears
 
 Notes:
     - Output columns: TIME | D | COMM(TID) | COMM(TGID) | [UID GID] | [CPU] | [ELAPSED] | [RET] | ARGS
@@ -76276,8 +76449,11 @@ Examples:
                                 (sched_switch tracepoint, ns metric)
                                 supports: -q ELAPFILTER, -q AVGFILTER, -q BTSORTBY, -q ADDUSERSTACK, -g COMM|PID
     -q  EVENT:page-fault-major  sample stacks on major (disk-bound) page faults instead of
-                                on-CPU time (PERF_COUNT_SW_PAGE_FAULTS_MAJ, 1 sample/fault)
+                                on-CPU time (PERF_COUNT_SW_PAGE_FAULTS_MAJ, 1 sample/fault);
+                                any other value is ignored with a warning (on-CPU sampling)
     -q  FAULTSTACK              alias for -q EVENT:page-fault-major
+    -q  FUNCONLY                merge the samples of one function: remove "+0x<offset>" of the leaf symbol
+    -q  NOIDLE                  do not count the samples of the idle tasks (pid 0): a quiet system is not all idle
     -q  DRAWFLAME               auto-generate flamegraph SVG when monitoring ends
                                 (saved as guider.bpfstacktop.svg in current directory)
     -q  CONTINUOUS:<SEC>[:<KEEP>]  keep re-running in <SEC>-second windows, rotating the
@@ -76293,6 +76469,7 @@ Examples:
                         + "\n"
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Samples which kernel function is on-CPU at 99Hz (or -q FREQ:N)
@@ -76366,6 +76543,7 @@ Examples:
                         + "\n"
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Attaches to sched_switch tracepoint to measure off-CPU blocking time per kernel stack
@@ -76433,6 +76611,7 @@ Examples:
                         + _bpf_samp_cond_opts
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Tracks block_rq_issue and block_rq_complete tracepoints
@@ -76499,6 +76678,7 @@ Options:
 """
                     helpStr += _bpf_ai_opts
                     helpStr += """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Default: measures hardware IRQ handler execution time (irq_handler_entry/exit)
@@ -76574,7 +76754,10 @@ Options:
     -q  MIGRATIONCORE           also track CPU migrations aggregated per destination core;
                                 shows per-interval per-core migration bar chart
                                 (attaches to sched/sched_migrate_task tracepoint)
-    -q  PERCORE                 show per-CPU breakdown of runqueue latency histogram
+    -q  PERCORE                 show a per-CPU runqueue latency histogram after the global one
+                                (-J adds the cpuHistogram key; the CPU is the one that ran the next task)
+    -q  PRINTSUMMARY            print the cumulative histogram when it ends, without -o
+                                (-J prints it as a last {"summary": ...} object)
     -q  CONTINUOUS:<SEC>[:<KEEP>]  keep re-running in <SEC>-second windows, rotating the
                                 output file each round (deletes oldest beyond <KEEP>);
                                 each window runs in a fresh process (no shared state)
@@ -76584,6 +76767,7 @@ Options:
                         + "\n"
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Attaches to sched_wakeup + sched_wakeup_new + sched_switch tracepoints
@@ -76675,12 +76859,16 @@ Options:
 """
                         + _bpf_nosummary_opt
                         + """
+    -q  SORT:<KEY>              order the table by a column: cpu (default) | rqavg | rq | sleep | rd | wr |
+                                iowavg | iow | iowcnt | other | thr (descending); the summary line is not changed
+    -q  TOPN:<N>                show only the first N rows of the table (default: all rows)
     -q  JSONEACH                with -J -o: emit one JSON object per (tick, task)
                                 row per line (true JSONL), instead of the default
                                 one-combined-object-per-tick shape -- for feeding
                                 drawscatter directly
 """
                         + _bpf_jo_opts
+                        + "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n"
                         + """
 Notes:
     - CPU%: on-CPU time via sched_switch (own attach, independent of bpfwaittop)
@@ -76768,6 +76956,7 @@ Examples:
 """
                         + _bpf_nosummary_opt
                         + _bpf_jo_opts
+                        + "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n"
                         + """
 Notes:
     - Attaches to mm_vmscan_direct_reclaim_begin/end tracepoints
@@ -76820,6 +77009,7 @@ Examples:
                         + _bpf_jo_opts
                     )
                     helpStr += _bpf_nosummary_opt
+                    helpStr += "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n"
                     helpStr += """
 Notes:
     - Attaches to workqueue_execute_start/end tracepoints for execution latency
@@ -76860,6 +77050,7 @@ Examples:
                         + "\n"
                         + _bpf_eab_opts
                         + """
+    -q  ADDLOCKADDR             group by the futex address of the lock (with ADDUSERSTACK: stack of the longest waiter)
     -q  PROCCOMMFILTER:<pat>    filter by process name (Python-level, wildcard supported)
     -q  DRAWFLAME               auto-generate flamegraph SVG (weight = ms blocked) when
                                 monitoring ends (saved as guider.bpflocktop.svg)
@@ -76870,6 +77061,7 @@ Examples:
                         + _bpf_nosummary_opt
                         + _bpf_samp_cond_opts
                         + _bpf_jo_opts
+                        + "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n"
                         + """
 Notes:
     - Attaches kprobe to futex_wait (entry + return)
@@ -76919,7 +77111,8 @@ Examples:
                         + _bpf_stack_opts
                         + """
     -q  ACCU                    accumulate allocations until stopped (no per-interval reset)
-                                useful for catching short-lived allocation storms (stop with Enter or -R)
+                                useful for catching short-lived allocation storms (stop with Enter or -R;
+                                stdin is read only on a terminal, otherwise only -R stops it)
     -q  NOSUMMARY               suppress final summary when saving with -o or using ACCU
     -q  DRAWFLAME               auto-generate flamegraph SVG (weight = bytes outstanding)
                                 from the final summary (saved as guider.bpfkleaktop.svg)
@@ -76927,6 +77120,7 @@ Examples:
 """
                         + _bpf_samp_cond_opts
                         + _bpf_jo_opts
+                        + "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n"
                         + """
 Notes:
     - Tracks outstanding (un-freed) kernel allocations via __kmalloc + kfree kprobes
@@ -76993,6 +77187,7 @@ Examples:
                         + _bpf_samp_cond_opts
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Attaches kprobe to binder_ioctl (entry + return) to measure caller-side blocking time
@@ -77078,6 +77273,9 @@ Output format:
     TXN_ID  : transaction debug_id — REQ and its REPLY share the same ID for correlation
     FROM    : caller process (TGID) and calling thread (TID) comm
     TO      : target process (TGID) and server thread (TID) comm (0 if not yet dispatched)
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
+    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);
+                                enlarge it when the 'events lost' warning appears
 
 Notes:
     - Attaches to binder/binder_transaction tracepoint (no aggregation — each event immediately)
@@ -77150,6 +77348,7 @@ Options:
                         + "\n"
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - SyncTx:  sync calls sent by this process this interval (delta count, blocking as caller)
@@ -77217,6 +77416,7 @@ Examples:
                                 each window runs in a fresh process (no shared state)
 """
                         + _bpf_jo_opts
+                        + "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);\n                                enlarge it when the 'events lost' warning appears\n"
                         + """
 Notes:
     - Attaches to tcp/tcp_retransmit_skb tracepoint (Linux 4.15+)
@@ -77266,6 +77466,7 @@ Options:
                         + _bpf_samp_cond_opts
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Attaches to skb/kfree_skb tracepoint to intercept all dropped packets
@@ -77325,6 +77526,7 @@ Examples:
                                 each window runs in a fresh process (no shared state)
 """
                         + _bpf_jo_opts
+                        + "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);\n                                enlarge it when the 'events lost' warning appears\n"
                         + """
 Notes:
     - Attaches to tcp/tcp_probe tracepoint (Linux 4.15+)
@@ -77365,6 +77567,7 @@ Options:
     -q  UPTIME                  show uptime (seconds since boot) instead of HH:MM:SS
 """
                         + _bpf_jo_opts
+                        + "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);\n                                enlarge it when the 'events lost' warning appears\n"
                         + """
 Notes:
     - Attaches to sock/inet_sock_set_state tracepoint (Linux 4.16+)
@@ -77414,6 +77617,8 @@ Examples:
                         + _bpf_samp_cond_opts
                         + _bpf_jo_opts
                         + """
+    -q  TOPN:<N>                show only the first N rows of the table (default: 20)
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Attaches XDP program to NIC driver; captures all IPv4 flows (TCP/UDP/ICMP)
@@ -77457,6 +77662,9 @@ Options:
 """
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
+    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);
+                                enlarge it when the 'events lost' warning appears
 
 Notes:
     - Attaches XDP program to NIC; emits per-packet metadata via perf ring buffer
@@ -77499,6 +77707,8 @@ Examples:
                         + _bpf_samp_cond_opts
                         + _bpf_jo_opts
                         + """
+    -q  TOPN:<N>                show only the first N rows of the table (default: 10)
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - XDP program records packet arrival ktime; tcp/tcp_probe tracepoint computes delta
@@ -77557,6 +77767,7 @@ Options:
 """
                         + _bpf_samp_cond_opts
                         + _bpf_jo_opts
+                        + "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n"
                         + """
 Notes:
     - Output leaf shows: sym(0xaddr)[COMM(TGID)] for per-process attribution
@@ -77640,6 +77851,7 @@ Options:
                         + """
 """
                         + _bpf_jo_opts
+                        + "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);\n                                enlarge it when the 'events lost' warning appears\n"
                         + """
 Notes:
     - Unlike bpfwatchtop (aggregated), bpfwatch prints each watchpoint hit immediately
@@ -77707,6 +77919,9 @@ Options:
                         + "\n"
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
+    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);
+                                enlarge it when the 'events lost' warning appears
 
 Notes:
     - Attaches BPF to LSM security_file_open hook (covers ALL file opens including
@@ -77787,6 +78002,7 @@ Options:
                         + "\n"
                         + _bpf_samp_cond_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Supported on Linux and Android (kernel 4.7+ with BPF kprobe support); requires root privilege
@@ -77880,6 +78096,8 @@ Options:
                                        -q TOPFILE,FILEFILTER:*.db  → only database files
     -q  ADDUSERSTACK            capture user call stack per syscall via BPF STACK_TRACE map;
                                   displays stacked output sorted by total elapsed (combine with DRAWFLAME for SVG)
+    -q  BTFILTER:<PATTERN>      (with ADDUSERSTACK) show only the groups whose user stack contains PATTERN (wildcard: *name*)
+    -q  IGNBTFILTER:<PATTERN>   (with ADDUSERSTACK) hide the groups whose user stack contains PATTERN
     -q  ADDTASKSTACK            label each syscall group with comm[tid] (implies stacked output)
     -q  ADDPROCSTACK            label each syscall group with comm[tgid] (implies stacked output)
     -q  ADDCOMMSTACK            label each syscall group with comm name (implies stacked output)
@@ -77908,6 +78126,7 @@ Options:
                         + _bpf_samp_cond_opts
                         + _bpf_ai_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Uses raw_syscalls/sys_enter+sys_exit tracepoints to measure per-syscall latency
@@ -78013,6 +78232,8 @@ Options:
     -R  <SEC>                   set capture duration in seconds
     -H  <N>                     limit user stack depth (default: unlimited, with ADDUSERSTACK)
     -q  ADDUSERSTACK            capture and display user-space call stack per event
+    -q  BTFILTER:<PATTERN>      show only the exit events whose user stack contains PATTERN (wildcard: *name*)
+    -q  IGNBTFILTER:<PATTERN>   hide the exit events whose user stack contains PATTERN (needs ADDUSERSTACK)
     -q  SHOWENTRY               also emit entry events (D=">") in addition to return events (D="<")
     -q  MUTE                    suppress per-event output; useful for silent filtering with -o
     -q  CMDLINE                 replace COMM with full cmdline (cached per TGID)
@@ -78054,6 +78275,9 @@ Options:
 """
                         + _bpf_jo_opts
                         + """
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
+    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);
+                                enlarge it when the 'events lost' warning appears
 
 Notes:
     - Uses raw_syscalls/sys_enter+sys_exit tracepoints; emits per-event records
@@ -78161,7 +78385,9 @@ Examples:
                         + _bpf_iR
                         + """    -q  SIGFILTER:<N>           show only signal number N (e.g. SIGFILTER:9 = SIGKILL)
     -q  IGNORESELF              exclude events where sender == target (self-signals)
+    -q  KEEPCOMM                record the sender/target names inside the BPF program, so processes that exited before the read are not shown as '?'
     -J                          output in JSON format
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Attaches to signal/signal_generate tracepoint (covers both user and kernel signals)
@@ -78203,8 +78429,11 @@ Examples:
                         + _bpf_iR
                         + """    -H  <LEVEL>                 enable user stack trace (e.g. -H 1)
     -q  ADDUSERSTACK            show user-space call stack for each entry
+    -q  BTFILTER:<PATTERN>      show only the entries whose user stack contains PATTERN (wildcard: *name*)
+    -q  IGNBTFILTER:<PATTERN>   hide the entries whose user stack contains PATTERN (needs -H, ADDUSERSTACK)
                                 (captured at fork time, in the parent's context)
     -J                          output in JSON format
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Attaches to sched/sched_process_exec tracepoint
@@ -78236,10 +78465,22 @@ Examples:
                         "\nOptions:\n"
                         + _bpf_iR
                         + """    -J                          output in JSON format
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
+    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64, 128 with ARGV);
+                                enlarge it when the 'events lost' warning appears
+    -q  ARGV                    print the arguments of the executed program, read by BPF at the entry of execve/execveat
+                                so even the program that ends immediately is shown (Linux 5.5+); raw_syscalls/sys_enter is
+                                used instead on the kernels without syscalls/sys_enter_execve (called for every syscall)
+    -q  ARGNUM:<N>              number of the arguments to print with ARGV (default: 8); ARGLEN is reduced to fit 384 bytes
+    -q  ARGLEN:<N>              bytes of each argument to print with ARGV, rounded up to a multiple of 8 (default: 32);
+                                ARGNUM is reduced to fit 384 bytes when only ARGLEN is given
+                                ARGNUM * ARGLEN must be 384 or less when both are given, or 8 x 32 is used
+    -q  SKIPSELF                skip the exec() events of this process
 
 Notes:
-    - Attaches to sched/sched_process_exec tracepoint
-    - Streams exec events: TIME | PID | COMM | FILENAME
+    - Attaches to sched/sched_process_exec tracepoint (and syscalls/sys_enter_execve{,at} with ARGV)
+    - With ARGV, FILENAME is shortened to its last 30 characters so ARGS fits in the terminal width (-q NOCUT shows the whole line)
+    - Streams exec events: TIME | PROCESS(PID) | PARENT(PPID) | FILENAME (| ARGS with ARGV)
     - Requires root privilege and kernel BPF support (Linux 4.9+)
                     """
                     )
@@ -78250,6 +78491,12 @@ Examples:
 
     - Stream for 30 seconds
         # {0:1} {1:1} -R 30
+
+    - Stream exec() events with the arguments
+        # {0:1} {1:1} -q ARGV
+
+    - Stream exec() events with up to 16 arguments of 16 bytes
+        # {0:1} {1:1} -q ARGV,ARGNUM:16,ARGLEN:16
                         """.format(
                         cmd, mode
                     )
@@ -78264,12 +78511,15 @@ Examples:
                         + _bpf_iR
                         + """    -H  <LEVEL>                 enable user stack trace (e.g. -H 1)
     -q  ADDUSERSTACK            show user-space call stack for each entry
+    -q  BTFILTER:<PATTERN>      show only the entries whose user stack contains PATTERN (wildcard: *name*)
+    -q  IGNBTFILTER:<PATTERN>   hide the entries whose user stack contains PATTERN (needs -H, ADDUSERSTACK)
     -q  DRAWFLAME               generate a flame graph SVG from captured stacks
                                 (requires -q ADDUSERSTACK -H)
     -J                          output in JSON format
     -q  CONTINUOUS:<SEC>[:<KEEP>]  keep re-running in <SEC>-second windows, rotating the
                                 output file each round (deletes oldest beyond <KEEP>);
                                 each window runs in a fresh process (no shared state)
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Tracks MAP_ANONYMOUS mmap() calls via syscalls tracepoint
@@ -78302,12 +78552,18 @@ Examples:
                         + _bpf_iR
                         + """    -H  <LEVEL>                 enable user stack trace (e.g. -H 1)
     -q  ADDUSERSTACK            show user-space call stack for each entry
+    -q  BTFILTER:<PATTERN>      show only the entries whose user stack contains PATTERN (wildcard: *name*)
+    -q  IGNBTFILTER:<PATTERN>   hide the entries whose user stack contains PATTERN (needs -H, ADDUSERSTACK)
+    -q  ADDMMAP                 also track anonymous mmap/munmap allocations
+    -q  SHOWADDR                show the most recent live allocation address per process
+    -q  MINTHRESH:<BYTES>       show only the entries whose outstanding bytes >= BYTES
     -q  DRAWFLAME               generate a flame graph SVG from captured stacks
                                 (requires -q ADDUSERSTACK -H)
     -J                          output in JSON format
     -q  CONTINUOUS:<SEC>[:<KEEP>]  keep re-running in <SEC>-second windows, rotating the
                                 output file each round (deletes oldest beyond <KEEP>);
                                 each window runs in a fresh process (no shared state)
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Attaches uprobes to malloc/calloc/realloc/memalign/free in libc
@@ -78341,11 +78597,23 @@ Examples:
                         + """    -J                          output in JSON format
     -q  IOURING                 also track io_uring_enter call count/latency per process
                                 (raw_syscalls sys_enter/sys_exit, no io_uring tracepoint ABI risk)
+    -q  SHOWFD                  show one row per (process, fd) with the file path instead of one row per process
+    -a                          one row per (process, fd) with its path, no 20-row limit (add -Q to skip ---more---)
+    -q  READONLY                track only read()
+    -q  WRITEONLY               track only write()
+    -q  ALLRW                   also count pread64/readv/preadv/preadv2 as reads and pwrite64/writev/pwritev/pwritev2 as writes
+    -q  KEEPNAME                keep the file name of each fd from open/openat/openat2, so the FILENAME of an exited process is not empty
+    -q  KEEPCOMM                keep the process names from fork/exec, so a process that already exited is not shown as '?'
+    -q  ADDPPID                 add the PARENT(PPID) column (JSON: ppid, pcomm); a parent that is gone is named from the fork record
     -q  CONTINUOUS:<SEC>[:<KEEP>]  keep re-running in <SEC>-second windows, rotating the
                                 output file each round (deletes oldest beyond <KEEP>);
                                 each window runs in a fresh process (no shared state)
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
+    - Only read() and write() are counted by default: pread64/pwrite64/readv/writev are not (see ALLRW)
+    - KEEPNAME: the name is the one passed to open (a relative path stays relative, a long one is cut at 127 chars)
+    - KEEPNAME: the number of a socket/pipe/eventfd/epoll... drops the name, dup keeps it; fcntl(F_DUPFD), close_range and inherited fds are not followed
     - Attaches to syscalls/sys_enter_read, sys_exit_read, sys_enter_write, sys_exit_write
     - Aggregates per-process file I/O: bytes transferred and average latency
     - Columns: PID | COMM | RD_BYTES | WR_BYTES | RD_CNT | WR_CNT | RD_LAT_AVG | WR_LAT_AVG
@@ -78375,14 +78643,20 @@ Examples:
                         "\nOptions:\n"
                         + _bpf_iR
                         + """    -J                          output in JSON format
+    -g  COMM|TGID               show only the specified tasks
+    -q  SHOWPORT                show one row per (process, socket) with the local port (LPORT column)
+    -q  DNSONLY                 show only DNS traffic (alias: -q DNS)
+    -q  NODNS                   hide DNS traffic
     -q  CONTINUOUS:<SEC>[:<KEEP>]  keep re-running in <SEC>-second windows, rotating the
                                 output file each round (deletes oldest beyond <KEEP>);
                                 each window runs in a fresh process (no shared state)
+    -q  TOPN:<N>                show only the first N rows of the table (default: 20, JSON: all rows)
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
     - Attaches to syscalls/sys_enter_sendto, sys_exit_sendto, sys_enter_recvfrom, sys_exit_recvfrom
     - Aggregates per-process UDP traffic: TX and RX bytes/packets
-    - Columns: PID | COMM | TX_BYTES | RX_BYTES | TX_PKTS | RX_PKTS
+    - Columns: PROCESS(PID) | TX_KB | RX_KB | TX_CNT | RX_CNT (LPORT is added with SHOWPORT)
     - Requires root privilege and kernel BPF support (Linux 4.9+)
                     """
                     )
@@ -78409,6 +78683,9 @@ Examples:
     -q  DNSONLY                 show only DNS queries (port 53 or DNS-like payload)
     -q  NODNS                   hide DNS queries
     -J                          output one JSON object per event (no header)
+    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
+    -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);
+                                enlarge it when the 'events lost' warning appears
 
 Notes:
     - Attaches to the sendto, sendmsg and sendmmsg syscall tracepoints
@@ -80706,7 +80983,7 @@ Options:
     -q  NOPERCENTILE            hide p50/p90/p99 horizontal lines
     -q  COMMFILTER:<PAT>        show only events whose comm matches pattern (fnmatch)
     -q  NAMEFILTER:<PAT>        show only events whose name matches pattern
-    -q  COLORBY:<FIELD>         color dots by field: comm (default) / name / proto / call_type
+    -q  COLORBY:<FIELD>         color dots by field: name (default) / comm / proto / call_type
     -q  YFIELD:<FIELD>          use custom field as Y axis (raw, no unit scaling)
 
 Notes:
@@ -80740,7 +81017,8 @@ Examples:
         # {0:1} {1:1} /tmp/sc.json -q COMMFILTER:myapp,LOGSCALE
 
     - Filter by syscall/function name
-        # {0:1} {1:1} /tmp/sc.json -q NAMEFILTER:read,write
+        # {0:1} {1:1} /tmp/sc.json -q NAMEFILTER:read
+        # {0:1} {1:1} /tmp/sc.json -q "NAMEFILTER:read\\,write"
 
     - Color dots by comm instead of by name
         # {0:1} {1:1} /tmp/sc.json -q COLORBY:comm
@@ -81068,6 +81346,17 @@ Format:
             "(156, 39, 176)"
         ]
     }
+
+    < OPTIONS >
+    -q  FILTER:<PAT>            draw only the segments whose text matches the pattern
+    -q  TIMEUNIT:<UNIT>         convert the time values of the data to the unit (sec | ms | us, default: us)
+    -q  DURATION:<TIME>         draw every segment with the same length from its start time
+    -q  DURATIONMIN:<TIME>      extend a segment shorter than TIME to TIME
+    -q  CONVGROUP:<SRC>:<DST>   rename a group (repeatable)
+    -q  EVENT:<X>:<Y>:<NAME>    add a user event at time X on the group Y
+    -q  STROKE:<PAT>            outline in red the segments whose text matches the pattern
+    -q  STROKEINTERVAL:<TIME>   outline in red the segments that start TIME or more after the previous one of the group
+    -q  STROKEDURATION:<TIME>   outline in red the segments that last TIME or more
                         """
 
                     helpStr += drawSubStr + drawTimelineStr + drawExamStr
@@ -94945,7 +95234,11 @@ Key Value List:
 
             if "WATCHLOGCMD" in SysMgr.environList:
                 args = SysMgr.environList["WATCHLOGCMD"]
-                SysMgr.executeCommand(args)
+                """ the internal relay to the parent ("GUIDER event ...") carries a user-defined filter/scope name:
+                do not replace the 'TIME' substring in it with the uptime, it would change the event name """
+                SysMgr.executeCommand(
+                    args, uptime=not SysMgr.isEventRelayCmd(args)
+                )
 
             """ check exit condition: terminate directly via os._exit() rather than via SIGINT+signal.pause() —
             SysMgr.stopHandler() (bound to SIGINT in this mode) treats a single SIGINT as an interactive "show a
@@ -100470,6 +100763,18 @@ Key Value List:
             pass
 
     @staticmethod
+    def isEventRelayCmd(cmds):
+        """Return True if all the commands relay an event to the parent guider process ("GUIDER event ...")"""
+        try:
+            return bool(cmds) and all(
+                str(cmd).lstrip().startswith("GUIDER event") for cmd in cmds
+            )
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return False
+
+    @staticmethod
     def executeCommand(
         cmds=None, pid=None, comm=None, uptime=True, params=None
     ):
@@ -100844,6 +101149,8 @@ Key Value List:
         remote=False,
         keepOut=False,
         setComm=False,
+        killOnParentExit=False,
+        keepFilter=True,
     ):
         """
         - desc: launch a new Guider process as a child
@@ -100885,6 +101192,17 @@ Key Value List:
             signal.alarm(0)
 
             os.environ["ISMAIN"] = "True"
+
+            """ the event watcher children (log/func/fdtrace) must not outlive the parent: without this they keep
+            running forever (and keep the inherited BPF/perf fds alive) when the parent is killed """
+            if killOnParentExit:
+                try:
+                    if SysMgr.loadLibcObj():
+                        SysMgr.setDetachSig(signal.SIGKILL)
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    pass
 
             # disable pager, print output both to file and to stdout #
             if stream:
@@ -100984,6 +101302,12 @@ Key Value List:
 
             # reset drawMode to prevent child from executing draw logic #
             SysMgr.drawMode = False
+
+            """ the -g filter of the parent selects the tasks the PARENT monitors: the event watchers it launches have
+            their own filter (the one in the config), and an inherited -g would silently drop the log lines /
+            events they are waiting for """
+            if not keepFilter:
+                SysMgr.filterGroup = []
 
             if setComm and cmd:
                 SysMgr.environList["COMM"] = [SysMgr.comm + "_" + cmd[0]]
@@ -103898,6 +104222,19 @@ Key Value List:
                 SysMgr.statFd, "stat", SysMgr, "statFd"
             )
             return long(cpuBuf[0].split()[4])
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return 0
+
+    @staticmethod
+    def getCpuIowait():
+        """Return the iowait ticks of the `cpu` line of /proc/stat (the 6th number), or 0"""
+        try:
+            cpuBuf = SysMgr.readProcStat(
+                SysMgr.statFd, "stat", SysMgr, "statFd"
+            )
+            return long(cpuBuf[0].split()[5])
         except SystemExit:
             sys.exit(0)
         except:
@@ -120160,7 +120497,7 @@ Key Value List:
         self.cmdList["io_uring"] = sm.iouringEnable
 
         # kvm #
-        self.cmdList["kvm"] = sm.iouringEnable
+        self.cmdList["kvm"] = sm.kvmEnable
 
     def runPeriodProc(self):
         pid = SysMgr.createProcess()
@@ -130060,6 +130397,18 @@ class BpfMgr(object):
     _progFds = {}  # name → prog_fd
     _kprobeNames = []  # tracefs kprobe names for cleanup
     _uprobeNames = []  # tracefs uprobe event names for cleanup
+    _loadedProgs = (
+        []
+    )  # [(name, prog_fd)] of the programs loaded by this process
+    _statsFd = -1  # BPF_ENABLE_STATS fd (only with -q BPFSTATS)
+    _statsStart = 0  # time when the run time statistics were enabled
+    _lostTotal = 0  # PERF_RECORD_LOST events counted by _iterRingBufferRecords
+    _btWarned = False  # the 'BTFILTER needs the stacks' warning was printed
+    _lostReported = False  # True when the caller reports lost events itself
+    _ringPagesWarned = (
+        False  # True once an invalid -q RINGPAGES value was reported
+    )
+    _sortWarned = False  # True once the unsupported -q SORT value was reported
     _uprobe_seq = [0]  # unique sequence counter for uprobe event naming
     _xdpLinkFds = (
         []
@@ -130152,6 +130501,33 @@ class BpfMgr(object):
         return _get_ts
 
     @staticmethod
+    def _memlockCharged():
+        """Return True if the kernel (< 5.11) charges BPF memory to RLIMIT_MEMLOCK"""
+        try:
+            ver = SysMgr.getKernelVersion(number=True)
+            return bool(ver) and (ver[0], ver[1]) < (5, 11)
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return False
+
+    @staticmethod
+    def _raiseMemlock():
+        """Raise RLIMIT_MEMLOCK of this process to unlimited on the kernels (< 5.11) that charge BPF memory to it"""
+        try:
+            if not BpfMgr._memlockCharged() or os.geteuid() != 0:
+                return
+            resource = SysMgr.getPkg("resource", False, True)
+            if not resource:
+                return
+            inf = resource.RLIM_INFINITY
+            resource.setrlimit(resource.RLIMIT_MEMLOCK, (inf, inf))
+        except SystemExit:
+            sys.exit(0)
+        except:
+            pass
+
+    @staticmethod
     def checkAvailable():
         """Check root permission and BPF availability, exit on failure"""
         SysMgr.checkRootPerm(msg="use eBPF")
@@ -130165,6 +130541,11 @@ class BpfMgr(object):
         if not SysMgr.loadLibcObj():
             SysMgr.printErr("failed to load libc for BPF")
             sys.exit(-1)
+
+        """ Before kernel 5.11 the BPF maps are charged to RLIMIT_MEMLOCK and the creation fails with EPERM once the
+        limit is exceeded; the default limit (e.g. 64KB) is smaller than a single stack trace map. Raise it for
+        this process only; ignore the failure (the probe below reports it) """
+        BpfMgr._raiseMemlock()
 
         # Test BPF availability with a probe map creation #
         try:
@@ -130191,7 +130572,12 @@ class BpfMgr(object):
 
                 if err in (_errno.EPERM, _errno.EACCES):
                     SysMgr.printErr(
-                        "BPF syscall not permitted (try running with sudo or check 'sysctl kernel.unprivileged_bpf_disabled')"
+                        "BPF syscall not permitted (try running with sudo or check 'sysctl kernel.unprivileged_bpf_disabled'%s)"
+                        % (
+                            ", or raise the locked memory limit with 'ulimit -l unlimited'"
+                            if BpfMgr._memlockCharged()
+                            else ""
+                        )
                     )
                 elif err == _errno.ENOSYS:
                     SysMgr.printErr(
@@ -130326,6 +130712,13 @@ class BpfMgr(object):
                 fd2 = BpfMgr.bpfSyscall(5, buf)
                 if fd2 >= 0:
                     BpfMgr._openFds.append(fd2)
+                    BpfMgr._loadedProgs.append((name or "bpfprog", fd2))
+                    if (
+                        "BPFSTATS" in SysMgr.environList
+                        and BpfMgr._statsFd < 0
+                    ):
+                        BpfMgr._statsFd = BpfMgr._enableBpfStats()
+                        BpfMgr._statsStart = time.time()
                     return fd2
                 verifier_log = (
                     bytes(log_buf).rstrip(b"\x00").decode(errors="replace")
@@ -130341,7 +130734,12 @@ class BpfMgr(object):
                     hint = ""
                     if err in (_errno.EPERM, _errno.EACCES):
                         hint = (
-                            " (permission denied, try sudo or check CAP_BPF)"
+                            " (permission denied, try sudo or check CAP_BPF%s)"
+                            % (
+                                ", or 'ulimit -l unlimited'"
+                                if BpfMgr._memlockCharged()
+                                else ""
+                            )
                         )
                     elif err == _errno.ENOMEM:
                         hint = " (out of memory, try 'ulimit -l unlimited')"
@@ -130354,6 +130752,10 @@ class BpfMgr(object):
                     )
                 return -1
             BpfMgr._openFds.append(fd)
+            BpfMgr._loadedProgs.append((name or "bpfprog", fd))
+            if "BPFSTATS" in SysMgr.environList and BpfMgr._statsFd < 0:
+                BpfMgr._statsFd = BpfMgr._enableBpfStats()
+                BpfMgr._statsStart = time.time()
             return fd
         except SystemExit:
             sys.exit(0)
@@ -130522,7 +130924,11 @@ class BpfMgr(object):
 
     @staticmethod
     def _setupPerfRingBuffers(
-        cpu_list, target_map_fd, warn_on_fail=True, warn_label=""
+        cpu_list,
+        target_map_fd,
+        warn_on_fail=True,
+        warn_label="",
+        default_pages=64,
     ):
         """Open per-CPU PERF_TYPE_SOFTWARE/BPF_OUTPUT perf events,
         mmap ring buffers, and register fds in the BPF map"""
@@ -130544,7 +130950,24 @@ class BpfMgr(object):
         except Exception:
             page_size = 4096
 
-        n_data_pages = 64  # data pages per CPU ring buffer
+        n_data_pages = default_pages  # data pages per CPU ring buffer
+        """ RINGPAGES:<N> overrides the number of data pages (must be a power of two for the perf ring buffer) """
+        _rp_str = (SysMgr.environList.get("RINGPAGES") or [""])[0]
+        if _rp_str:
+            try:
+                _rp = int(_rp_str)
+            except ValueError:
+                _rp = -1
+
+            if _rp > 0 and (_rp & (_rp - 1)) == 0:
+                n_data_pages = _rp
+            elif not BpfMgr._ringPagesWarned:
+                BpfMgr._ringPagesWarned = True
+                SysMgr.printWarn(
+                    "RINGPAGES:%s must be a positive power of two, ignored (%d pages are used)"
+                    % (_rp_str, n_data_pages),
+                    True,
+                )
         total_mmap_size = (1 + n_data_pages) * page_size
         PROT_READ = 0x1
         PROT_WRITE = 0x2
@@ -130690,6 +131113,7 @@ class BpfMgr(object):
         POINTER = ct.POINTER
 
         PERF_RECORD_SAMPLE = 9
+        PERF_RECORD_LOST = 2
 
         head = cast(buf_addr + 1024, POINTER(c_uint64))[0]
         tail_ptr = cast(buf_addr + 1032, POINTER(c_uint64))
@@ -130728,6 +131152,11 @@ class BpfMgr(object):
                 except Exception:
                     raw_size = 0
                     raw = None
+            if rec_type == PERF_RECORD_LOST and len(body) >= 16:
+                try:
+                    BpfMgr._lostTotal += struct.unpack_from("<Q", body, 8)[0]
+                except Exception:
+                    pass
             yield rec_type, raw, raw_size, body
             if eager_writeback:
                 tail_ptr[0] = tail + rec_size
@@ -131121,8 +131550,14 @@ class BpfMgr(object):
             struct.pack_into("<Q", attr, 16, 1)
             struct.pack_into("<I", attr, 48, 1)
             attr_arr = (c_uint8 * 128)(*attr)
+            """ pid > 0: open a single per-task event (cpu=-1) so that the breakpoint is only inserted into the target
+            mm; the other processes never trap and never run the BPF program. pid <= 0: system-wide, one event per
+            online CPU. """
             cpu_list = BpfMgr._getOnlineCpus()
             open_pid = -1
+            if pid is not None and pid > 0:
+                open_pid = int(pid)
+                cpu_list = [-1]
             bpf_attached = False
             for cpu in cpu_list:
                 fd = int(
@@ -131136,9 +131571,13 @@ class BpfMgr(object):
                     )
                 )
                 if fd < 0:
+                    _err = SysMgr.getLibcErrno()
+                    _reason = ""
+                    if _err:
+                        _reason = ": %s" % os.strerror(_err)
                     raise Exception(
-                        "perf_event_open(uprobe) failed pid=%d cpu=%d event_id=%d"
-                        % (open_pid, cpu, event_id)
+                        "perf_event_open(uprobe) failed pid=%d cpu=%d event_id=%d%s"
+                        % (open_pid, cpu, event_id, _reason)
                     )
                 if not bpf_attached:
                     if (
@@ -131640,6 +132079,99 @@ class BpfMgr(object):
             return False
 
     @staticmethod
+    def _reportProgStats():
+        """Print the run time cost of the loaded BPF programs (-q BPFSTATS) and release the stats handle"""
+        loaded = BpfMgr._loadedProgs
+        BpfMgr._loadedProgs = []
+        if BpfMgr._statsFd < 0:
+            return
+
+        try:
+            elapsed = max(time.time() - BpfMgr._statsStart, 0.000001)
+            ncpu = max(len(BpfMgr._getOnlineCpus()), 1)
+            lines = []
+            tcnt = 0
+            tns = 0
+            for name, fd in loaded:
+                info = BpfMgr._getBpfProgInfo(fd)
+                if not info or not info["run_cnt"]:
+                    continue
+                cnt = info["run_cnt"]
+                ns = info["run_time_ns"]
+                tcnt += cnt
+                tns += ns
+                lines.append(
+                    "%-16s %12s %12s %9.0f ns %8.4f%%"
+                    % (
+                        name[:16],
+                        UtilMgr.convNum(cnt),
+                        UtilMgr.convNum(ns // 1000),
+                        ns / float(cnt),
+                        ns / (elapsed * ncpu * 1000000000.0) * 100,
+                    )
+                )
+            if lines and SysMgr.jsonEnable:
+                _rows = []
+                for name, fd in loaded:
+                    info = BpfMgr._getBpfProgInfo(fd)
+                    if not info or not info["run_cnt"]:
+                        continue
+                    _rows.append(
+                        {
+                            "program": name,
+                            "runs": info["run_cnt"],
+                            "timeNs": info["run_time_ns"],
+                            "avgNs": info["run_time_ns"] // info["run_cnt"],
+                            "cpuPct": round(
+                                info["run_time_ns"]
+                                / (elapsed * ncpu * 1000000000.0)
+                                * 100,
+                                4,
+                            ),
+                        }
+                    )
+                SysMgr.printPipe(
+                    UtilMgr.convDict2Str(
+                        {
+                            "bpfStats": {
+                                "elapsed": round(elapsed, 1),
+                                "cpus": ncpu,
+                                "programs": _rows,
+                            }
+                        },
+                        pretty=False,
+                    )
+                )
+            elif lines:
+                SysMgr.printPipe(
+                    "\n[BPF Program Stats] (%.1f sec, %d CPUs)\n%s\n"
+                    "%-16s %12s %12s %12s %9s\n%s\n%s\n%s\n"
+                    % (
+                        elapsed,
+                        ncpu,
+                        oneLine[:70],
+                        "Program",
+                        "Runs",
+                        "Time(us)",
+                        "Avg",
+                        "CPU%",
+                        oneLine[:70],
+                        "\n".join(lines),
+                        oneLine[:70],
+                    )
+                )
+        except SystemExit:
+            sys.exit(0)
+        except:
+            pass
+
+        try:
+            os.close(BpfMgr._statsFd)
+        except:
+            pass
+        BpfMgr._statsFd = -1
+
+    @staticmethod
     def detachAll():
         """Close all open perf FDs and release libdwfl handles"""
         # Explicitly detach XDP links before closing fds.
@@ -131655,6 +132187,18 @@ class BpfMgr(object):
             except:
                 pass
         BpfMgr._xdpLinkFds = []
+        BpfMgr._reportProgStats()
+        if BpfMgr._lostTotal and not BpfMgr._lostReported:
+            try:
+                SysMgr.printWarn(
+                    "%d events lost because of the perf ring buffer "
+                    "overflow (use -q RINGPAGES:<N> to enlarge it)"
+                    % BpfMgr._lostTotal,
+                    True,
+                )
+            except:
+                pass
+        BpfMgr._lostTotal = 0
         for fd in BpfMgr._openFds:
             try:
                 os.close(fd)
@@ -135584,10 +136128,15 @@ class BpfMgr(object):
         perpid_fd=-1,
         nr_run_fd=-1,
         sleep_ts_fd=-1,
+        percpu_hist=False,
     ):
         """
         Tracepoint sched/sched_switch: compute runqueue latency for next_pid,
         update global log2 histogram.
+
+        If percpu_hist is True, hist_map is indexed by (cpu * 64 + bucket)
+        instead of the bucket (the map must have 64 * nr_cpu entries); the
+        generated code is unchanged otherwise.
 
         sched_switch context (after 8B common header):
           +32: s64 prev_state
@@ -135932,6 +136481,13 @@ class BpfMgr(object):
             insns += bi(0x15, R0, 0, 2, 0)  # if R0==0, skip +2
             insns += bi(0x07, R9, 0, 0, shift)  # R9 += shift
             insns += bi(0x77, R8, 0, 0, shift)  # R8 >>= shift
+
+        if percpu_hist:
+            """key = cpu * 64 + bucket; the helper call clobbers R1-R5 only, R9 (bucket) survives; the saved delta
+            (fp-16) and next_pid (fp-36) slots are not touched"""
+            insns += bi(0x85, 0, 0, 0, FID["get_smp_processor_id"])
+            insns += bi(0x67, R0, 0, 0, 6)  # R0 <<= 6  (cpu * 64)
+            insns += bi(0x0F, R9, R0, 0, 0)  # R9 += R0  (+ bucket)
 
         # lookup hist_map[bucket] #
         insns += bi(0x63, R10, R9, -8, 0)  # *(u32*)(fp-8) = bucket
@@ -137750,9 +138306,12 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def genSigtopProg(agg_map_fd):
+    def genSigtopProg(agg_map_fd, keep_comm=False):
         """
         Tracepoint signal/signal_generate: aggregate signal attribution.
+
+        keep_comm=True (-q KEEPCOMM): the value becomes 40B [count(8)+target_comm(16)+sender_comm(16)] so the
+        names of the processes that died before the next read are still known. The default is unchanged.
 
         Context offsets (raw tracepoint data; common header NOT accessible):
           +8:  s32 sig
@@ -137798,6 +138357,19 @@ class BpfMgr(object):
         insns += bi(0x63, R10, R8, -16, 0)  # *(u32*)(fp-16) = sender_tgid
         insns += bi(0x63, R10, R7, -20, 0)  # *(u32*)(fp-20) = sig
 
+        # KEEPCOMM: val at fp-64: count(8) | target_comm(16) | sender_comm(16)
+        cnt_off = -32
+        if keep_comm:
+            cnt_off = -64
+            # target comm: ctx+20 is only 4B-aligned, tracepoint ctx accepts aligned loads only
+            for _i in range(4):
+                insns += bi(BPF_LDX_MEM_W, R3, R6, 20 + 4 * _i, 0)
+                insns += bi(0x63, R10, R3, -56 + 4 * _i, 0)
+            insns += bi(0xBF, R1, R10, 0, 0)
+            insns += bi(0x07, R1, 0, 0, -40)
+            insns += bi(0xB7, R2, 0, 0, 16)
+            insns += bi(0x85, 0, 0, 0, FID["get_current_comm"])
+
         # Val = 8B count only (target_comm looked up in Python via /proc/pid/comm)
         # Stack layout: key at fp-20..fp-1 (20B, 4B-aligned u32s)
         #               val at fp-32..fp-25 (8B, 8B-aligned — must be 8B-aligned)
@@ -137823,12 +138395,14 @@ class BpfMgr(object):
         # INSERT path: write {count=1} to stack then call map_update_elem
         # val at fp-32 (8B-aligned: -32 % 8 == 0)
         insert_pos = len(insns) // 8
-        insns += bi(0x7A, R10, 0, -32, 1)  # *(u64*)(fp-32) = 1 (count)
+        insns += bi(
+            0x7A, R10, 0, cnt_off, 1
+        )  # *(u64*)(fp+cnt_off) = 1 (count)
         insns += LM(R1, agg_map_fd)
         insns += bi(0xBF, R2, R10, 0, 0)
         insns += bi(0x07, R2, 0, 0, -20)  # R2 = fp-20 (key, 20B)
         insns += bi(0xBF, R3, R10, 0, 0)
-        insns += bi(0x07, R3, 0, 0, -32)  # R3 = fp-32 (val, 8B)
+        insns += bi(0x07, R3, 0, 0, cnt_off)  # R3 = val
         insns += bi(0xB7, R4, 0, 0, 0)  # R4 = BPF_ANY = 0
         insns += bi(0x85, 0, 0, 0, FID["map_update_elem"])
 
@@ -138358,6 +138932,628 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
+    def genPinfoForkProg(pinfo_fd):
+        """
+        sched/sched_process_fork: remember who forked the child, so a process that is gone before userspace reads its
+        /proc entry can still be named (bpfiotop -q KEEPCOMM/ADDPPID).
+        pinfo map: key u64(child_pid)  val 40B [comm(16)|ppid(u32)|pad(u32)|parent_comm(16)]
+        The program runs in the PARENT's context: comm is the parent's name until sched_process_exec renames it,
+        ppid is the parent's tgid. sched_process_fork ctx: child_pid at +44 (u32).
+        Stack: fp-8=key, fp-48=comm, fp-32=ppid, fp-28=pad, fp-24=parent_comm
+        """
+        bi = BpfMgr.buildInsn
+        LM = BpfMgr.buildLoadMapFd
+        R0, R1, R2, R3, R4, R6, R7, R10 = 0, 1, 2, 3, 4, 6, 7, 10
+        FID = ConfigMgr.BPF_FUNC_ID
+        insns = b""
+        insns += bi(0xBF, R6, R1, 0, 0)  # R6 = ctx
+        insns += bi(0x61, R7, R6, 44, 0)  # R7 = child_pid (u32, zero-ext)
+        insns += bi(0x7B, R10, R7, -8, 0)  # fp-8 = key
+        insns += bi(0x85, 0, 0, 0, FID["get_current_pid_tgid"])
+        insns += bi(0x77, R0, 0, 0, 32)  # R0 = parent tgid
+        insns += bi(0x63, R10, R0, -32, 0)  # fp-32 = ppid
+        insns += bi(0x62, R10, 0, -28, 0)  # fp-28 = 0 (pad)
+        insns += bi(0xBF, R1, R10, 0, 0)
+        insns += bi(0x07, R1, 0, 0, -48)
+        insns += bi(0xB7, R2, 0, 0, 16)
+        insns += bi(0x85, 0, 0, 0, FID["get_current_comm"])  # comm
+        insns += bi(0xBF, R1, R10, 0, 0)
+        insns += bi(0x07, R1, 0, 0, -24)
+        insns += bi(0xB7, R2, 0, 0, 16)
+        insns += bi(0x85, 0, 0, 0, FID["get_current_comm"])  # parent_comm
+        insns += LM(R1, pinfo_fd)
+        insns += bi(0xBF, R2, R10, 0, 0)
+        insns += bi(0x07, R2, 0, 0, -8)
+        insns += bi(0xBF, R3, R10, 0, 0)
+        insns += bi(0x07, R3, 0, 0, -48)
+        insns += bi(0xB7, R4, 0, 0, 0)
+        insns += bi(0x85, 0, 0, 0, FID["map_update_elem"])
+        insns += bi(0xB7, R0, 0, 0, 0)
+        insns += bi(0x95, 0, 0, 0, 0)
+        return insns
+
+    @staticmethod
+    def genPinfoExecProg(pinfo_fd):
+        """
+        sched/sched_process_exec: the exec'ing task has the new comm already, store it into the record of
+        genPinfoForkProg (the record is left alone when the process was not forked while monitoring).
+        Stack: fp-8=key u64(tgid)
+        """
+        bi = BpfMgr.buildInsn
+        LM = BpfMgr.buildLoadMapFd
+        R0, R1, R2, R6, R10 = 0, 1, 2, 6, 10
+        FID = ConfigMgr.BPF_FUNC_ID
+        insns = b""
+        insns += bi(0x85, 0, 0, 0, FID["get_current_pid_tgid"])
+        insns += bi(0x77, R0, 0, 0, 32)  # R0 = tgid
+        insns += bi(0x7B, R10, R0, -8, 0)  # fp-8 = key
+        insns += LM(R1, pinfo_fd)
+        insns += bi(0xBF, R2, R10, 0, 0)
+        insns += bi(0x07, R2, 0, 0, -8)
+        insns += bi(0x85, 0, 0, 0, FID["map_lookup_elem"])
+        null_pos = len(insns) // 8
+        insns += bi(0x15, R0, 0, 0, 0)  # JEQ NULL -> exit (patched)
+        insns += bi(0xBF, R1, R0, 0, 0)  # R1 = val ptr (comm is at +0)
+        insns += bi(0xB7, R2, 0, 0, 16)
+        insns += bi(0x85, 0, 0, 0, FID["get_current_comm"])
+        exit_pos = len(insns) // 8
+        insns += bi(0xB7, R0, 0, 0, 0)
+        insns += bi(0x95, 0, 0, 0, 0)
+        jmp = exit_pos - (null_pos + 1)
+        insns = (
+            insns[: null_pos * 8]
+            + bi(0x15, R0, 0, jmp, 0)
+            + insns[(null_pos + 1) * 8 :]
+        )
+        return insns
+
+    @staticmethod
+    def genOpenNameEntryProg(tmp_fd, nr, arg_off):
+        """
+        raw_syscalls/sys_enter of an open syscall (nr): keep the user pointer of the file name until the exit.
+        tmp map: key u64(pid_tgid)  val u64(user pointer of the name)
+        The pointer is argument number arg_off at the ctx (16 + 8 * index of the argument).
+        Stack: fp-8=key, fp-16=pointer
+        """
+        bi = BpfMgr.buildInsn
+        LM = BpfMgr.buildLoadMapFd
+        R0, R1, R2, R3, R4, R6, R7, R8, R10 = 0, 1, 2, 3, 4, 6, 7, 8, 10
+        FID = ConfigMgr.BPF_FUNC_ID
+        insns = b""
+        insns += bi(0xBF, R6, R1, 0, 0)  # R6 = ctx
+        insns += bi(0x79, R7, R6, 8, 0)  # R7 = nr
+        nr_pos = len(insns) // 8
+        insns += bi(0x55, R7, 0, 0, nr)  # JNE nr -> exit (patched)
+        insns += bi(0x79, R8, R6, arg_off, 0)  # R8 = name pointer
+        insns += bi(0x85, 0, 0, 0, FID["get_current_pid_tgid"])
+        insns += bi(0x7B, R10, R0, -8, 0)  # fp-8 = key
+        insns += bi(0x7B, R10, R8, -16, 0)  # fp-16 = pointer
+        insns += LM(R1, tmp_fd)
+        insns += bi(0xBF, R2, R10, 0, 0)
+        insns += bi(0x07, R2, 0, 0, -8)
+        insns += bi(0xBF, R3, R10, 0, 0)
+        insns += bi(0x07, R3, 0, 0, -16)
+        insns += bi(0xB7, R4, 0, 0, 0)
+        insns += bi(0x85, 0, 0, 0, FID["map_update_elem"])
+        exit_pos = len(insns) // 8
+        insns += bi(0xB7, R0, 0, 0, 0)
+        insns += bi(0x95, 0, 0, 0, 0)
+        insns = (
+            insns[: nr_pos * 8]
+            + bi(0x55, R7, 0, exit_pos - (nr_pos + 1), nr)
+            + insns[(nr_pos + 1) * 8 :]
+        )
+        return insns
+
+    @staticmethod
+    def genOpenNameExitProg(tmp_fd, path_fd, nr, path_sz=128):
+        """
+        raw_syscalls/sys_exit of an open syscall (nr): when it returned a descriptor, store the file name of the
+        entry under (tgid, fd), so the name is known after the process is gone.
+        path map: key 8B [tgid(u32) | fd(u32)]  val path_sz bytes (NUL terminated, as the caller passed it)
+        Stack: fp-8=pid_tgid, fp-16=pointer, fp-24=key, fp-(24+path_sz)=name buffer
+        """
+        bi = BpfMgr.buildInsn
+        LM = BpfMgr.buildLoadMapFd
+        R0, R1, R2, R3, R4, R6, R7, R8, R9, R10 = 0, 1, 2, 3, 4, 6, 7, 8, 9, 10
+        FID = ConfigMgr.BPF_FUNC_ID
+        buf = -(24 + path_sz)
+        jumps = (
+            []
+        )  # (position, builder) patched to the exit once its place is known
+
+        def _jmp(code, reg, imm):
+            jumps.append((len(insns) // 8, code, reg, imm))
+            return bi(code, reg, 0, 0, imm)
+
+        insns = b""
+        insns += bi(0xBF, R6, R1, 0, 0)  # R6 = ctx
+        insns += bi(0x79, R7, R6, 8, 0)  # R7 = nr
+        insns += _jmp(0x55, R7, nr)  # JNE nr -> exit
+        insns += bi(0x85, 0, 0, 0, FID["get_current_pid_tgid"])
+        insns += bi(0xBF, R9, R0, 0, 0)  # R9 = pid_tgid
+        insns += bi(0x7B, R10, R9, -8, 0)
+        insns += LM(R1, tmp_fd)
+        insns += bi(0xBF, R2, R10, 0, 0)
+        insns += bi(0x07, R2, 0, 0, -8)
+        insns += bi(0x85, 0, 0, 0, FID["map_lookup_elem"])
+        insns += _jmp(0x15, R0, 0)  # no entry -> exit
+        insns += bi(0x79, R1, R0, 0, 0)  # R1 = pointer
+        insns += bi(0x7B, R10, R1, -16, 0)
+        insns += LM(R1, tmp_fd)  # the entry is used only once
+        insns += bi(0xBF, R2, R10, 0, 0)
+        insns += bi(0x07, R2, 0, 0, -8)
+        insns += bi(0x85, 0, 0, 0, FID["map_delete_elem"])
+        insns += bi(0x79, R8, R6, 16, 0)  # R8 = ret (the fd)
+        insns += _jmp(0xC5, R8, 0)  # JSLT ret < 0 -> exit
+        insns += bi(0xBF, R1, R9, 0, 0)
+        insns += bi(0x77, R1, 0, 0, 32)  # R1 = tgid
+        insns += bi(0x63, R10, R1, -24, 0)  # key.tgid
+        insns += bi(0x63, R10, R8, -20, 0)  # key.fd
+        for off in range(
+            0, path_sz, 8
+        ):  # the verifier wants the whole value initialized
+            insns += bi(0x7A, R10, 0, buf + off, 0)
+        insns += bi(0xBF, R1, R10, 0, 0)
+        insns += bi(0x07, R1, 0, 0, buf)
+        insns += bi(0xB7, R2, 0, 0, path_sz)
+        insns += bi(0x79, R3, R10, -16, 0)
+        insns += bi(0x85, 0, 0, 0, FID["probe_read_user_str"])
+        insns += _jmp(0xC5, R0, 0)  # unreadable name -> exit
+        insns += LM(R1, path_fd)
+        insns += bi(0xBF, R2, R10, 0, 0)
+        insns += bi(0x07, R2, 0, 0, -24)
+        insns += bi(0xBF, R3, R10, 0, 0)
+        insns += bi(0x07, R3, 0, 0, buf)
+        insns += bi(0xB7, R4, 0, 0, 0)
+        insns += bi(0x85, 0, 0, 0, FID["map_update_elem"])
+        exit_pos = len(insns) // 8
+        insns += bi(0xB7, R0, 0, 0, 0)
+        insns += bi(0x95, 0, 0, 0, 0)
+        for pos, code, reg, imm in jumps:
+            insns = (
+                insns[: pos * 8]
+                + bi(code, reg, 0, exit_pos - (pos + 1), imm)
+                + insns[(pos + 1) * 8 :]
+            )
+        return insns
+
+    @staticmethod
+    def _asmProg():
+        """Tiny assembler of the label based jumps: returns (emit, jump, label, build). jump(op, dst, imm, name)
+        is patched to the label when build() is called (all the jumps are forward)
+        """
+        items = []  # bytes, or (op, dst, imm, label)
+        pos = [0]
+        labels = {}
+
+        def emit(b):
+            items.append(b)
+            pos[0] += len(b) // 8
+
+        def jump(op, dst, imm, name):
+            items.append((pos[0], op, dst, imm, name))
+            pos[0] += 1
+
+        def label(name):
+            labels[name] = pos[0]
+
+        def build():
+            out = []
+            for it in items:
+                if isinstance(it, tuple):
+                    at, op, dst, imm, name = it
+                    out.append(
+                        BpfMgr.buildInsn(
+                            op, dst, 0, labels[name] - (at + 1), imm
+                        )
+                    )
+                else:
+                    out.append(it)
+            return b"".join(out)
+
+        return emit, jump, label, build
+
+    @staticmethod
+    def genFdGenEnterProg(kind_fd, tmp_fd):
+        """
+        raw_syscalls/sys_enter: remember what the exit needs to know about the syscalls that create a descriptor
+        without naming a file (kind map: key u32 nr, val u32 kind; 1 = returns the new fd, 2 = dup (old fd =
+        arg0), 3 = pipe (int[2] = arg0), 4 = socketpair (int[2] = arg3)).
+        tmp map: key u64(pid_tgid)  val u64(arg0 or arg3 as the kind says)
+        Stack: fp-4=nr key, fp-16=pid_tgid, fp-24=value
+        """
+        bi = BpfMgr.buildInsn
+        LM = BpfMgr.buildLoadMapFd
+        R0, R1, R2, R3, R4, R6, R7, R8, R9, R10 = 0, 1, 2, 3, 4, 6, 7, 8, 9, 10
+        FID = ConfigMgr.BPF_FUNC_ID
+        emit, jump, label, build = BpfMgr._asmProg()
+
+        emit(bi(0xBF, R6, R1, 0, 0))  # R6 = ctx
+        emit(bi(0x79, R7, R6, 8, 0))  # R7 = nr
+        emit(bi(0x63, R10, R7, -4, 0))  # fp-4 = (u32)nr
+        emit(LM(R1, kind_fd))
+        emit(bi(0xBF, R2, R10, 0, 0))
+        emit(bi(0x07, R2, 0, 0, -4))
+        emit(bi(0x85, 0, 0, 0, FID["map_lookup_elem"]))
+        jump(0x15, R0, 0, "exit")  # not a syscall of the list
+        emit(bi(0x61, R8, R0, 0, 0))  # R8 = kind
+        jump(0x15, R8, 1, "exit")  # nothing to keep for the kind 1
+        emit(bi(0x79, R9, R6, 16, 0))  # R9 = arg0
+        jump(0x55, R8, 4, "save")
+        emit(bi(0x79, R9, R6, 40, 0))  # R9 = arg3
+        label("save")
+        emit(bi(0x85, 0, 0, 0, FID["get_current_pid_tgid"]))
+        emit(bi(0x7B, R10, R0, -16, 0))
+        emit(bi(0x7B, R10, R9, -24, 0))
+        emit(LM(R1, tmp_fd))
+        emit(bi(0xBF, R2, R10, 0, 0))
+        emit(bi(0x07, R2, 0, 0, -16))
+        emit(bi(0xBF, R3, R10, 0, 0))
+        emit(bi(0x07, R3, 0, 0, -24))
+        emit(bi(0xB7, R4, 0, 0, 0))
+        emit(bi(0x85, 0, 0, 0, FID["map_update_elem"]))
+        label("exit")
+        emit(bi(0xB7, R0, 0, 0, 0))
+        emit(bi(0x95, 0, 0, 0, 0))
+        return build()
+
+    @staticmethod
+    def genFdGenExitProg(kind_fd, tmp_fd, path_fd):
+        """
+        raw_syscalls/sys_exit of the syscalls of genFdGenEnterProg: the descriptor number is no longer the file the
+        name map holds for it, so the name is dropped (kind 1, 3, 4) or copied from the old descriptor (kind 2, dup).
+        path map: key 8B [tgid(u32) | fd(u32)] (see genOpenNameExitProg)
+        Stack: fp-4=nr key, fp-16=pid_tgid, fp-24=name key, fp-32=saved argument, fp-40=new name key (dup),
+               fp-48=the two fds read from the user memory
+        """
+        bi = BpfMgr.buildInsn
+        LM = BpfMgr.buildLoadMapFd
+        R0, R1, R2, R3, R4, R6, R7, R8, R9, R10 = 0, 1, 2, 3, 4, 6, 7, 8, 9, 10
+        FID = ConfigMgr.BPF_FUNC_ID
+        emit, jump, label, build = BpfMgr._asmProg()
+
+        def _call(name):
+            emit(bi(0x85, 0, 0, 0, FID[name]))
+
+        def _key(fp_off):
+            emit(bi(0xBF, R2, R10, 0, 0))
+            emit(bi(0x07, R2, 0, 0, fp_off))
+
+        emit(bi(0xBF, R6, R1, 0, 0))  # R6 = ctx
+        emit(bi(0x79, R7, R6, 8, 0))  # R7 = nr
+        emit(bi(0x63, R10, R7, -4, 0))
+        emit(LM(R1, kind_fd))
+        _key(-4)
+        _call("map_lookup_elem")
+        jump(0x15, R0, 0, "exit")
+        emit(bi(0x61, R8, R0, 0, 0))  # R8 = kind
+        emit(bi(0x79, R9, R6, 16, 0))  # R9 = ret
+        _call("get_current_pid_tgid")
+        emit(bi(0x7B, R10, R0, -16, 0))  # tmp key
+        emit(bi(0x77, R0, 0, 0, 32))
+        emit(bi(0xBF, R7, R0, 0, 0))  # R7 = tgid
+        jump(0xC5, R9, 0, "failed")  # failed: no descriptor was created
+
+        jump(0x55, R8, 1, "saved")
+        # kind 1: the number is a new descriptor of another kind
+        emit(bi(0x63, R10, R7, -24, 0))
+        emit(bi(0x63, R10, R9, -20, 0))
+        emit(LM(R1, path_fd))
+        _key(-24)
+        _call("map_delete_elem")
+        jump(0x05, 0, 0, "exit")
+
+        label("saved")
+        emit(LM(R1, tmp_fd))
+        _key(-16)
+        _call("map_lookup_elem")
+        jump(0x15, R0, 0, "exit")
+        emit(bi(0x79, R1, R0, 0, 0))
+        emit(bi(0x7B, R10, R1, -32, 0))  # saved argument
+        emit(LM(R1, tmp_fd))
+        _key(-16)
+        _call("map_delete_elem")
+        jump(0x55, R8, 2, "ptr")
+
+        # kind 2: the new descriptor is the same file as the old one
+        emit(bi(0x63, R10, R7, -24, 0))
+        emit(bi(0x61, R1, R10, -32, 0))
+        emit(bi(0x63, R10, R1, -20, 0))  # key of the old fd
+        emit(bi(0x63, R10, R7, -40, 0))
+        emit(bi(0x63, R10, R9, -36, 0))  # key of the new fd
+        emit(LM(R1, path_fd))
+        _key(-24)
+        _call("map_lookup_elem")
+        jump(0x55, R0, 0, "copy")
+        emit(
+            LM(R1, path_fd)
+        )  # the old one has no name: neither has the new one
+        _key(-40)
+        _call("map_delete_elem")
+        jump(0x05, 0, 0, "exit")
+        label("copy")
+        emit(bi(0xBF, R3, R0, 0, 0))
+        emit(LM(R1, path_fd))
+        _key(-40)
+        emit(bi(0xB7, R4, 0, 0, 0))
+        _call("map_update_elem")
+        jump(0x05, 0, 0, "exit")
+
+        # kind 3, 4: the two descriptors were written to the user memory
+        label("ptr")
+        emit(bi(0xBF, R1, R10, 0, 0))
+        emit(bi(0x07, R1, 0, 0, -48))
+        emit(bi(0xB7, R2, 0, 0, 8))
+        emit(bi(0x79, R3, R10, -32, 0))
+        _call("probe_read_user")
+        for slot in (-48, -44):
+            emit(bi(0x63, R10, R7, -24, 0))
+            emit(bi(0x61, R1, R10, slot, 0))
+            emit(bi(0x63, R10, R1, -20, 0))
+            emit(LM(R1, path_fd))
+            _key(-24)
+            _call("map_delete_elem")
+
+        label("exit")
+        emit(bi(0xB7, R0, 0, 0, 0))
+        emit(bi(0x95, 0, 0, 0, 0))
+        # a failed call leaves its saved argument behind otherwise: the entry is used once, success or not #
+        label("failed")
+        emit(LM(R1, tmp_fd))
+        _key(-16)
+        _call("map_delete_elem")
+        emit(bi(0xB7, R0, 0, 0, 0))
+        emit(bi(0x95, 0, 0, 0, 0))
+        return build()
+
+    @staticmethod
+    def setupKeepName(cmd, path_sz=128):
+        """Record the file names of the descriptors at open time (bpfiotop -q KEEPNAME). Return (resolve, fd):
+        resolve(tgid, fd) -> the name the process passed to open, or None. (None, -1) when it is not available
+        """
+        try:
+            tp_base = SysMgr.getTraceEventPath()
+            if not tp_base or not os.path.isdir("%s/raw_syscalls" % tp_base):
+                SysMgr.printWarn(
+                    "%s: raw_syscalls tracepoints not available, KEEPNAME only uses /proc"
+                    % cmd,
+                    always=True,
+                )
+                return None, -1
+
+            tmp_fd = BpfMgr.createMap(9, 8, 8, 8192, "io_opentmp")
+            if tmp_fd < 0:
+                tmp_fd = BpfMgr.createMap(
+                    ConfigMgr.BPF_MAP_HASH_IDX, 8, 8, 8192, "io_opentmp"
+                )
+            # LRU: the names of the descriptors of the old processes are evicted instead of filling the map #
+            path_fd = BpfMgr.createMap(9, 8, path_sz, 32768, "io_openname")
+            if path_fd < 0:
+                path_fd = BpfMgr.createMap(
+                    ConfigMgr.BPF_MAP_HASH_IDX,
+                    8,
+                    path_sz,
+                    32768,
+                    "io_openname",
+                )
+            if tmp_fd < 0 or path_fd < 0:
+                return None, -1
+
+            nr_loaded = 0
+            for name, arg_off in (
+                ("openat", 24),
+                ("openat2", 24),
+                ("open", 16),
+            ):
+                try:
+                    nr = SysMgr.getNrSyscall(name)
+                except SystemExit:
+                    sys.exit(0)
+                except Exception:
+                    continue  # the syscall does not exist in this ABI #
+
+                for tp, insns in (
+                    (
+                        "sys_enter",
+                        BpfMgr.genOpenNameEntryProg(tmp_fd, nr, arg_off),
+                    ),
+                    (
+                        "sys_exit",
+                        BpfMgr.genOpenNameExitProg(
+                            tmp_fd, path_fd, nr, path_sz
+                        ),
+                    ),
+                ):
+                    pf = BpfMgr.loadProg(
+                        BpfMgr.BPF_PROG_TYPE_TRACEPOINT,
+                        insns,
+                        b"GPL",
+                        "on_%s_%s" % (name[:6], tp[4:7]),
+                    )
+                    if pf < 0:
+                        continue
+                    BpfMgr.attachTracepoint(pf, "raw_syscalls", tp)
+                    nr_loaded += 1
+
+            """ the descriptors that are not made by open: their number must not keep the name of an older file """
+            try:
+                kind_fd = BpfMgr.createMap(
+                    ConfigMgr.BPF_MAP_HASH_IDX, 4, 4, 128, "io_fdkind"
+                )
+                tmp2_fd = BpfMgr.createMap(9, 8, 8, 8192, "io_fdgentmp")
+                if tmp2_fd < 0:
+                    tmp2_fd = BpfMgr.createMap(
+                        ConfigMgr.BPF_MAP_HASH_IDX, 8, 8, 8192, "io_fdgentmp"
+                    )
+                nr_kind = 0
+                if kind_fd >= 0 and tmp2_fd >= 0:
+                    for kind, names in (
+                        (
+                            1,
+                            (
+                                "socket",
+                                "accept",
+                                "accept4",
+                                "eventfd",
+                                "eventfd2",
+                                "epoll_create",
+                                "epoll_create1",
+                                "timerfd_create",
+                                "signalfd",
+                                "signalfd4",
+                                "inotify_init",
+                                "inotify_init1",
+                                "memfd_create",
+                                "userfaultfd",
+                                "pidfd_open",
+                                "fanotify_init",
+                            ),
+                        ),
+                        (2, ("dup", "dup2", "dup3")),
+                        (3, ("pipe", "pipe2")),
+                        (4, ("socketpair",)),
+                    ):
+                        for name in names:
+                            try:
+                                nr = SysMgr.getNrSyscall(name)
+                            except SystemExit:
+                                sys.exit(0)
+                            except Exception:
+                                continue  # not in this ABI #
+                            if (
+                                BpfMgr.mapUpdate(
+                                    kind_fd,
+                                    struct.pack("<I", nr),
+                                    struct.pack("<I", kind),
+                                )
+                                >= 0
+                            ):
+                                nr_kind += 1
+
+                if nr_kind:
+                    for tp, insns, pname in (
+                        (
+                            "sys_enter",
+                            BpfMgr.genFdGenEnterProg(kind_fd, tmp2_fd),
+                            "on_fdgen_ent",
+                        ),
+                        (
+                            "sys_exit",
+                            BpfMgr.genFdGenExitProg(kind_fd, tmp2_fd, path_fd),
+                            "on_fdgen_ext",
+                        ),
+                    ):
+                        pf = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_TRACEPOINT,
+                            insns,
+                            b"GPL",
+                            pname,
+                        )
+                        if pf >= 0:
+                            BpfMgr.attachTracepoint(pf, "raw_syscalls", tp)
+                else:
+                    SysMgr.printWarn(
+                        "%s: failed to set up the list of the syscalls that create descriptors, "
+                        "a recorded name may stay on a descriptor of another kind"
+                        % cmd,
+                        always=True,
+                    )
+            except SystemExit:
+                sys.exit(0)
+            except Exception:
+                SysMgr.printWarn(
+                    "%s: failed to track the descriptors that are not files"
+                    % cmd,
+                    reason=True,
+                )
+
+            if not nr_loaded:
+                return None, -1
+
+            def _resolve(tgid, fd):
+                vb = BpfMgr.mapLookup(
+                    path_fd, struct.pack("<II", tgid, fd), path_sz
+                )
+                if not vb:
+                    return None
+                name = bytes(vb).split(b"\x00")[0].decode("utf-8", "replace")
+                return name or None
+
+            return _resolve, path_fd
+        except SystemExit:
+            sys.exit(0)
+        except Exception:
+            SysMgr.printWarn(
+                "%s: failed to set up KEEPNAME" % cmd, reason=True
+            )
+            return None, -1
+
+    @staticmethod
+    def setupPinfo(cmd):
+        """Create the fork/exec records of -q KEEPCOMM / ADDPPID and attach their programs. Return (resolve, fd):
+        resolve(tgid) -> (comm, ppid, parent_comm) of a process seen while monitoring, or None. (None, -1) when the
+        records are not available: the names are then read from /proc only, as before
+        """
+        try:
+            tp_base = SysMgr.getTraceEventPath()
+            if not tp_base or not os.path.isdir("%s/sched" % tp_base):
+                SysMgr.printWarn(
+                    "%s: sched tracepoints not available, KEEPCOMM/ADDPPID only use /proc"
+                    % cmd,
+                    always=True,
+                )
+                return None, -1
+
+            # LRU: the records of the threads that were cloned can be evicted instead of filling the map #
+            fd = BpfMgr.createMap(9, 8, 40, 65536, "io_pinfo")
+            if fd < 0:
+                fd = BpfMgr.createMap(
+                    ConfigMgr.BPF_MAP_HASH_IDX, 8, 40, 65536, "io_pinfo"
+                )
+            if fd < 0:
+                return None, -1
+
+            for gen, tp in (
+                (BpfMgr.genPinfoForkProg, "sched_process_fork"),
+                (BpfMgr.genPinfoExecProg, "sched_process_exec"),
+            ):
+                pf = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_TRACEPOINT,
+                    gen(fd),
+                    b"GPL",
+                    "pinfo_%s" % tp[14:18],
+                )
+                if pf < 0:
+                    return None, -1
+                BpfMgr.attachTracepoint(pf, "sched", tp)
+
+            def _resolve(tgid):
+                vb = BpfMgr.mapLookup(fd, struct.pack("<Q", tgid), 40)
+                if not vb:
+                    return None
+
+                def _s(raw):
+                    return (
+                        bytes(raw).split(b"\x00")[0].decode("utf-8", "replace")
+                    )
+
+                return (
+                    _s(vb[0:16]),
+                    struct.unpack_from("<I", vb, 16)[0],
+                    _s(vb[24:40]),
+                )
+
+            return _resolve, fd
+        except SystemExit:
+            sys.exit(0)
+        except Exception:
+            SysMgr.printWarn(
+                "%s: failed to set up KEEPCOMM/ADDPPID" % cmd, reason=True
+            )
+            return None, -1
+
+    @staticmethod
     def genExecForkProgWithStack(ts_map_fd, ustack_fd):
         """
         sched/sched_process_fork with user stack capture (parent stack at fork).
@@ -138671,32 +139867,131 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def genExecSnoopProg(perf_map_fd, n_cpus):
+    def genExecArgvEnterProg(
+        argv_map_fd, argv_off, argnum=8, arglen=32, nrs=None
+    ):
         """
-        Tracepoint sched/sched_process_exec: emit 64B event via perf ring buffer.
-        Payload (64B at fp-64..fp-1):
-          fp-64: pid_tgid(u64)
-          fp-56: comm[0..7](u64)
-          fp-48: comm[8..15](u64)
-          fp-40..fp-1: fname(40B) — from __data_loc_filename in ctx
+        Tracepoint syscalls/sys_enter_execve{,at}: keep the first argnum arguments of the new program until
+        sched_process_exec, because the old address space is gone by then.
+        argv map: key u64(tgid)  val argnum * arglen bytes (every slot NUL terminated, empty when it is unused)
+        argv_off is the ctx offset of the argv pointer (see BpfMgr._getSyscallEntryOffsets).
+        nrs is a list of (syscall number, ctx offset of argv) for raw_syscalls/sys_enter (the kernels without
+        CONFIG_FTRACE_SYSCALLS) and argv_off is not used then: the program is called for every syscall, so one
+        program serves all the exec syscalls and the other numbers are skipped at once. ctx+8 = the number,
+        ctx+16 + 8 * index = the arguments, which is the same place as the arguments of syscalls/sys_enter_*.
+        Stack: fp-8=key, fp-16=scratch pointer, fp-(16+argnum*arglen)=slots
+        """
+        bi = BpfMgr.buildInsn
+        LM = BpfMgr.buildLoadMapFd
+        R0, R1, R2, R3, R4, R6, R7, R8, R10 = 0, 1, 2, 3, 4, 6, 7, 8, 10
+        FID = ConfigMgr.BPF_FUNC_ID
+        emit, jump, label, build = BpfMgr._asmProg()
+        size = argnum * arglen
+        buf = -(16 + size)
+
+        emit(bi(0xBF, R6, R1, 0, 0))  # R6 = ctx
+        if nrs:
+            emit(bi(0x79, R7, R6, 8, 0))  # R7 = the number of the syscall
+            for i, (nr, off) in enumerate(nrs):
+                jump(0x55, R7, nr, "next%d" % i)  # another syscall -> next
+                emit(bi(0x79, R7, R6, off, 0))  # R7 = user pointer of argv[]
+                jump(0x05, 0, 0, "body")
+                label("next%d" % i)
+            jump(0x05, 0, 0, "exit")  # not an exec syscall -> exit
+            label("body")
+        else:
+            emit(bi(0x79, R7, R6, argv_off, 0))  # R7 = user pointer of argv[]
+
+        # drop the tag of the pointer (HWASAN), a shell passes the tagged one #
+        emit(bi(0x67, R7, 0, 0, 8))
+        emit(bi(0x77, R7, 0, 0, 8))
+
+        # key = tgid, as the exec of a thread changes its tid #
+        emit(bi(0x85, 0, 0, 0, FID["get_current_pid_tgid"]))
+        emit(bi(0x77, R0, 0, 0, 32))
+        emit(bi(0x7B, R10, R0, -8, 0))
+
+        # the verifier wants the whole value initialized #
+        emit(bi(0x7A, R10, 0, -16, 0))
+        for off in range(0, size, 8):
+            emit(bi(0x7A, R10, 0, buf + off, 0))
+
+        for i in range(argnum):
+            # probe_read_user(fp-16, 8, argv + 8 * i) #
+            emit(bi(0xBF, R1, R10, 0, 0))
+            emit(bi(0x07, R1, 0, 0, -16))
+            emit(bi(0xB7, R2, 0, 0, 8))
+            emit(bi(0xBF, R3, R7, 0, 0))
+            if i:
+                emit(bi(0x07, R3, 0, 0, 8 * i))
+            emit(bi(0x85, 0, 0, 0, FID["probe_read_user"]))
+            jump(0x55, R0, 0, "done")  # unreadable argv[] -> done
+
+            emit(bi(0x79, R8, R10, -16, 0))  # R8 = argv[i]
+            jump(0x15, R8, 0, "done")  # the end of argv[] -> done
+
+            # drop the tag of the pointer (HWASAN) #
+            emit(bi(0x67, R8, 0, 0, 8))
+            emit(bi(0x77, R8, 0, 0, 8))
+
+            # probe_read_user_str(slot i, arglen, argv[i]) #
+            emit(bi(0xBF, R1, R10, 0, 0))
+            emit(bi(0x07, R1, 0, 0, buf + i * arglen))
+            emit(bi(0xB7, R2, 0, 0, arglen))
+            emit(bi(0xBF, R3, R8, 0, 0))
+            emit(bi(0x85, 0, 0, 0, FID["probe_read_user_str"]))
+
+        label("done")
+        emit(LM(R1, argv_map_fd))
+        emit(bi(0xBF, R2, R10, 0, 0))
+        emit(bi(0x07, R2, 0, 0, -8))
+        emit(bi(0xBF, R3, R10, 0, 0))
+        emit(bi(0x07, R3, 0, 0, buf))
+        emit(bi(0xB7, R4, 0, 0, 0))
+        emit(bi(0x85, 0, 0, 0, FID["map_update_elem"]))
+        label("exit")
+        emit(bi(0xB7, R0, 0, 0, 0))
+        emit(bi(0x95, 0, 0, 0, 0))
+        return build()
+
+    @staticmethod
+    def genExecSnoopProg(perf_map_fd, n_cpus, argv_map_fd=-1, argv_size=0):
+        """
+        Tracepoint sched/sched_process_exec: emit the event via perf ring buffer.
+        Payload (64 + argv_size bytes at fp-(64+argv_size)..fp-1, E is the start):
+          E+0: pid_tgid(u64)
+          E+8: comm[0..7](u64)
+          E+16: comm[8..15](u64)
+          E+24..E+63: fname(40B) — from __data_loc_filename in ctx
+          E+64..: argv slots (argv_size bytes) saved by genExecArgvEnterProg, only when argv_size is not 0
         sched_process_exec context: +0=header(8B), +8=__data_loc_filename(u32),
           +12=pid(s32), +16=old_pid(s32)
+        Extra stack: E-8=tgid key of the argv map
         """
         bi = BpfMgr.buildInsn
         LM = BpfMgr.buildLoadMapFd
         R0, R1, R2, R3, R4, R5, R6, R7, R10 = 0, 1, 2, 3, 4, 5, 6, 7, 10
         FID = ConfigMgr.BPF_FUNC_ID
+        size = 64 + argv_size
+        ev = -size  # start of the event at the stack
 
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)  # R6 = ctx
 
-        # pid_tgid at fp-64
+        # pid_tgid at E
         insns += bi(0x85, 0, 0, 0, FID["get_current_pid_tgid"])
-        insns += bi(0x7B, R10, R0, -64, 0)
+        insns += bi(0x7B, R10, R0, ev, 0)
 
-        # get_current_comm(fp-56, 16) — writes 16 bytes starting at fp-56
+        if argv_size:
+            insns += bi(0x77, R0, 0, 0, 32)  # R0 = tgid
+            insns += bi(0x7B, R10, R0, ev - 8, 0)  # argv map key
+            # the slots stay zero when the exec has no saved argv #
+            for off in range(0, argv_size, 8):
+                insns += bi(0x7A, R10, 0, ev + 64 + off, 0)
+
+        # get_current_comm(E+8, 16) — writes 16 bytes starting at E+8
         insns += bi(0xBF, R1, R10, 0, 0)
-        insns += bi(0x07, R1, 0, 0, -56)
+        insns += bi(0x07, R1, 0, 0, ev + 8)
         insns += bi(0xB7, R2, 0, 0, 16)
         insns += bi(0x85, 0, 0, 0, FID["get_current_comm"])
 
@@ -138705,20 +140000,41 @@ class BpfMgr(object):
         insns += bi(0x57, R7, 0, 0, 0xFFFF)  # R7 &= 0xFFFF → offset
         insns += bi(0x0F, R7, R6, 0, 0)  # R7 += R6 → fname ptr
 
-        # probe_read_kernel_str(fp-40, 40, R7)
+        # probe_read_kernel_str(E+24, 40, R7)
         insns += bi(0xBF, R1, R10, 0, 0)
-        insns += bi(0x07, R1, 0, 0, -40)
+        insns += bi(0x07, R1, 0, 0, ev + 24)
         insns += bi(0xB7, R2, 0, 0, 40)
         insns += bi(0xBF, R3, R7, 0, 0)
         insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel_str"])
 
-        # perf_event_output(ctx, perf_map, BPF_F_CURRENT_CPU, fp-64, 64)
+        if argv_size:
+            # the argv saved at the entry of this exec, used only once #
+            body = b""
+            body += bi(0xBF, R1, R10, 0, 0)
+            body += bi(0x07, R1, 0, 0, ev + 64)
+            body += bi(0xB7, R2, 0, 0, argv_size)
+            body += bi(0xBF, R3, R0, 0, 0)  # R3 = the value of the map
+            body += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
+            body += LM(R1, argv_map_fd)
+            body += bi(0xBF, R2, R10, 0, 0)
+            body += bi(0x07, R2, 0, 0, ev - 8)
+            body += bi(0x85, 0, 0, 0, FID["map_delete_elem"])
+
+            insns += LM(R1, argv_map_fd)
+            insns += bi(0xBF, R2, R10, 0, 0)
+            insns += bi(0x07, R2, 0, 0, ev - 8)
+            insns += bi(0x85, 0, 0, 0, FID["map_lookup_elem"])
+            # no argv -> skip the body #
+            insns += bi(0x15, R0, 0, len(body) // 8, 0)
+            insns += body
+
+        # perf_event_output(ctx, perf_map, BPF_F_CURRENT_CPU, E, size)
         insns += bi(0xBF, R1, R6, 0, 0)
         insns += LM(R2, perf_map_fd)
         insns += bi(0xB4, R3, 0, 0, -1)  # BPF_F_CURRENT_CPU
         insns += bi(0xBF, R4, R10, 0, 0)
-        insns += bi(0x07, R4, 0, 0, -64)
-        insns += bi(0xB7, R5, 0, 0, 64)
+        insns += bi(0x07, R4, 0, 0, ev)
+        insns += bi(0xB7, R5, 0, 0, size)
         insns += bi(0x85, 0, 0, 0, FID["perf_event_output"])
 
         insns += bi(0xB7, R0, 0, 0, 0)
@@ -142340,6 +143656,121 @@ class BpfMgr(object):
         SysMgr.addPrint(row)
 
     @staticmethod
+    def makeBtFilter(stacks=True, need="-H"):
+        """Return None when no stack filter is requested, otherwise a function(chain) -> bool that tells whether the
+        stack chain (frames joined with " <- ", leaf first) passes -q BTFILTER / IGNBTFILTER: the chain must contain
+        one of the BTFILTER patterns and none of the IGNBTFILTER patterns (UtilMgr.isValidStr: wildcard '*', any of
+        the patterns, the rule of the stack tables of the other commands).
+
+        The filters need the call stacks. With stacks=False they cannot be evaluated: a warning that names the
+        option(s) that enable the stacks (need) is printed once and the filter is ignored (None), so the events are
+        not dropped silently."""
+        keep = SysMgr.environList.get("BTFILTER", [])
+        drop = SysMgr.environList.get("IGNBTFILTER", [])
+        if not keep and not drop:
+            return None
+
+        if not stacks:
+            """a command may ask for the filter at every interval (bpfsyscalltop): warn only once"""
+            if not BpfMgr._btWarned:
+                BpfMgr._btWarned = True
+                SysMgr.printWarn(
+                    "BTFILTER/IGNBTFILTER need the call stacks: use %s, the filter is ignored"
+                    % need,
+                    True,
+                )
+            return None
+
+        def _pass(chain):
+            if keep and not UtilMgr.isValidStr(chain, keep):
+                return False
+            if drop and UtilMgr.isValidStr(chain, drop):
+                return False
+            return True
+
+        return _pass
+
+    @staticmethod
+    def makeSyscallAllowMap(enable=True):
+        """Create the kernel-side allowlist of -t <syscalls> for the raw_syscalls entry programs and return
+        (map_fd, ctx_offset) for genFilterPrologue(), or (-1, -1) when -t is not used. Only the entry program is
+        gated: an exit without an entry finds no ts_map record and ends there. The Python-side -t/-T checks stay as
+        they are, so the output does not change; only the events of the other syscalls stop reaching the exit
+        program, the aggregation maps and the ring buffer"""
+        if not enable or not SysMgr.syscallList:
+            return -1, -1
+
+        try:
+            fd = BpfMgr.createMap(
+                ConfigMgr.BPF_MAP_HASH_IDX, 4, 8, 1024, "sc_allow"
+            )
+            if fd < 0:
+                return -1, -1
+
+            val = struct.pack("<Q", 1)
+            for nr in set(SysMgr.syscallList):
+                key = struct.pack("<I", nr & 0xFFFFFFFF)
+                if BpfMgr.mapUpdate(fd, key, val) < 0:
+                    # keep the program unfiltered: the Python-side filter is enough
+                    return -1, -1
+            return fd, 8
+        except SystemExit:
+            sys.exit(0)
+        except Exception:
+            return -1, -1
+
+    @staticmethod
+    def getTopN(default):
+        """Return the number of the rows of a top table: -q TOPN:<N> (N > 0), otherwise the default of the command"""
+        topn = UtilMgr.getEnvironNum("TOPN", False, 0, False, True)
+        if topn and topn > 0:
+            return topn
+        return default
+
+    # keys of -q SORT:<KEY> of bpfrestop: the column of the table that orders the rows #
+    _RESTOP_SORT_KEYS = {
+        "cpu": "cpu_pct",
+        "rqavg": "rq_avg",
+        "rq": "rq_ns",
+        "sleep": "sleep_ns",
+        "rd": "rd_bytes",
+        "wr": "wr_bytes",
+        "iowavg": "iowait_avg",
+        "iow": "iowait_ns",
+        "iowcnt": "iowait_cnt",
+        "other": "other_wait",
+        "thr": "nr_threads",
+    }
+
+    @staticmethod
+    def selectResourceRows(rows):
+        """Return the rows to display: ordered by -q SORT:<KEY> (default: cpu, descending) and limited to the first
+        -q TOPN:<N> rows (default: all). A new list is returned: `rows` itself is also the base of the system
+        summary line (totals of all the tasks) and of the -o summary, which must not change.
+        """
+        out = rows
+
+        key = (SysMgr.environList.get("SORT", [None]) or [None])[0]
+        if key:
+            field = BpfMgr._RESTOP_SORT_KEYS.get(key.lower())
+            if field is None:
+                if not BpfMgr._sortWarned:
+                    BpfMgr._sortWarned = True
+                    SysMgr.printWarn(
+                        "SORT:%s is not supported (%s), ordered by cpu"
+                        % (key, "|".join(sorted(BpfMgr._RESTOP_SORT_KEYS))),
+                        True,
+                    )
+            else:
+                out = sorted(rows, key=lambda x: -(x.get(field) or 0))
+
+        topn = BpfMgr.getTopN(0)
+        if topn > 0:
+            out = out[:topn]
+
+        return out
+
+    @staticmethod
     def _printResourceTop(rows, interval_ns, per_thread=False):
         """Print bpfrestop's per-process(default)/per-thread(-e t) resource
         table, column order: NR_THR (process thread count, top's own
@@ -142819,20 +144250,36 @@ class BpfMgr(object):
     def _makeHistTable(hist):
         """Build a histogram dict for UtilMgr.printHist() from {bucket: count}.
 
-        printHist displays each bucket as the actual range [2^(k-1), 2^k-1],
-        so min/max/sum are also converted to actual values for consistency:
-          min = 2^(min_bucket - 1)   lower bound of smallest bucket
-          max = 2^max_bucket - 1     upper bound of largest bucket
-          sum = sum(2^k * count)     upper-bound representative per bucket
+        The BPF programs compute bucket k = floor(log2(value)), so bucket k
+        holds [2^k, 2^(k+1)-1] (bucket 0 holds 0 and 1). printHist() labels
+        index i as [2^(i-1), 2^i-1] (the bit_length convention also used by
+        UtilMgr.convList2Histo), so each BPF bucket is moved to index k+1
+        (index 0 for bucket 0) and min/max/sum use the same actual values:
+          min = 2^min_bucket           lower bound of smallest bucket
+          max = 2^(max_bucket+1) - 1   upper bound of largest bucket
+          sum = sum(2^k * count)       lower-bound representative per bucket
+                                       (unchanged; same definition as the JSON "sum")
+        The caller's dict is not modified.
         """
-        t = dict(hist)
+        t = {}
         if hist:
-            min_k = min(hist.keys())
-            max_k = max(hist.keys())
-            t["min"] = long(pow(2, min_k - 1)) if min_k > 0 else 0
-            t["max"] = long(pow(2, max_k)) - 1 if max_k > 0 else 1
+            smin = None
+            smax = None
+            ssum = 0
+            for k, v in hist.items():
+                idx = k + 1 if k > 0 else 0
+                t[idx] = t.get(idx, 0) + v
+                lower = long(pow(2, k)) if k > 0 else 0
+                upper = long(pow(2, k + 1)) - 1 if k > 0 else 1
+                if smin is None or lower < smin:
+                    smin = lower
+                if smax is None or upper > smax:
+                    smax = upper
+                ssum += long(pow(2, k)) * v
+            t["min"] = smin
+            t["max"] = smax
             t["cnt"] = sum(hist.values())
-            t["sum"] = sum(long(pow(2, k)) * v for k, v in hist.items())
+            t["sum"] = ssum
         else:
             t["min"] = t["max"] = t["cnt"] = t["sum"] = 0
         return t
@@ -142841,6 +144288,51 @@ class BpfMgr(object):
     def _readProcComm(tgid):
         """Read /proc/<tgid>/comm, return stripped name or '?'."""
         return SysMgr.getComm(tgid, default="?")
+
+    @staticmethod
+    def makeCommResolver(fetch, ttl=2.0, sweep=30.0, evict=60.0, unknown="?"):
+        """Return a function id -> name that caches fetch(id) for only ttl seconds.
+
+        A pid/tid is reused by another process after the task exits, so a cache that never expires keeps showing the
+        name of the OLD task for the new one. The entries that were not asked for longer than evict seconds are
+        removed once in every sweep seconds, so the cache does not grow either.
+
+        When fetch() cannot read the name (it returns `unknown`: the task is gone) the last name that WAS read for the
+        id is used instead of `unknown`: a fresh read always wins, so a reused id gets the name of the new task, and
+        a task that ended after it had been seen is still shown with its name.
+        """
+        cache = {}  # {id: (time, name)}
+        last_sweep = [0.0]
+        last_known = {}  # {id: (time, last name that was really read)}
+
+        def _resolve(key):
+            now = time.time()
+            hit = cache.get(key)
+            if hit and now - hit[0] < ttl:
+                return hit[1]
+
+            if now - last_sweep[0] > sweep:
+                last_sweep[0] = now
+                for k in list(cache):
+                    if now - cache[k][0] > evict:
+                        cache.pop(k, None)
+                """ the remembered names are kept longer than the cache (a task that is gone is asked for again at every
+                interval) but not for ever, or the dict would grow with the pids of a long run """
+                for k in list(last_known):
+                    if now - last_known[k][0] > evict * 10:
+                        last_known.pop(k, None)
+
+            name = fetch(key)
+            if name and name != unknown:
+                last_known[key] = (now, name)
+            else:
+                old = last_known.get(key)
+                if old:
+                    name = old[1]
+            cache[key] = (now, name)
+            return name
+
+        return _resolve
 
     @staticmethod
     def _readProcName(pid, use_comm=False):
@@ -144335,8 +145827,12 @@ class BpfMgr(object):
                     )
                 else:
                     SysMgr.addPrint(
-                        "[bpftopLAT] [total: %s] %s\n"
-                        % (UtilMgr.convNum(_total_events), _sysStatStr)
+                        "[bpftopLAT] %s [total: %s] %s\n"
+                        % (
+                            BpfMgr._bpfTopHdrTime(interval),
+                            UtilMgr.convNum(_total_events),
+                            _sysStatStr,
+                        )
                     )
                     printed = False
                     for fn, (hist, total_cnt) in _loop_hists.items():
@@ -144491,6 +145987,10 @@ class BpfMgr(object):
         # ARGnSTR/ARGnFDPATH/ARGnDATAFILTER/etc (e.g. PROCCOMMFILTER:!system_server
         # to exclude a process instead of including only it) #
         _proccomm_pats = BpfMgr._collectPats("PROCCOMMFILTER")
+
+        """ BTFILTER / IGNBTFILTER: keep (hide) the events whose stack chain (the kernel frames followed by the user
+        frames) matches, see BpfMgr.makeBtFilter() """
+        _bt_pass = BpfMgr.makeBtFilter(SysMgr.depthLevel > 0, "-H")
         # CALLERLIB: show caller DSO from first user stack frame #
         use_callerlib = "CALLERLIB" in SysMgr.environList
         use_skipsamecaller = "SKIPSAMECALLER" in SysMgr.environList
@@ -145931,6 +147431,15 @@ class BpfMgr(object):
                                     _fdcnt_eq,
                                 ):
                                     show = False
+                            if show and _bt_pass is not None:
+                                show = _bt_pass(
+                                    " <- ".join(kstack_frames + ustack_frames)
+                                )
+                                if not show and _is_exit:
+                                    """the entry that this exit would have printed is not shown either: its saved
+                                    arguments are dropped as the ELAPFILTER/RETFILTER paths do (they would stay in
+                                    the cache until it is full otherwise)"""
+                                    _entry_arg_cache.pop(pid_tgid, None)
                             if show:
                                 """count regardless of MUTE -- RATE should reflect events that passed all filters, not
                                 just the ones actually printed"""
@@ -146043,7 +147552,12 @@ class BpfMgr(object):
                                             SysMgr.executeCommand(
                                                 SysMgr.environList[
                                                     "WATCHLOGCMD"
-                                                ]
+                                                ],
+                                                uptime=not SysMgr.isEventRelayCmd(
+                                                    SysMgr.environList[
+                                                        "WATCHLOGCMD"
+                                                    ]
+                                                ),
                                             )
                                         if (
                                             "WATCHLOGEXIT"
@@ -146371,12 +147885,15 @@ class BpfMgr(object):
                                 reason=True,
                             )
                     elif rec_type == 2:  # PERF_RECORD_LOST
+                        BpfMgr._lostReported = True
                         try:
                             if len(body) >= 16:
                                 lost = struct.unpack_from("<Q", body, 8)[0]
                                 SysMgr.printWarn(
-                                    "bpfsnoop: %d events lost (ring buffer overflow)"
-                                    % lost
+                                    "bpfsnoop: %d events lost (ring buffer overflow, "
+                                    "use -q RINGPAGES:<N> to enlarge it)"
+                                    % lost,
+                                    True,
                                 )
                         except Exception:
                             pass
@@ -146648,9 +148165,10 @@ class BpfMgr(object):
                         "softirqlattop" if softirq_mode else "irqlattop"
                     )
                     if not SysMgr.addPrint(
-                        "[%s] [total: %s] %s\n"
+                        "[%s] %s [total: %s] %s\n"
                         % (
                             _title_str,
+                            BpfMgr._bpfTopHdrTime(interval),
                             UtilMgr.convNum(len(irq_hists)),
                             _sysStatStr,
                         )
@@ -146822,6 +148340,21 @@ class BpfMgr(object):
             _amdahl_pid = None
             _prev_throttled = None
 
+            """ PERCORE: hist_map is indexed by (cpu * 64 + bucket); the global histogram below is the sum over the
+            CPUs, so every other feature keeps seeing the same global {bucket: count} view """
+            per_core = "PERCORE" in SysMgr.environList
+            _hist_cpus = 1
+            if per_core:
+                try:
+                    _hist_cpus = max(BpfMgr._getOnlineCpus()) + 1
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    _hist_cpus = 0
+                if _hist_cpus < 1:
+                    per_core = False
+                    _hist_cpus = 1
+
             # resolve TIDFILTER / PIDFILTER / -g into a unified TID allowlist #
             tid_flt_fd = BpfMgr._initRqFilters()
 
@@ -146829,9 +148362,9 @@ class BpfMgr(object):
             ts_map_fd = BpfMgr.createMap(
                 ConfigMgr.BPF_MAP_HASH_IDX, 4, 8, 65536, "rq_ts"
             )
-            # hist_map: ARRAY key=u32(log2_bucket), val=u64(count) — 64 buckets #
+            # hist_map: ARRAY key=u32(log2_bucket), val=u64(count) — 64 buckets (x nr_cpu with PERCORE) #
             hist_map_fd = BpfMgr.createMap(
-                ConfigMgr.BPF_MAP_ARRAY_IDX, 4, 8, 64, "rq_hist"
+                ConfigMgr.BPF_MAP_ARRAY_IDX, 4, 8, 64 * _hist_cpus, "rq_hist"
             )
             if ts_map_fd < 0 or hist_map_fd < 0:
                 sys.exit(-1)
@@ -146877,7 +148410,11 @@ class BpfMgr(object):
 
             wakeup_insns = BpfMgr.genRunqlatWakeupProg(ts_map_fd, tid_flt_fd)
             switch_insns = BpfMgr.genRunqlatSwitchProg(
-                ts_map_fd, hist_map_fd, tid_flt_fd, nr_run_fd=nr_run_fd
+                ts_map_fd,
+                hist_map_fd,
+                tid_flt_fd,
+                nr_run_fd=nr_run_fd,
+                percpu_hist=per_core,
             )
 
             if show_amdahl:
@@ -146970,6 +148507,7 @@ class BpfMgr(object):
             """ BPF hist_map counters are cumulative (never reset in-kernel), so every interval's display value must be
             the delta from the last read, not the raw cumulative snapshot """
             _prev_hist = {}
+            _prev_cpu_hist = {}  # PERCORE: {cpu: {bucket: cumulative_count}}
 
             _t_last = time.monotonic()
             while True:
@@ -146981,13 +148519,19 @@ class BpfMgr(object):
 
                 # collect histogram counts #
                 hist = {}
-                for bucket in range(64):
-                    key = struct.pack("<I", bucket)
-                    vbytes = BpfMgr.mapLookup(hist_map_fd, key, 8)
-                    if vbytes:
-                        cnt = struct.unpack("<Q", vbytes)[0]
-                        if cnt > 0:
-                            hist[bucket] = cnt
+                cpu_hist = (
+                    {}
+                )  # {cpu: {bucket: cumulative_count}} (PERCORE only)
+                for cpu in range(_hist_cpus):
+                    for bucket in range(64):
+                        key = struct.pack("<I", cpu * 64 + bucket)
+                        vbytes = BpfMgr.mapLookup(hist_map_fd, key, 8)
+                        if vbytes:
+                            cnt = struct.unpack("<Q", vbytes)[0]
+                            if cnt > 0:
+                                hist[bucket] = hist.get(bucket, 0) + cnt
+                                if per_core:
+                                    cpu_hist.setdefault(cpu, {})[bucket] = cnt
 
                 display_hist = {
                     b: hist[b] - _prev_hist.get(b, 0)
@@ -146995,6 +148539,23 @@ class BpfMgr(object):
                     if hist[b] > _prev_hist.get(b, 0)
                 }
                 _prev_hist = dict(hist)
+
+                """ PERCORE: the per-cpu delta of this tick, with the same baseline rule as above (updated on every
+                tick, even the ones SAMPCOND suppresses) """
+                cpu_display = {}
+                if per_core:
+                    for _cpu, _ch in cpu_hist.items():
+                        _pc = _prev_cpu_hist.get(_cpu, {})
+                        _d = {
+                            b: c - _pc.get(b, 0)
+                            for b, c in _ch.items()
+                            if c > _pc.get(b, 0)
+                        }
+                        if _d:
+                            cpu_display[_cpu] = _d
+                    _prev_cpu_hist = dict(
+                        (_cpu, dict(_ch)) for _cpu, _ch in cpu_hist.items()
+                    )
 
                 """ AMDAHL bookkeeping: nr_run_map's per-cpu {total_switch, preempt} counters must be read and folded
                 into nr_run_prev every tick regardless of SAMPCOND, exactly like _prev_hist above - otherwise the next
@@ -147089,6 +148650,20 @@ class BpfMgr(object):
                         )
                     }
 
+                if per_core and (
+                    elap_min_ns or elap_max_ns or elap_eq_ns is not None
+                ):
+                    for _cpu in list(cpu_display):
+                        cpu_display[_cpu] = {
+                            b: c
+                            for b, c in cpu_display[_cpu].items()
+                            if UtilMgr.checkElapFilter(
+                                1 << b, elap_min_ns, elap_max_ns, elap_eq_ns
+                            )
+                        }
+                        if not cpu_display[_cpu]:
+                            del cpu_display[_cpu]
+
                 """ accumulate for summary (post-ELAPFILTER, so the final "Runqueue Latency Summary" only ever contains
                 buckets that were actually shown this run) """
                 for b, c in display_hist.items():
@@ -147115,12 +148690,23 @@ class BpfMgr(object):
                     if show_amdahl:
                         _jdict["coreBoundNs"] = core_bound_ns
                         _jdict["otherNs"] = other_ns
+                    if per_core:
+                        _jdict["cpuHistogram"] = dict(
+                            (
+                                str(_cpu),
+                                dict((str(b), int(c)) for b, c in _h.items()),
+                            )
+                            for _cpu, _h in cpu_display.items()
+                        )
                     SysMgr.printPipe(
                         UtilMgr.convDict2Str(_jdict, gpretty=True),
                         flush=True,
                     )
                 else:
-                    SysMgr.addPrint("[bpfrunqtop] %s\n" % _sysStatStr)
+                    SysMgr.addPrint(
+                        "[bpfrunqtop] %s %s\n"
+                        % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr)
+                    )
                     if display_hist:
                         UtilMgr.printHist(
                             BpfMgr._makeHistTable(display_hist),
@@ -147133,6 +148719,16 @@ class BpfMgr(object):
                         # printHist uses multi-line addPrint calls;
                         # correct bufferRows undercount (deficit ≈ 7) #
                         SysMgr.bufferRows += 7
+                        for _cpu in sorted(cpu_display):
+                            UtilMgr.printHist(
+                                BpfMgr._makeHistTable(cpu_display[_cpu]),
+                                "Runqueue Latency CPU%d" % _cpu,
+                                "ns",
+                                printer=SysMgr.addPrint,
+                                newline="\n",
+                                leading_blank=False,
+                            )
+                            SysMgr.bufferRows += 7
                     else:
                         SysMgr.addPrint(
                             "[Runqueue Latency Histogram]\n%s\n%s\n%s\n"
@@ -147456,19 +149052,42 @@ class BpfMgr(object):
         except:
             SysMgr.printErr("bpfrunqtop failed", reason=True)
         finally:
+            """PRINTSUMMARY prints the final summary without -o (JSON mode prints it as one object)"""
             if (
-                SysMgr.outPath
+                (SysMgr.outPath or "PRINTSUMMARY" in SysMgr.environList)
                 and "NOSUMMARY" not in SysMgr.environList
                 and total_hist
             ):
-                UtilMgr.printHist(
-                    BpfMgr._makeHistTable(total_hist),
-                    "Runqueue Latency Summary",
-                    "ns",
-                    printer=SysMgr.printPipe,
-                )
-                SysMgr.printProcBuffer()
-                SysMgr.clearProcBuffer()
+                if SysMgr.jsonEnable:
+                    SysMgr.printPipe(
+                        UtilMgr.convDict2Str(
+                            {
+                                "summary": {
+                                    "histogram": {
+                                        str(b): int(c)
+                                        for b, c in total_hist.items()
+                                    },
+                                    "count": int(sum(total_hist.values())),
+                                    "sum": int(
+                                        sum(
+                                            (1 << b) * c
+                                            for b, c in total_hist.items()
+                                        )
+                                    ),
+                                }
+                            },
+                            gpretty=True,
+                        )
+                    )
+                else:
+                    UtilMgr.printHist(
+                        BpfMgr._makeHistTable(total_hist),
+                        "Runqueue Latency Summary",
+                        "ns",
+                        printer=SysMgr.printPipe,
+                    )
+                    SysMgr.printProcBuffer()
+                    SysMgr.clearProcBuffer()
             if show_amdahl and raw_ns_total > 0 and not SysMgr.jsonEnable:
                 SysMgr.printPipe(
                     "\n[AMDAHL] core_bound=%s(%.1f%%) other=%s(%.1f%%) "
@@ -147939,7 +149558,9 @@ class BpfMgr(object):
                     len(BpfMgr._getOnlineCpus()),
                 )
 
-                BpfMgr._printResourceTop(rows, interval_ns, per_thread)
+                BpfMgr._printResourceTop(
+                    BpfMgr.selectResourceRows(rows), interval_ns, per_thread
+                )
 
                 BpfMgr._flushBuf()
 
@@ -148864,7 +150485,12 @@ class BpfMgr(object):
 
                 if show_uaddr:
                     lockTable, total_ns, total_ev = (
-                        BpfMgr._aggregateLockAddrSamples(lock_map_fd, prev_lk)
+                        BpfMgr._aggregateLockAddrSamples(
+                            lock_map_fd,
+                            prev_lk,
+                            ustack_map_fd if show_ustack else -1,
+                            max_depth,
+                        )
                     )
 
                     if elap_min_ns or elap_max_ns or elap_eq_ns is not None:
@@ -148883,6 +150509,11 @@ class BpfMgr(object):
                         lockTable = _flk
                         total_ns = sum(v["ns"] for v in lockTable.values())
                         total_ev = sum(v["cnt"] for v in lockTable.values())
+
+                    if show_ustack:
+                        BpfMgr._resolveLockAddrStacks(
+                            lockTable, ustack_map_fd, max_depth
+                        )
                 else:
                     ct, bt, total_ns, total_ev = (
                         BpfMgr._aggregateLatencySamples(
@@ -148939,6 +150570,8 @@ class BpfMgr(object):
                                     "topPid": _info.get("top_pid", 0),
                                 }
                             )
+                            if _info.get("stack"):
+                                _jlocks[-1]["stack"] = _info["stack"]
                         SysMgr.printPipe(
                             UtilMgr.convDict2Str(
                                 {
@@ -149413,8 +151046,19 @@ class BpfMgr(object):
                     if not SysMgr.addPrint("%s\n" % oneLine):
                         break
 
+            """ ACCU waits for a line on stdin to stop: do that only on a terminal. A parent that owns the stdin
+            (e.g. the MCP server, whose stdin is the protocol channel) must not have its data consumed, so without a
+            terminal the run ends by the -R time like the other modes """
+            accu_stdin = False
+            select = None
             if accu_mode:
                 select = SysMgr.getPkg("select")
+                try:
+                    accu_stdin = sys.stdin.isatty()
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    accu_stdin = False
 
             _samp_cond = BpfMgr._parseSampCond()
             if _samp_cond:
@@ -149424,7 +151068,7 @@ class BpfMgr(object):
             _t0 = time.monotonic()
             _t_last = _t0
             while True:
-                if accu_mode:
+                if accu_stdin:
                     r, _, _ = select.select([sys.stdin], [], [], interval)
                     if r:
                         sys.stdin.readline()
@@ -151642,7 +153286,10 @@ class BpfMgr(object):
                         )
                     )
                 else:
-                    SysMgr.addPrint("[bpftcplat] %s\n" % _sysStatStr)
+                    SysMgr.addPrint(
+                        "[bpftcplat] %s %s\n"
+                        % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr)
+                    )
                     if hist:
                         UtilMgr.printHist(
                             BpfMgr._makeHistTable(hist),
@@ -153316,8 +154963,6 @@ class BpfMgr(object):
             if show_interface:
                 BpfMgr._buildBinderServiceMap()
 
-            comm_cache = {}  # {pid: name_str} per-run cache
-            tcomm_cache = {}  # {tid: thread_comm_str} per-run cache
             _use_comm = "COMM" in SysMgr.environList
             twoLine = "=" * SysMgr.lineLength
 
@@ -153328,15 +154973,13 @@ class BpfMgr(object):
 
             _get_ts = BpfMgr.makeGetTs()
 
-            def _get_comm(proc):
-                if proc not in comm_cache:
-                    comm_cache[proc] = BpfMgr._readProcName(proc, _use_comm)
-                return comm_cache[proc]
-
-            def _get_tcomm(tid):
-                if tid not in tcomm_cache:
-                    tcomm_cache[tid] = SysMgr.getComm(tid, default="?")
-                return tcomm_cache[tid]
+            """ a pid/tid is reused after its task exits: the names are cached for a short time only """
+            _get_comm = BpfMgr.makeCommResolver(
+                lambda proc: BpfMgr._readProcName(proc, _use_comm)
+            )
+            _get_tcomm = BpfMgr.makeCommResolver(
+                lambda tid: SysMgr.getComm(tid, commCache=False, default="?")
+            )
 
             PERF_RECORD_SAMPLE = 9
             TF_ONE_WAY = 0x01
@@ -154517,7 +156160,9 @@ class BpfMgr(object):
         return callTable, btTable, total_ns, total_io
 
     @staticmethod
-    def _aggregateLockAddrSamples(lock_map_fd, prev_lk):
+    def _aggregateLockAddrSamples(
+        lock_map_fd, prev_lk, ustack_map_fd=-1, max_depth=127, nr_stack=30
+    ):
         """Aggregate a 24B-keyed lock_map (bpflocktop -q ADDLOCKADDR):
         key=[u64 pid_tgid][u32 kstack_id][u32 ustack_id][u64 uaddr],
         val=16B [u64 total_ns][u64 cnt] -- into lockTable keyed by uaddr.
@@ -154528,6 +156173,9 @@ class BpfMgr(object):
 
         lockTable[uaddr] = {"ns": int, "cnt": int, "top_pid": int,
                              "top_ns": int, "top_comm": str}
+        ustack_map_fd >= 0 (-q ADDUSERSTACK): the stack id and tgid of the longest waiter of each address are kept
+        (entry["top_usid"], entry["top_tgid"]); the stacks are resolved by _resolveLockAddrStacks() once the rows to
+        show are known.
         Returns (lockTable, total_ns, total_cnt).
         """
         lockTable = {}
@@ -154596,6 +156244,9 @@ class BpfMgr(object):
             if d_ns > entry["top_ns"]:
                 entry["top_ns"] = d_ns
                 entry["top_pid"] = pid
+                if ustack_map_fd >= 0:
+                    entry["top_tgid"] = tgid
+                    entry["top_usid"] = struct.unpack_from("<i", k, 12)[0]
                 if pid not in comm_cache:
                     comm_cache[pid] = SysMgr.getComm(pid, default="")
                 entry["top_comm"] = comm_cache[pid]
@@ -154606,6 +156257,34 @@ class BpfMgr(object):
         return lockTable, total_ns, total_cnt
 
     @staticmethod
+    def _resolveLockAddrStacks(
+        lockTable, ustack_map_fd, max_depth=127, nr_stack=30
+    ):
+        """Resolve the user stack of the longest waiter of the `nr_stack` most contended addresses of lockTable into
+        entry["stack"]. It runs AFTER the -q ELAPFILTER, so the rows that are going to be shown get their stack (a
+        stack is not looked up for a row that is dropped)"""
+        if ustack_map_fd < 0:
+            return
+        for _uaddr, _info in sorted(
+            lockTable.items(), key=lambda x: -x[1]["ns"]
+        )[:nr_stack]:
+            _usid = _info.get("top_usid", -1)
+            if _usid < 0:
+                continue
+            try:
+                _info["stack"] = (
+                    BpfMgr.resolveUserStack(
+                        ustack_map_fd,
+                        _usid,
+                        _info.get("top_tgid", 0),
+                        max_depth,
+                    )
+                    or []
+                )
+            except Exception:
+                _info["stack"] = []
+
+    @staticmethod
     def _printLockAddrTop(cmd_name, lockTable, total_ns, total_cnt, interval):
         """Print futex lock-address contention top (bpflocktop -q ADDLOCKADDR)."""
         conv = UtilMgr.convNum
@@ -154614,16 +156293,13 @@ class BpfMgr(object):
         oneLine = "-" * SysMgr.lineLength
 
         avg_ns = total_ns // total_cnt if total_cnt else 0
-        hdr = (
-            "[%s] (interval: %.3f) (NrWait: %s) (TotalWait: %s) (AvgWait: %s)\n%s\n"
-            % (
-                cmd_name,
-                interval,
-                conv(total_cnt),
-                fmt(total_ns),
-                fmt(avg_ns),
-                twoLine,
-            )
+        hdr = "[%s] %s (NrWait: %s) (TotalWait: %s) (AvgWait: %s)\n%s\n" % (
+            cmd_name,
+            BpfMgr._bpfTopHdrTime(interval),
+            conv(total_cnt),
+            fmt(total_ns),
+            fmt(avg_ns),
+            twoLine,
         )
         if not SysMgr.addPrint(hdr, hdr.count("\n")):
             return
@@ -154674,6 +156350,20 @@ class BpfMgr(object):
             )
             if not SysMgr.addPrint(row, row.count("\n")):
                 break
+
+            # ADDUSERSTACK: call site of the longest waiter of this address #
+            _stk = info.get("stack")
+            if _stk:
+                _srow = BpfMgr._wrapChain(
+                    _stk,
+                    "%9s<- " % "",
+                    "",
+                    " " * 12 + "<- ",
+                    SysMgr.lineLength,
+                ).rstrip("\n")
+                _srow += "\n"
+                if not SysMgr.addPrint(_srow, _srow.count("\n")):
+                    break
 
     @staticmethod
     def _printLatencyByProcTop(
@@ -154756,9 +156446,9 @@ class BpfMgr(object):
             total_io = sum(v["io_cnt"] for v in callTable.values())
 
         avg_ns = total_ns // total_io if total_io else 0
-        hdr = "[%s] (interval: %.3f) (%s: %s) (%s: %s) (%s: %s)%s\n%s\n" % (
+        hdr = "[%s] %s (%s: %s) (%s: %s) (%s: %s)%s\n%s\n" % (
             cmd_name,
-            interval,
+            BpfMgr._bpfTopHdrTime(interval),
             nr_label,
             conv(total_io),
             total_label,
@@ -154926,6 +156616,23 @@ class BpfMgr(object):
         return True
 
     @staticmethod
+    def _stripSymOffset(name):
+        """Remove the trailing "+0x<hex>" offset of a resolved symbol (e.g. "vfs_read+0x1c" -> "vfs_read")"""
+        pos = name.rfind("+0x")
+        if pos <= 0:
+            return name
+
+        tail = name[pos + 3 :]
+        if not tail:
+            return name
+
+        for ch in tail:
+            if ch not in "0123456789abcdefABCDEF":
+                return name
+
+        return name[:pos]
+
+    @staticmethod
     def _aggregateStackSamples(
         kstack_map_fd,
         ustack_map_fd,
@@ -154946,8 +156653,16 @@ class BpfMgr(object):
         hit_addr_extractor=None,
         addr_to_sym=None,
         tgid_extractor=None,
+        funconly=False,
+        noidle=False,
     ):
         """Read cnt_map, compute deltas, resolve stacks, return (callTable, btTable, total).
+
+        noidle: skip the samples of the idle tasks (pid 0, the per-CPU swapper): a timer based sampler also
+          samples the CPU when nothing runs, so on a quiet system the idle path takes almost all of the samples
+
+        funconly: strip the "+0x<offset>" of the leaf symbol so that the samples of one function are counted
+          in one row (the leaf of a timer based sample is an arbitrary instruction address of the function)
 
         comm_mode: None=no label, 'comm'=append comm, 'task'=append comm[tid]
         tgid_extractor: when provided with hit_addr_extractor, appends comm[tgid] to sym_label
@@ -155016,6 +156731,9 @@ class BpfMgr(object):
             prev_raw[k] = cur
 
             pid = pid_extractor(k)
+
+            if noidle and pid == 0:
+                continue
 
             # -g / PROCCOMMFILTER filter: skip samples that don't match
             # pid/tgid/comm -- the two are independent, AND-ed conditions #
@@ -155106,6 +156824,8 @@ class BpfMgr(object):
 
             frames = chain.split(" <- ")
             leaf = frames[0]
+            if funconly:
+                leaf = BpfMgr._stripSymOffset(leaf)
             bt_str = " <- ".join(frames[1:])
             path = "kernel" if kchain else "user"
 
@@ -155145,6 +156865,19 @@ class BpfMgr(object):
                 "page-fault-major",
                 "major-fault",
             )
+
+            """ only the major page fault is supported: any other EVENT value is sampled on the CPU clock as before,
+            but say so instead of silently sampling something else than what was asked """
+            if _event_opt and _event_opt not in (
+                "page-fault-major",
+                "major-fault",
+                "cpu-clock",
+            ):
+                SysMgr.printWarn(
+                    "EVENT:%s is not supported (page-fault-major only), "
+                    "sampling on the CPU clock" % _event_opt,
+                    True,
+                )
 
             """ major faults always interrupt userspace (ctx->regs is user-mode at fault time), so bpf_get_stackid()
             without BPF_F_USER_STACK always fails for the kernel stack; force user-stack collection so FAULTSTACK
@@ -155255,6 +156988,8 @@ class BpfMgr(object):
                         usid_ext,
                         comm_mode=BpfMgr._getCommMode(),
                         tgid_extractor=tgid_ext,
+                        funconly="FUNCONLY" in SysMgr.environList,
+                        noidle="NOIDLE" in SysMgr.environList,
                     )
                     BpfMgr._flushBuf()
                     if BpfMgr._checkLoopExit(total_time, elapsed):
@@ -155276,6 +157011,8 @@ class BpfMgr(object):
                     usid_ext,
                     comm_mode=BpfMgr._getCommMode(),
                     tgid_extractor=tgid_ext,
+                    funconly="FUNCONLY" in SysMgr.environList,
+                    noidle="NOIDLE" in SysMgr.environList,
                 )
 
                 if SysMgr.jsonEnable:
@@ -159504,6 +161241,11 @@ class BpfMgr(object):
             _proccomm_pats = BpfMgr._collectPats("PROCCOMMFILTER")
             _proc_comm_cache = {}
 
+            """ BTFILTER / IGNBTFILTER match the call chain of the hit (the kernel stack in the kernel-VA mode, the user
+            stack in the user-VA mode), see BpfMgr.makeBtFilter(); an event that does not pass is dropped before it is
+            counted (MAXHITS, the summary) """
+            _bt_pass = BpfMgr.makeBtFilter(show_kstack)
+
             def drain_one(buf_addr, pg_sz, data_sz):
                 for (
                     rec_type,
@@ -159544,6 +161286,34 @@ class BpfMgr(object):
                             if not BpfMgr._patOk(
                                 _proc_comm_cache[tgid], _proccomm_pats
                             ):
+                                continue
+                        if _bt_pass is not None:
+                            _bt_frames = []
+                            if _is_user_va:
+                                if ustack_id >= 0:
+                                    if ustack_id not in ustack_sid_cache:
+                                        ustack_sid_cache[ustack_id] = (
+                                            BpfMgr.resolveUserStack(
+                                                ustack_map_fd,
+                                                ustack_id,
+                                                tgid,
+                                                max_depth,
+                                            )
+                                        )
+                                    _bt_frames = (
+                                        ustack_sid_cache[ustack_id] or []
+                                    )
+                            elif kstack_id >= 0:
+                                if kstack_id not in kstack_sid_cache:
+                                    kstack_sid_cache[kstack_id] = (
+                                        BpfMgr.resolveKernelStack(
+                                            kstack_map_fd,
+                                            kstack_id,
+                                            max_depth=max_depth,
+                                        )
+                                    )
+                                _bt_frames = kstack_sid_cache[kstack_id] or []
+                            if not _bt_pass(" <- ".join(_bt_frames)):
                                 continue
                         access_str = _HW_TYPE_STR.get(hit_type_int, "?")
                         ts = _get_ts()
@@ -159978,7 +161748,7 @@ class BpfMgr(object):
             prev = {}  # key_bytes → (pkts, bytes)
 
             _dbgObj = BpfMgr._initDbgObj()
-            top_n = 20
+            top_n = BpfMgr.getTopN(20)
 
             PROTO_NAMES = {1: "ICMP", 6: "TCP", 17: "UDP"}
 
@@ -160094,10 +161864,10 @@ class BpfMgr(object):
                         )
                     )
                 else:
-                    hdr = "[bpfpkttop] %s | iface=%s | interval=%ds\n" % (
+                    hdr = "[bpfpkttop] %s %s | iface=%s\n" % (
+                        BpfMgr._bpfTopHdrTime(_actual),
                         _sysStatStr,
                         iface,
-                        _actual,
                     )
                     SysMgr.addPrint(hdr)
                     sep = "=" * SysMgr.lineLength
@@ -161098,7 +162868,9 @@ class BpfMgr(object):
                         else 0
                     )
                     _jprocs = []
-                    for _comm, _count, _total_ns, _max_ns in proc_rows[:10]:
+                    for _comm, _count, _total_ns, _max_ns in proc_rows[
+                        : BpfMgr.getTopN(10)
+                    ]:
                         _avg_ns = _total_ns // _count if _count else 0
                         _jprocs.append(
                             {
@@ -161126,7 +162898,8 @@ class BpfMgr(object):
                     )
                 else:
                     SysMgr.addPrint(
-                        "[bpfnetlat] %s | iface=%s\n" % (_sysStatStr, iface)
+                        "[bpfnetlat] %s %s | iface=%s\n"
+                        % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr, iface)
                     )
                     if hist:
                         UtilMgr.printHist(
@@ -161158,7 +162931,9 @@ class BpfMgr(object):
                                 "=" * W,
                             )
                         )
-                        for comm, count, total_ns, max_ns in proc_rows[:10]:
+                        for comm, count, total_ns, max_ns in proc_rows[
+                            : BpfMgr.getTopN(10)
+                        ]:
                             avg_ns = total_ns // count if count else 0
                             SysMgr.addPrint(
                                 "  %-16s  %8s  %12s  %12s\n"
@@ -162165,14 +163940,34 @@ class BpfMgr(object):
         if not groups:
             return
 
-        sorted_groups = sorted(groups.items(), key=lambda x: -x[1]["total_ns"])
-        if max_rows:
-            sorted_groups = sorted_groups[:max_rows]
-
         # Cache for user stack resolution: {(ustack_id, tgid): [frame_str, ...]}
         # (caller may pass a persistent dict to avoid re-resolving across intervals)
         if usid_cache is None:
             usid_cache = {}
+
+        """ BTFILTER / IGNBTFILTER: keep the groups whose user stack passes (see BpfMgr.makeBtFilter()). Applied before
+        the rows are cut to max_rows, so that the rows are "the top ones of the passing groups", not "the passing
+        ones of the top rows" """
+        _bt_pass = BpfMgr.makeBtFilter(show_ustack, "-q ADDUSERSTACK")
+        if _bt_pass is not None:
+            _kept = {}
+            for _gk, _g in groups.items():
+                _bt_frames = []
+                _uid = _gk[1]
+                if _uid >= 0:
+                    _ck = (_uid, _g["tgid"])
+                    if _ck not in usid_cache:
+                        usid_cache[_ck] = BpfMgr.resolveUserStack(
+                            ustack_map_fd, _uid, _g["tgid"]
+                        )
+                    _bt_frames = usid_cache[_ck] or []
+                if _bt_pass(" <- ".join(_bt_frames)):
+                    _kept[_gk] = _g
+            groups = _kept
+
+        sorted_groups = sorted(groups.items(), key=lambda x: -x[1]["total_ns"])
+        if max_rows:
+            sorted_groups = sorted_groups[:max_rows]
 
         # JSON output path (early return)
         if SysMgr.jsonEnable:
@@ -162401,6 +164196,9 @@ class BpfMgr(object):
 
             # Stack / label options
             show_ustack = "ADDUSERSTACK" in SysMgr.environList
+            """ BTFILTER / IGNBTFILTER filter the groups by their user stack: without ADDUSERSTACK there is no stack, say so
+            at the start instead of ignoring them silently """
+            BpfMgr.makeBtFilter(show_ustack, "-q ADDUSERSTACK")
             comm_mode = None
             if "ADDTASKSTACK" in SysMgr.environList:
                 comm_mode = "task"
@@ -162437,7 +164235,12 @@ class BpfMgr(object):
 
             # Build and load entry prog (with optional filter prepend)
             _entry_body = BpfMgr.genSyscalltopEntryProg(ts_map_fd)
-            _filter = BpfMgr.genFilterPrologue()
+            _scallow_fd, _scallow_off = BpfMgr.makeSyscallAllowMap()
+            _filter = BpfMgr.genFilterPrologue(
+                ctx_reg=6 if _scallow_fd >= 0 else None,
+                syscallnr_fd=_scallow_fd,
+                syscallnr_off=_scallow_off,
+            )
             if _filter:
                 _save_ctx = BpfMgr.buildInsn(0xBF, 6, 1, 0, 0)
                 entry_insns = _save_ctx + _filter + _entry_body[8:]
@@ -162714,8 +164517,12 @@ class BpfMgr(object):
                         oneLine = "-" * _ll
                         # newline=2: two physical lines per addPrint → checkCutCond counts correctly
                         SysMgr.addPrint(
-                            "[bpfsyscalltop/TOPFILE] %s\n%s\n"
-                            % (_sysStatStr, twoLine),
+                            "[bpfsyscalltop/TOPFILE] %s %s\n%s\n"
+                            % (
+                                BpfMgr._bpfTopHdrTime(_actual),
+                                _sysStatStr,
+                                twoLine,
+                            ),
                             newline=2,
                         )
                         # header: PROC left-aligned, READ/WRITE/OPEN right-aligned, FILE left-aligned
@@ -163409,7 +165216,15 @@ class BpfMgr(object):
                 show_core=show_core,
                 show_ustack=show_ustack,
             )
-            _filter = BpfMgr.genFilterPrologue()
+            # -t: drop the other syscalls in the kernel (EXEC bypasses -t, so it keeps every syscall) #
+            _scallow_fd, _scallow_off = BpfMgr.makeSyscallAllowMap(
+                not exec_filter
+            )
+            _filter = BpfMgr.genFilterPrologue(
+                ctx_reg=6 if _scallow_fd >= 0 else None,
+                syscallnr_fd=_scallow_fd,
+                syscallnr_off=_scallow_off,
+            )
             if _filter:
                 _save_ctx = BpfMgr.buildInsn(0xBF, 6, 1, 0, 0)
                 entry_insns = _save_ctx + _filter + _entry_body[8:]
@@ -163461,6 +165276,9 @@ class BpfMgr(object):
             _proccomm_pats = BpfMgr._collectPats("PROCCOMMFILTER")
 
             _ustack_cache = {}  # {(ustack_id, tid): [frame, ...]}
+            """ BTFILTER / IGNBTFILTER match the user stack chain of the exit events (see BpfMgr.makeBtFilter()): the
+            events that have no stack (the entry events) are not filtered """
+            _bt_pass = BpfMgr.makeBtFilter(show_ustack, "-q ADDUSERSTACK")
             _snoop_max_depth = (
                 max(int(SysMgr.depthLevel or 0), 1)
                 if SysMgr.depthLevel
@@ -163806,6 +165624,33 @@ class BpfMgr(object):
                             not erronly or (not is_entry and ret_val < 0)
                         ) and (not onlyok or (not is_entry and ret_val >= 0))
 
+                        if (
+                            _passes_snoop_filters
+                            and _bt_pass is not None
+                            and not is_entry
+                            and ustack_map_fd >= 0
+                            and raw_size >= _ustack_off + 8
+                        ):
+                            _bt_uid = struct.unpack_from(
+                                "<q", raw, _ustack_off
+                            )[0]
+                            _bt_frames = []
+                            if _bt_uid >= 0:
+                                _bt_key = (_bt_uid, tid)
+                                if _bt_key not in _ustack_cache:
+                                    _ustack_cache[_bt_key] = (
+                                        BpfMgr.resolveUserStack(
+                                            ustack_map_fd,
+                                            _bt_uid,
+                                            tid,
+                                            _snoop_max_depth,
+                                        )
+                                    )
+                                _bt_frames = _ustack_cache[_bt_key] or []
+                            _passes_snoop_filters = _bt_pass(
+                                " <- ".join(_bt_frames)
+                            )
+
                         # Call Stack Summary accumulation (independent of json/text output mode)
                         if (
                             _need_summary
@@ -163971,6 +165816,7 @@ class BpfMgr(object):
                         if (
                             not SysMgr.jsonEnable
                             and not is_entry
+                            and _passes_snoop_filters
                             and show_ustack
                             and ustack_map_fd >= 0
                             and raw_size >= _ustack_off + 8
@@ -166218,6 +168064,7 @@ class BpfMgr(object):
                 except Exception:
                     pass
             _ignore_self = "IGNORESELF" in SysMgr.environList
+            _keep_comm = "KEEPCOMM" in SysMgr.environList
 
             """ -g / PROCCOMMFILTER: match by sender comm (mirrors doBpfbindersnoopCmd's from_proc convention for
             two-actor events: filter anchors on the process that INITIATED the event, not the one it happened to) """
@@ -166229,13 +168076,14 @@ class BpfMgr(object):
 
             # agg_map: HASH key=20B [sig(4)+sender_tgid(4)+target_pid(4)+si_code(4)+pad(4)]
             #               val=8B  [count(8)]  (target_comm via /proc/pid/comm)
+            _val_sz = 40 if _keep_comm else 8
             agg_map_fd = BpfMgr.createMap(
-                ConfigMgr.BPF_MAP_HASH_IDX, 20, 8, 8192, "sig_agg"
+                ConfigMgr.BPF_MAP_HASH_IDX, 20, _val_sz, 8192, "sig_agg"
             )
             if agg_map_fd < 0:
                 sys.exit(-1)
 
-            insns = BpfMgr.genSigtopProg(agg_map_fd)
+            insns = BpfMgr.genSigtopProg(agg_map_fd, _keep_comm)
             prog_fd = BpfMgr.loadProg(
                 BpfMgr.BPF_PROG_TYPE_TRACEPOINT, insns, b"GPL", "sig_top"
             )
@@ -166254,6 +168102,14 @@ class BpfMgr(object):
                 if pid not in _comm_cache:
                     _comm_cache[pid] = SysMgr.getComm(pid, default="?")
                 return _comm_cache[pid]
+
+            def _decode_comm(raw):
+                try:
+                    return (
+                        bytes(raw).split(b"\x00")[0].decode("utf-8", "replace")
+                    )
+                except Exception:
+                    return ""
 
             SysMgr.printInfo(
                 "bpfsigtop: monitoring signal attribution (interval=%ds)"
@@ -166278,15 +168134,21 @@ class BpfMgr(object):
                 entries = []
                 keys_seen = []
                 for _kb in _iter_hash_keys(agg_map_fd):
-                    _vb = BpfMgr.mapLookup(agg_map_fd, _kb, 8)
+                    _vb = BpfMgr.mapLookup(agg_map_fd, _kb, _val_sz)
                     if not _vb:
                         continue
                     sig, sender, target, si_code = struct.unpack_from(
                         "<IIIi", _kb, 0
                     )
                     count = struct.unpack_from("<Q", _vb, 0)[0]
-                    tcomm = _get_comm(target)
-                    scomm = _get_comm(sender)
+                    if _keep_comm and len(_vb) >= 40:
+                        """the names recorded when the signal was sent: they survive the exit of the processes
+                        and are not mixed up by a reused pid"""
+                        tcomm = _decode_comm(_vb[8:24]) or _get_comm(target)
+                        scomm = _decode_comm(_vb[24:40]) or _get_comm(sender)
+                    else:
+                        tcomm = _get_comm(target)
+                        scomm = _get_comm(sender)
                     # Apply filters
                     if _sig_filter is not None and sig != _sig_filter:
                         continue
@@ -166299,7 +168161,7 @@ class BpfMgr(object):
                     ):
                         continue
                     entries.append(
-                        (sig, sender, target, si_code, count, tcomm)
+                        (sig, sender, target, si_code, count, tcomm, scomm)
                     )
                     keys_seen.append(_kb)
 
@@ -166312,8 +168174,8 @@ class BpfMgr(object):
 
                 if not SysMgr.jsonEnable:
                     SysMgr.addPrint(
-                        "[bpfsigtop] signal attribution top (interval=%ds)  [%s]\n"
-                        % (interval, _sysStatStr)
+                        "[bpfsigtop] %s signal attribution top  %s\n"
+                        % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr)
                     )
                     SysMgr.addPrint("=" * 77 + "\n")
                     if entries:
@@ -166334,10 +168196,10 @@ class BpfMgr(object):
                             si_code,
                             cnt,
                             tcomm,
+                            _scomm,
                         ) in entries[:30]:
                             _snm = _SIG_NAMES.get(sig, "SIG%d" % sig)
                             _snm = "%-10s" % _snm
-                            _scomm = _get_comm(sender)
                             _si = _SI_CODES.get(si_code, "SI_%d" % si_code)
                             SysMgr.addPrint(
                                 "%-10s %7s  %-8s  %-16s  %-16s  %s\n"
@@ -166367,7 +168229,7 @@ class BpfMgr(object):
                             "count": cnt,
                             "targetComm": tcomm,
                         }
-                        for sig, sender, target, si_code, cnt, tcomm in entries
+                        for sig, sender, target, si_code, cnt, tcomm, _scomm in entries
                     ]
                     SysMgr.printPipe(
                         UtilMgr.convDict2Str(
@@ -166497,6 +168359,12 @@ class BpfMgr(object):
 
             # ELAPFILTER: filter by avg elapsed time
             _elapMin, _elapMax, _elapEq = UtilMgr.parseElapFilter()
+            """ BTFILTER / IGNBTFILTER match the user stack of the fork that started the process (ADDUSERSTACK),
+            see BpfMgr.makeBtFilter() """
+            _bt_pass = BpfMgr.makeBtFilter(
+                show_ustack and SysMgr.depthLevel > 0, "-H and -q ADDUSERSTACK"
+            )
+            _bt_stacks = {}  # {(ustack_id, ppid): [frame, ...]}
             # CONDCNTBT/CONDCNTLT: filter by count
             condCntBt = UtilMgr.getEnvironNum(
                 "CONDCNTBT", False, -1, False, isFloat=True
@@ -166570,6 +168438,27 @@ class BpfMgr(object):
                     ):
                         keys_seen.append(_kb)
                         continue
+                    if _bt_pass is not None:
+                        _bt_frames = []
+                        if ustack_id_s >= 0:
+                            """the stack was captured at sched_process_fork in the PARENT's context: resolve it against
+                            the ppid, as the summary below does"""
+                            _bt_ppid = ppid_bpf or _get_ppid(tgid)
+                            _bt_key = (ustack_id_s, _bt_ppid)
+                            if _bt_key not in _bt_stacks:
+                                _bt_stacks[_bt_key] = (
+                                    BpfMgr.resolveUserStack(
+                                        ustack_fd,
+                                        ustack_id_s,
+                                        _bt_ppid,
+                                        max_udepth,
+                                    )
+                                    or []
+                                )
+                            _bt_frames = _bt_stacks[_bt_key]
+                        if not _bt_pass(" <- ".join(_bt_frames)):
+                            keys_seen.append(_kb)
+                            continue
                     entries.append(
                         (
                             tgid,
@@ -166623,7 +168512,10 @@ class BpfMgr(object):
                         )
 
                 if not SysMgr.jsonEnable:
-                    SysMgr.addPrint("[bpfexectop] %s\n" % _sysStatStr)
+                    SysMgr.addPrint(
+                        "[bpfexectop] %s %s\n"
+                        % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr)
+                    )
                     SysMgr.addPrint(twoLine + "\n")
                     if entries:
                         SysMgr.addPrint(
@@ -166772,7 +168664,158 @@ class BpfMgr(object):
             if perf_map_fd < 0:
                 sys.exit(-1)
 
-            insns = BpfMgr.genExecSnoopProg(perf_map_fd, max_cpu)
+            """ ARGV: the arguments of the new program are read at the entry of execve, because the address space
+            is already replaced at sched_process_exec (and /proc/PID/cmdline is gone for the short-lived programs) """
+            argv_map_fd = -1
+            argv_size = 0
+            argnum, arglen = 8, 32
+            if "ARGV" in SysMgr.environList:
+                _maxsz = 384  # BPF stack budget of the slots
+                _hasnum = "ARGNUM" in SysMgr.environList
+                _haslen = "ARGLEN" in SysMgr.environList
+                if _hasnum:
+                    argnum = UtilMgr.getEnvironNum(
+                        "ARGNUM", False, argnum, True, True
+                    )
+                if _haslen:
+                    arglen = UtilMgr.getEnvironNum(
+                        "ARGLEN", False, arglen, True, True
+                    )
+                arglen = max(8, (arglen + 7) & ~7)  # multiple of 8
+
+                # only one of them is given: the other one is reduced to fit the budget #
+                if _hasnum and not _haslen and argnum >= 1:
+                    _newlen = min(arglen, (_maxsz // argnum) & ~7)
+                    if 8 <= _newlen < arglen:
+                        SysMgr.printWarn(
+                            "bpfexecsnoop: ARGLEN is reduced to %d to fit ARGNUM:%d in %d bytes"
+                            % (_newlen, argnum, _maxsz),
+                            True,
+                        )
+                        arglen = _newlen
+                elif _haslen and not _hasnum:
+                    _newnum = min(argnum, _maxsz // arglen)
+                    if 1 <= _newnum < argnum:
+                        SysMgr.printWarn(
+                            "bpfexecsnoop: ARGNUM is reduced to %d to fit ARGLEN:%d in %d bytes"
+                            % (_newnum, arglen, _maxsz),
+                            True,
+                        )
+                        argnum = _newnum
+
+                if argnum < 1 or argnum * arglen > _maxsz:
+                    SysMgr.printWarn(
+                        "bpfexecsnoop: ARGNUM * ARGLEN must be 1 ~ %d bytes (BPF stack), 8 x 32 is used"
+                        % _maxsz,
+                        True,
+                    )
+                    argnum, arglen = 8, 32
+
+                # LRU: the argv of a failed exec is evicted or overwritten by the next exec of the process #
+                argv_map_fd = BpfMgr.createMap(
+                    9, 8, argnum * arglen, 8192, "exec_argv"
+                )
+                if argv_map_fd < 0:
+                    argv_map_fd = BpfMgr.createMap(
+                        ConfigMgr.BPF_MAP_HASH_IDX,
+                        8,
+                        argnum * arglen,
+                        8192,
+                        "exec_argv",
+                    )
+
+                nr_argv = 0
+                raw_targets = []  # (syscall number, ctx offset of argv)
+                # the tracepoints that are replaced by the raw one #
+                raw_names = []
+                _rawargs = None  # ctx offset of args[] of the raw tracepoint
+                # (syscall, index of the argv argument) #
+                for _sc, _argidx in (("execve", 1), ("execveat", 2)):
+                    if argv_map_fd < 0:
+                        break
+
+                    _tp = "sys_enter_%s" % _sc
+                    if os.path.isdir("%s/syscalls/%s" % (tp_base, _tp)):
+                        # the offset is read from the format of the tracepoint #
+                        argv_off = None
+                        for _fn, _off, _sz in BpfMgr._getSyscallEntryOffsets(
+                            "syscalls", _tp
+                        ):
+                            if _fn == "argv":
+                                argv_off = _off
+                        if argv_off is None:
+                            continue
+
+                        _pf = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_TRACEPOINT,
+                            BpfMgr.genExecArgvEnterProg(
+                                argv_map_fd, argv_off, argnum, arglen
+                            ),
+                            b"GPL",
+                            "argv_%s" % _sc[:10],
+                        )
+                        if _pf < 0:
+                            continue
+                        try:
+                            BpfMgr.attachTracepoint(_pf, "syscalls", _tp)
+                            nr_argv += 1
+                        except Exception:
+                            pass
+                    elif os.path.isdir("%s/raw_syscalls/sys_enter" % tp_base):
+                        # no CONFIG_FTRACE_SYSCALLS (e.g. the Android kernels): the raw tracepoint is called for #
+                        # every syscall, so the exec syscalls share one program that skips the others by the number #
+                        try:
+                            _nr = SysMgr.getNrSyscall(_sc)
+                        except SystemExit:
+                            sys.exit(0)
+                        except Exception:
+                            continue  # the syscall does not exist in this ABI #
+
+                        if _rawargs is None:
+                            _rawargs = 16  # args[] starts at +16
+                            _ents = BpfMgr._getSyscallEntryOffsets(
+                                "raw_syscalls", "sys_enter"
+                            )
+                            for _fn, _off, _sz in _ents:
+                                if _fn == "args":
+                                    _rawargs = _off
+                        raw_targets.append((_nr, _rawargs + 8 * _argidx))
+                        raw_names.append(_tp)
+
+                if raw_targets:
+                    _pf = BpfMgr.loadProg(
+                        BpfMgr.BPF_PROG_TYPE_TRACEPOINT,
+                        BpfMgr.genExecArgvEnterProg(
+                            argv_map_fd, -1, argnum, arglen, raw_targets
+                        ),
+                        b"GPL",
+                        "argv_raw",
+                    )
+                    if _pf >= 0:
+                        try:
+                            BpfMgr.attachTracepoint(
+                                _pf, "raw_syscalls", "sys_enter"
+                            )
+                            nr_argv += 1
+                            SysMgr.printWarn(
+                                "bpfexecsnoop: syscalls/%s tracepoints are not available, raw_syscalls/sys_enter is used (called for every syscall)"
+                                % ", ".join(raw_names),
+                                True,
+                            )
+                        except Exception:
+                            pass
+
+                if nr_argv:
+                    argv_size = argnum * arglen
+                else:
+                    SysMgr.printWarn(
+                        "bpfexecsnoop: failed to trace the arguments of execve, only the file names are shown",
+                        True,
+                    )
+
+            insns = BpfMgr.genExecSnoopProg(
+                perf_map_fd, max_cpu, argv_map_fd, argv_size
+            )
             prog_fd = BpfMgr.loadProg(
                 BpfMgr.BPF_PROG_TYPE_TRACEPOINT, insns, b"GPL", "exec_snoop"
             )
@@ -166781,8 +168824,12 @@ class BpfMgr(object):
 
             BpfMgr.attachTracepoint(prog_fd, "sched", "sched_process_exec")
 
+            # the event with the arguments is larger than the plain one #
             perf_fds, mmap_bufs = BpfMgr._setupPerfRingBuffers(
-                cpu_list, perf_map_fd, warn_on_fail=False
+                cpu_list,
+                perf_map_fd,
+                warn_on_fail=False,
+                default_pages=128 if argv_size else 64,
             )
 
             if not perf_fds:
@@ -166801,11 +168848,23 @@ class BpfMgr(object):
             oneLine = "-" * SysMgr.lineLength
             SysMgr.printPipe("[bpfexecsnoop] %s" % _sysStatStr_snoop)
             SysMgr.printPipe(twoLine)
-            SysMgr.printPipe(
-                "%-15s  %26s  %26s  %s"
-                % ("TIME", "PROCESS(PID)", "PARENT(PPID)", "FILENAME")
-            )
+            # the narrower file name leaves the room for ARGS in the 156 columns #
+            _fnw = 30
+            _cols = ("TIME", "PROCESS(PID)", "PARENT(PPID)")
+            if argv_size:
+                _fmt = "%-15s  %26s  %26s  %-*s  %s"
+                SysMgr.printPipe(_fmt % (_cols + (_fnw, "FILENAME", "ARGS")))
+            else:
+                _fmt = "%-15s  %26s  %26s  %s"
+                SysMgr.printPipe(_fmt % (_cols + ("FILENAME",)))
             SysMgr.printPipe(oneLine)
+
+            # the byte ranges of the argument slots after the 64B, calculated once #
+            _slots = [
+                (64 + _i * arglen, 64 + (_i + 1) * arglen)
+                for _i in range(argnum if argv_size else 0)
+            ]
+            _evsize = 64 + argv_size
 
             PERF_RECORD_SAMPLE = 9
             _skip_self = "SKIPSELF" in SysMgr.environList
@@ -166850,12 +168909,34 @@ class BpfMgr(object):
                             if _ppid
                             else "?"
                         )
-                        line = "%-15s  %26s  %26s  %s" % (
+                        _row = (
                             ts,
                             "%s(%d)" % (comm, tgid),
                             "%s(%d)" % (_pcomm, _ppid) if _ppid else "?(0)",
-                            fname[:50],
                         )
+                        if argv_size:
+                            # Layout: the slots of arglen bytes follow the 64B #
+                            _args = []
+                            if raw_size >= _evsize:
+                                _args = [
+                                    raw[_s:_e]
+                                    .split(b"\x00", 1)[0]
+                                    .decode("utf-8", errors="replace")
+                                    for _s, _e in _slots
+                                ]
+                                while _args and not _args[-1]:
+                                    _args.pop()  # the unused slots
+
+                            _argstr = " ".join(_a or '""' for _a in _args)
+                            _argstr = _argstr.replace("\n", "\\n").replace(
+                                "\r", "\\r"
+                            )
+                            # keep the tail of the path, it has the name of the program #
+                            line = _fmt % (
+                                _row + (_fnw, fname[-_fnw:], _argstr)
+                            )
+                        else:
+                            line = _fmt % (_row + (fname[:50],))
                         SysMgr.printPipe(line, flush=True)
                     except Exception:
                         pass
@@ -166920,6 +169001,12 @@ class BpfMgr(object):
                 if ustack_map_fd < 0:
                     add_ustack = False
                     ustack_map_fd = -1
+
+            """ BTFILTER / IGNBTFILTER match the user stack of the entries (-H and ADDUSERSTACK), see
+            BpfMgr.makeBtFilter(); evaluated after the stack map exists (ADDUSERSTACK is dropped when it fails) """
+            _bt_pass = BpfMgr.makeBtFilter(
+                add_ustack and SysMgr.depthLevel > 0, "-H and -q ADDUSERSTACK"
+            )
 
             # ts_map: pid_tgid → {ktime, len, ustack_id, pad}
             ts_map_fd = BpfMgr.createMap(
@@ -166993,13 +169080,13 @@ class BpfMgr(object):
             elapsed = 0.0
 
             _dbgObj = BpfMgr._initDbgObj()
-            _comm_cache = {}
+            """ a tgid is reused after its process exits: the names are cached for a short time only """
+            _resolve_comm = BpfMgr.makeCommResolver(
+                lambda tgid: SysMgr.getComm(tgid, commCache=False, default="?")
+            )
 
             def _get_comm(pid_tgid):
-                tgid = pid_tgid >> 32
-                if tgid not in _comm_cache:
-                    _comm_cache[tgid] = SysMgr.getComm(tgid, default="?")
-                return _comm_cache[tgid]
+                return _resolve_comm(pid_tgid >> 32)
 
             twoLine = "=" * SysMgr.lineLength
             oneLine = "-" * SysMgr.lineLength
@@ -167075,8 +169162,15 @@ class BpfMgr(object):
 
                 entries.sort(key=lambda x: -x[2])  # sort by outstanding bytes
 
+                """ BTFILTER / IGNBTFILTER: keep the entries whose user stack passes (entry[5] is the stack chain) """
+                if _bt_pass is not None:
+                    entries = [e for e in entries if _bt_pass(e[5])]
+
                 if not SysMgr.jsonEnable:
-                    SysMgr.addPrint("[bpfmmaptop] %s\n" % _sysStatStr)
+                    SysMgr.addPrint(
+                        "[bpfmmaptop] %s %s\n"
+                        % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr)
+                    )
                     SysMgr.addPrint(twoLine + "\n")
                     if entries:
                         if _show_addr:
@@ -167285,6 +169379,12 @@ class BpfMgr(object):
                 if ustack_map_fd < 0:
                     add_ustack = False
                     ustack_map_fd = -1
+
+            """ BTFILTER / IGNBTFILTER match the user stack of the entries (-H and ADDUSERSTACK), see
+            BpfMgr.makeBtFilter(); evaluated after the stack map exists (ADDUSERSTACK is dropped when it fails) """
+            _bt_pass = BpfMgr.makeBtFilter(
+                add_ustack and SysMgr.depthLevel > 0, "-H and -q ADDUSERSTACK"
+            )
 
             # ts_map: pid_tgid → {ktime, size, ustack_id, pad}
             ts_map_fd = BpfMgr.createMap(
@@ -167530,13 +169630,13 @@ class BpfMgr(object):
             elapsed = 0.0
 
             _dbgObj = BpfMgr._initDbgObj()
-            _comm_cache = {}
+            """ a tgid is reused after its process exits: the names are cached for a short time only """
+            _resolve_comm = BpfMgr.makeCommResolver(
+                lambda tgid: SysMgr.getComm(tgid, commCache=False, default="?")
+            )
 
             def _get_comm(pid_tgid):
-                tgid = pid_tgid >> 32
-                if tgid not in _comm_cache:
-                    _comm_cache[tgid] = SysMgr.getComm(tgid, default="?")
-                return _comm_cache[tgid]
+                return _resolve_comm(pid_tgid >> 32)
 
             twoLine = "=" * SysMgr.lineLength
             oneLine = "-" * SysMgr.lineLength
@@ -167647,10 +169747,18 @@ class BpfMgr(object):
                 if _min_thresh > 0:
                     entries = [e for e in entries if e[2] >= _min_thresh]
 
+                """ BTFILTER / IGNBTFILTER: keep the entries whose user stack passes (entry[5] is the stack chain),
+                see BpfMgr.makeBtFilter() """
+                if _bt_pass is not None:
+                    entries = [e for e in entries if _bt_pass(e[5])]
+
                 oneLine = "-" * SysMgr.lineLength
 
                 if not SysMgr.jsonEnable:
-                    SysMgr.addPrint("[bpfheaptop] %s\n" % _sysStatStr)
+                    SysMgr.addPrint(
+                        "[bpfheaptop] %s %s\n"
+                        % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr)
+                    )
                     SysMgr.addPrint(twoLine + "\n")
                     if entries:
                         if add_mmap:
@@ -167805,7 +169913,14 @@ class BpfMgr(object):
 
             _only_read = "READONLY" in SysMgr.environList
             _only_write = "WRITEONLY" in SysMgr.environList
-            _show_fd = "SHOWFD" in SysMgr.environList
+            """ -a: every fd of every process with its path -- one row per (process, fd) as SHOWFD does, and no cap on
+            the number of the rows. The default (one row per process, 20 rows) is not changed """
+            _all_fd = bool(SysMgr.showAll)
+            _show_fd = "SHOWFD" in SysMgr.environList or _all_fd
+            _max_rows = 0 if _all_fd else 20
+            _add_ppid = "ADDPPID" in SysMgr.environList
+            _keep_comm = "KEEPCOMM" in SysMgr.environList
+            _keep_name = "KEEPNAME" in SysMgr.environList
             _elap_min_ns, _elap_max_ns, _elap_eq_ns = UtilMgr.parseElapFilter()
 
             # ts_map: pid_tgid → {ktime(8), fd(u32), rw(u32)}
@@ -167882,6 +169997,71 @@ class BpfMgr(object):
                         BpfMgr.attachTracepoint(
                             pf_wx, "syscalls", "sys_exit_write"
                         )
+
+            """ ALLRW: also track the positional/vectored variants. They share the layout of read()/write()
+            (fd is the first argument, ret is the byte count), so the same generators are loaded once per
+            syscall. Opt-in only: the default programs and output are untouched """
+            if "ALLRW" in SysMgr.environList:
+                for _sc, _is_wr in (
+                    ("pread64", False),
+                    ("readv", False),
+                    ("preadv", False),
+                    ("preadv2", False),
+                    ("pwrite64", True),
+                    ("writev", True),
+                    ("pwritev", True),
+                    ("pwritev2", True),
+                ):
+                    if (_is_wr and _only_read) or (not _is_wr and _only_write):
+                        continue
+
+                    try:
+                        _nr_x = SysMgr.getNrSyscall(_sc) if _use_raw else -1
+                    except SystemExit:
+                        sys.exit(0)
+                    except Exception:
+                        continue
+
+                    if not _use_raw and not os.path.isdir(
+                        "%s/syscalls/sys_enter_%s" % (tp_base, _sc)
+                    ):
+                        continue
+
+                    if _is_wr:
+                        _ent_insns = BpfMgr.genVfsWriteEntryProg(
+                            ts_map_fd, _nr_x
+                        )
+                        _ext_insns = BpfMgr.genVfsWriteExitProg(
+                            ts_map_fd, agg_map_fd, _nr_x
+                        )
+                    else:
+                        _ent_insns = BpfMgr.genVfsReadEntryProg(
+                            ts_map_fd, _nr_x
+                        )
+                        _ext_insns = BpfMgr.genVfsReadExitProg(
+                            ts_map_fd, agg_map_fd, _nr_x
+                        )
+
+                    for _insns, _suffix, _pname in (
+                        (_ent_insns, "sys_enter", "x_ent"),
+                        (_ext_insns, "sys_exit", "x_ext"),
+                    ):
+                        _pf = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_TRACEPOINT,
+                            _insns,
+                            b"GPL",
+                            _pname,
+                        )
+                        if _pf < 0:
+                            continue
+                        if _use_raw:
+                            BpfMgr.attachTracepoint(
+                                _pf, "raw_syscalls", _suffix
+                            )
+                        else:
+                            BpfMgr.attachTracepoint(
+                                _pf, "syscalls", "%s_%s" % (_suffix, _sc)
+                            )
 
             # IOURING: optional io_uring_enter call count/latency tracking,
             # additive to the READ/WRITE tracking above (opt-in only).
@@ -167969,13 +170149,79 @@ class BpfMgr(object):
             elapsed = 0.0
 
             _dbgObj = BpfMgr._initDbgObj()
-            _comm_cache = {}
+
+            """ KEEPCOMM / ADDPPID: a process that ends inside the interval is gone from /proc when the table is
+            built, so the fork/exec records taken in the kernel name it. /proc is read first: it is exact for the
+            processes that are alive (they may have renamed themselves) """
+            _pinfo = None
+            if _keep_comm or _add_ppid:
+                _pinfo, _pinfo_fd = BpfMgr.setupPinfo("bpfiotop")
+
+            """ KEEPNAME: the name the process passed to open() for each fd, recorded in the kernel. /proc is read
+            first (it is the real path of a live descriptor), the record is used when that fails: the process or the
+            descriptor is gone. A relative name is shown as it was passed """
+            _open_name = None
+            if _keep_name:
+                _open_name, _open_name_fd = BpfMgr.setupKeepName("bpfiotop")
+
+            """ a tgid is reused after its process exits: the names are cached for a short time only """
+
+            def _fetch_comm(tgid):
+                comm = SysMgr.getComm(tgid, commCache=False, default=None)
+                if comm:
+                    return comm
+                if _pinfo:
+                    rec = _pinfo(tgid)
+                    if rec and rec[0]:
+                        return rec[0]
+                return "?"
+
+            _resolve_comm = BpfMgr.makeCommResolver(_fetch_comm)
 
             def _get_comm(pid_tgid):
-                tgid = pid_tgid >> 32
-                if tgid not in _comm_cache:
-                    _comm_cache[tgid] = SysMgr.getComm(tgid, default="?")
-                return _comm_cache[tgid]
+                return _resolve_comm(pid_tgid >> 32)
+
+            def _fetch_parent(tgid):
+                """(ppid, parent comm) of a process: /proc while it is alive, the record of the fork afterwards"""
+                ppid = SysMgr.getPpid(tgid)
+                rec = None
+                if ppid:
+                    ppid = int(ppid)
+                else:
+                    rec = _pinfo(tgid) if _pinfo else None
+                    ppid = rec[1] if rec else 0
+                if not ppid:
+                    return 0, "?"
+                pcomm = SysMgr.getComm(ppid, commCache=False, default=None)
+                if not pcomm and _pinfo:
+                    prec = _pinfo(ppid)
+                    if prec and prec[0]:
+                        pcomm = prec[0]
+                    else:
+                        rec = rec or _pinfo(tgid)
+                        pcomm = rec[2] if rec else None
+                return ppid, pcomm or "?"
+
+            _resolve_parent = BpfMgr.makeCommResolver(_fetch_parent)
+
+            def _parent_str(tgid):
+                ppid, pcomm = _resolve_parent(tgid)
+                return ("%s(%d)" % (pcomm[:16], ppid))[:26] if ppid else "-"
+
+            def _proc_hdr():
+                """PROCESS(PID) column header (PARENT(PPID) follows it with ADDPPID)"""
+                return "%26s" % "PROCESS(PID)" + (
+                    "  %26s" % "PARENT(PPID)" if _add_ppid else ""
+                )
+
+            def _proc_cell(tgid, proc_str):
+                return "%26s" % proc_str + (
+                    "  %26s" % _parent_str(tgid) if _add_ppid else ""
+                )
+
+            _path_w = (
+                22 if _add_ppid else 50
+            )  # keeps a row within the line length
 
             twoLine = "=" * SysMgr.lineLength
             oneLine = "-" * SysMgr.lineLength
@@ -168047,17 +170293,23 @@ class BpfMgr(object):
                     """Resolve fd number to file path via /proc/pid/fd symlink."""
                     if fd_num < 0:
                         return ""
-                    return SysMgr.getFdName(pid, fd_num) or ""
+                    name = SysMgr.getFdName(pid, fd_num)
+                    if not name and _open_name:
+                        name = _open_name(pid, fd_num)
+                    return name or ""
 
                 if not SysMgr.jsonEnable:
-                    SysMgr.addPrint("[bpfiotop] %s\n" % _sysStatStr)
+                    SysMgr.addPrint(
+                        "[bpfiotop] %s %s\n"
+                        % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr)
+                    )
                     SysMgr.addPrint(twoLine + "\n")
                     if entries:
                         if _show_fd:
                             SysMgr.addPrint(
-                                "%26s  %6s  %8s  %8s  %8s  %8s  %12s  %12s  %-s\n"
+                                "%s  %6s  %8s  %8s  %8s  %8s  %12s  %12s  %-s\n"
                                 % (
-                                    "PROCESS(PID)",
+                                    _proc_hdr(),
                                     "FD",
                                     "RD_KB",
                                     "WR_KB",
@@ -168070,9 +170322,9 @@ class BpfMgr(object):
                             )
                         else:
                             SysMgr.addPrint(
-                                "%26s  %8s  %8s  %8s  %8s  %12s  %12s  %-s\n"
+                                "%s  %8s  %8s  %8s  %8s  %12s  %12s  %-s\n"
                                 % (
-                                    "PROCESS(PID)",
+                                    _proc_hdr(),
                                     "RD_KB",
                                     "WR_KB",
                                     "RD_CNT",
@@ -168095,7 +170347,11 @@ class BpfMgr(object):
                             wr_cnt,
                             fd,
                         ) in entries:
-                            if _shown_cnt >= 20:
+                            if _max_rows and _shown_cnt >= _max_rows:
+                                break
+                            """ the terminal is full (the pager printed ---more---): the next rows are not printed, so
+                            their path and parent are not read (a /proc read per row with -a) """
+                            if SysMgr.terminalOver:
                                 break
                             proc_str = ("%s(%d)" % (comm[:16], tgid))[:26]
                             rd_elap_s = rd_ns / 1e9 / rd_cnt if rd_cnt else 0.0
@@ -168114,9 +170370,9 @@ class BpfMgr(object):
                             _path = _get_path(tgid, fd)
                             if _show_fd:
                                 SysMgr.addPrint(
-                                    "%26s  %6d  %8s  %8s  %8s  %8s  %12s  %12s  %-s\n"
+                                    "%s  %6d  %8s  %8s  %8s  %8s  %12s  %12s  %-s\n"
                                     % (
-                                        proc_str,
+                                        _proc_cell(tgid, proc_str),
                                         fd,
                                         UtilMgr.convSize2Unit(
                                             rd_bytes // 1024
@@ -168128,14 +170384,14 @@ class BpfMgr(object):
                                         UtilMgr.convNum(wr_cnt),
                                         rd_elap,
                                         wr_elap,
-                                        _path[:50],
+                                        _path[:_path_w],
                                     )
                                 )
                             else:
                                 SysMgr.addPrint(
-                                    "%26s  %8s  %8s  %8s  %8s  %12s  %12s  %-s\n"
+                                    "%s  %8s  %8s  %8s  %8s  %12s  %12s  %-s\n"
                                     % (
-                                        proc_str,
+                                        _proc_cell(tgid, proc_str),
                                         UtilMgr.convSize2Unit(
                                             rd_bytes // 1024
                                         ),
@@ -168146,7 +170402,7 @@ class BpfMgr(object):
                                         UtilMgr.convNum(wr_cnt),
                                         rd_elap,
                                         wr_elap,
-                                        _path[:50],
+                                        _path[:_path_w],
                                     )
                                 )
                         if _shown_cnt == 0:
@@ -168187,6 +170443,10 @@ class BpfMgr(object):
                             "rdNs": rd_ns,
                             "wrNs": wr_ns,
                         }
+                        if _add_ppid:
+                            _pp, _pc = _resolve_parent(tgid)
+                            _evt["ppid"] = _pp
+                            _evt["pcomm"] = _pc
                         if _show_fd:
                             _evt["fd"] = fd
                         _evt["filename"] = _get_path(tgid, fd)
@@ -168231,14 +170491,15 @@ class BpfMgr(object):
 
                     if not SysMgr.jsonEnable:
                         SysMgr.addPrint(
-                            "[bpfiotop] IOURING %s\n" % _sysStatStr
+                            "[bpfiotop] IOURING %s %s\n"
+                            % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr)
                         )
                         SysMgr.addPrint(oneLine + "\n")
                         if iou_entries:
                             SysMgr.addPrint(
-                                "%26s  %10s  %12s  %12s  %13s\n"
+                                "%s  %10s  %12s  %12s  %13s\n"
                                 % (
-                                    "PROCESS(PID)",
+                                    _proc_hdr(),
                                     "CNT",
                                     "AVG_ELAPSED",
                                     "MAX_ELAPSED",
@@ -168254,7 +170515,9 @@ class BpfMgr(object):
                                 total_ns,
                                 max_ns,
                             ) in iou_entries:
-                                if _shown_cnt >= 20:
+                                if _max_rows and _shown_cnt >= _max_rows:
+                                    break
+                                if SysMgr.terminalOver:
                                     break
                                 avg_elap_s = (
                                     total_ns / 1e9 / cnt if cnt else 0.0
@@ -168270,9 +170533,9 @@ class BpfMgr(object):
                                 _shown_cnt += 1
                                 proc_str = ("%s(%d)" % (comm[:16], tgid))[:26]
                                 SysMgr.addPrint(
-                                    "%26s  %10s  %12.6f  %12.6f  %13.6f\n"
+                                    "%s  %10s  %12.6f  %12.6f  %13.6f\n"
                                     % (
-                                        proc_str,
+                                        _proc_cell(tgid, proc_str),
                                         UtilMgr.convNum(cnt),
                                         avg_elap_s,
                                         max_ns / 1e9,
@@ -168301,15 +170564,18 @@ class BpfMgr(object):
                                 _elap_eq_ns,
                             ):
                                 continue
-                            _iou_jevts.append(
-                                {
-                                    "pid": tgid,
-                                    "comm": comm,
-                                    "count": cnt,
-                                    "totalNs": total_ns,
-                                    "maxNs": max_ns,
-                                }
-                            )
+                            _iou_evt = {
+                                "pid": tgid,
+                                "comm": comm,
+                                "count": cnt,
+                                "totalNs": total_ns,
+                                "maxNs": max_ns,
+                            }
+                            if _add_ppid:
+                                _pp, _pc = _resolve_parent(tgid)
+                                _iou_evt["ppid"] = _pp
+                                _iou_evt["pcomm"] = _pc
+                            _iou_jevts.append(_iou_evt)
                         SysMgr.printPipe(
                             UtilMgr.convDict2Str(
                                 {
@@ -168429,13 +170695,13 @@ class BpfMgr(object):
             elapsed = 0.0
 
             _dbgObj = BpfMgr._initDbgObj()
-            _comm_cache = {}
+            """ a tgid is reused after its process exits: the names are cached for a short time only """
+            _resolve_comm = BpfMgr.makeCommResolver(
+                lambda tgid: SysMgr.getComm(tgid, commCache=False, default="?")
+            )
 
             def _get_comm(pid_tgid):
-                tgid = pid_tgid >> 32
-                if tgid not in _comm_cache:
-                    _comm_cache[tgid] = SysMgr.getComm(tgid, default="?")
-                return _comm_cache[tgid]
+                return _resolve_comm(pid_tgid >> 32)
 
             twoLine = "=" * SysMgr.lineLength
 
@@ -168564,7 +170830,10 @@ class BpfMgr(object):
                     return _filtered
 
                 if not SysMgr.jsonEnable:
-                    SysMgr.addPrint("[bpfudptop] %s\n" % _sysStatStr)
+                    SysMgr.addPrint(
+                        "[bpfudptop] %s %s\n"
+                        % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr)
+                    )
                     SysMgr.addPrint(twoLine + "\n")
                     if entries:
                         _shown = _filterUdptopEntries(entries)
@@ -168602,7 +170871,7 @@ class BpfMgr(object):
                             tx_ns,
                             sockfd,
                             _dp,
-                        ) in _shown[:20]:
+                        ) in _shown[: BpfMgr.getTopN(20)]:
                             if _show_port:
                                 _lport, _rport = _get_udp_ports(tgid, sockfd)
                                 SysMgr.addPrint(
@@ -168640,6 +170909,8 @@ class BpfMgr(object):
                     SysMgr.addPrint(twoLine + "\n")
                 else:
                     _shown_j = _filterUdptopEntries(entries)
+                    # JSON has no default row cap: only an explicit TOPN limits it #
+                    _shown_j = _shown_j[: BpfMgr.getTopN(len(_shown_j))]
                     _jevts = [
                         {
                             "pid": tgid,
@@ -180840,6 +183111,33 @@ typedef struct {
         return value
 
     @staticmethod
+    def pruneCallTree(tree, total, minWidth):
+        """Return a copy of the call tree without the frames narrower than minWidth(%) of the total samples"""
+        ret = {}
+        if not isinstance(tree, dict) or not total:
+            return ret
+
+        for name, value in tree.items():
+            try:
+                cnt = value["cnt"]
+            except SystemExit:
+                sys.exit(0)
+            except:
+                ret[name] = value
+                continue
+
+            if (cnt / float(total)) * 100 < minWidth:
+                continue
+
+            node = dict(value)
+            child = value.get("child")
+            if child:
+                node["child"] = Debugger.pruneCallTree(child, total, minWidth)
+            ret[name] = node
+
+        return ret
+
+    @staticmethod
     def makeSvgString(callTree, callCnt, minWidth=0):
         # use the unshuffled palette so that colors are stable across runs #
         palette = Timeline.Config(shuffle=False).PALETTE
@@ -181141,7 +183439,7 @@ typedef struct {
                 samples = newList
 
             if fname:
-                fileList[fname] = fileList.get("fname", 0) + 1
+                fileList[fname] = fileList.get(fname, 0) + 1
 
             totalCnt = 0
             for si, sampleList in enumerate(samples):
@@ -181277,6 +183575,19 @@ typedef struct {
 
             return nrSamples, nrFiles
 
+        def _limitSamples(items):
+            """keep only the MAXSAMPLES most frequent stacks"""
+            if maxSamples and len(items) > maxSamples:
+                SysMgr.printWarn(
+                    "sample count exceeded MAXSAMPLES=%d, truncating"
+                    % maxSamples
+                )
+                topItems = sorted(
+                    items.items(), key=lambda x: x[1], reverse=True
+                )[:maxSamples]
+                return dict(topItems)
+            return items
+
         if diff:
             SysMgr.addEnvironVar("LOADSAMPLE", inputList)
 
@@ -181324,15 +183635,7 @@ typedef struct {
                         continue
                     callList.setdefault(n, 0)
                     callList[n] += v
-                if maxSamples and len(callList) > maxSamples:
-                    SysMgr.printWarn(
-                        "sample count exceeded MAXSAMPLES=%d, truncating"
-                        % maxSamples
-                    )
-                    topItems = sorted(
-                        callList.items(), key=lambda x: x[1], reverse=True
-                    )[:maxSamples]
-                    callList = dict(topItems)
+                callList = _limitSamples(callList)
             else:
                 if verb:
                     SysMgr.printStat(
@@ -181364,15 +183667,7 @@ typedef struct {
                     respect -g/PROCCOMMFILTER, include/exclude symbol filters, and sample count/percentage thresholds
                     instead of merging every sample in unfiltered """
                     nrSamples, nrFiles = _loadSamples(sf, nrSamples, nrFiles)
-                    if maxSamples and len(callList) > maxSamples:
-                        SysMgr.printWarn(
-                            "sample count exceeded MAXSAMPLES=%d, truncating"
-                            % maxSamples
-                        )
-                        topItems = sorted(
-                            callList.items(), key=lambda x: x[1], reverse=True
-                        )[:maxSamples]
-                        callList = dict(topItems)
+                    callList = _limitSamples(callList)
 
                 except SystemExit:
                     sys.exit(0)
@@ -181570,6 +183865,9 @@ typedef struct {
                     "failed to get call sample from '%s'" % fname, True
                 )
                 continue
+
+        # MAXSAMPLES applies to the positional input files, too #
+        callList = _limitSamples(callList)
 
         exceptWait = "EXCEPTWAIT" in SysMgr.environList
         onlyWait = "ONLYWAIT" in SysMgr.environList
@@ -181809,7 +184107,15 @@ typedef struct {
         if (
             "JSONREPORT" in SysMgr.environList or "ASKAI" in SysMgr.environList
         ) and callTree:
-            jsonOutput = {"STACK": callTree}
+            """MINWIDTH also applies to the JSON call tree (same rule as the SVG: drop the frames narrower than the
+            percentage of the total samples, together with their subtrees); a copy is pruned, the original tree
+            is still used by the SVG below"""
+            jsonTree = callTree
+            if minWidth and callCnt.get(0):
+                jsonTree = Debugger.pruneCallTree(
+                    callTree, callCnt[0], minWidth
+                )
+            jsonOutput = {"STACK": jsonTree}
 
             itemList = {}
             for x in titleLines:
@@ -189009,6 +191315,18 @@ typedef struct {
                 ctime = diff / float(nrCore)
             else:
                 ctime = 0
+
+            """ the iowait of the same interval: it is kept in an attribute, the 4 items returned below are what the
+            other callers index into """
+            _iow = SysMgr.getCpuIowait()
+            _prev_iow = getattr(self, "prevIowait", None)
+            if _iow and _prev_iow is not None and _iow >= _prev_iow:
+                self.iowaitDiff = (_iow - _prev_iow) / float(
+                    SysMgr.getNrCore() or 1
+                )
+            else:
+                self.iowaitDiff = 0
+            self.prevIowait = _iow
         else:
             itime = ctime = 0
 
@@ -205262,6 +207580,7 @@ class TaskAnalyzer(object):
     _bpf_perpid_prev = (
         {}
     )  # {cache_key: prev_cumulative_value} for per-pid BPF threshold
+    _bpf_perpid_idle = {}  # {(map_fd, key): tick of its last change}
 
     requestType = ["LOG", "EVENT", "PRINT", "REPORT", "THRESHOLD"]
 
@@ -216310,6 +218629,12 @@ class TaskAnalyzer(object):
             psiThreshMap = {"cpu": 10, "mem": 1, "io": 5}
             psiThreshColor = {}
 
+            """ the same user-defined lines/events as the other panels: both return at once if HLINE/VLINE/EVENT is
+            not given """
+            self.drawBoundary("psi", labelList)
+
+            self.drawUserEvent("psi")
+
             # draw PSI stats #
             psiStats = graphStats.get("psiUsage", {})
             for psiRes, psiStat in sorted(psiStats.items()):
@@ -216434,6 +218759,10 @@ class TaskAnalyzer(object):
             timeline = _getMinTimeline(graphStats)
             lent = len(timeline)
             ymax = 0
+
+            self.drawBoundary(name.lower(), labelList)
+
+            self.drawUserEvent(name.lower())
 
             for key, val in graphStats.items():
                 if not key.endswith("timeline"):
@@ -218408,8 +220737,14 @@ class TaskAnalyzer(object):
             nrBadFinite = 0
             nrBadNeg = 0
             try:
-                with open(fpath, "r") as _fd:
+                """a plain file keeps the text mode open(); .gz/.xz are opened through the shared helper (bytes)"""
+                _fd = SysMgr.getCompFd(fpath, "r", verb=False, raw=True)
+                if not _fd:
+                    raise IOError("failed to open")
+                try:
                     for _line in _fd:
+                        if isinstance(_line, bytes):
+                            _line = _line.decode("utf-8", "replace")
                         _line = _line.strip()
                         if not _line:
                             continue
@@ -218492,6 +220827,12 @@ class TaskAnalyzer(object):
                         events.append(
                             (float(ts), float(elapsed), comm, name, color_key)
                         )
+                finally:
+                    # a file object of gzip/lzma is a context manager only from python 3.1/3.3: close it by hand #
+                    try:
+                        _fd.close()
+                    except Exception:
+                        pass
             except Exception:
                 SysMgr.printWarn("failed to read '%s'" % fpath, reason=True)
 
@@ -219642,10 +221983,17 @@ class TaskAnalyzer(object):
         (
             "KERNEL",
             r"kernel BUG|Kernel panic|Internal error: Oops"
-            r"|Unable to handle kernel",
+            r"|Unable to handle kernel"
+            r"|BUG: soft lockup - CPU#\d+ stuck for"
+            r"|Watchdog detected hard LOCKUP on cpu"
+            r"|INFO: task \S+:\d+ blocked for more than \d+ seconds"
+            r"|\brcu\w* (?:self-)?detected stalls? on CPU"
+            r"|BUG: KASAN: |UBSAN: ",
             True,
         ),
         ("AVC_DENIED", r"avc: +denied", False),
+        # a kernel WARN_ON backtrace is worth a look but is not fatal #
+        ("KERNEL_WARN", r"WARNING: CPU: \d+ PID: \d+", False),
         ("STRICTMODE", r"StrictMode: StrictMode policy violation", False),
         ("FRAME_SKIP", r"Choreographer.*Skipped \d+ frames", False),
         ("BINDER_DIED", r"binderDied|DeadObject", False),
@@ -219679,6 +222027,13 @@ class TaskAnalyzer(object):
         "Kernel panic",
         "Internal error: Oops",
         "Unable to handle kernel",
+        "soft lockup",
+        "hard LOCKUP",
+        "blocked for more than",
+        "detected stall",
+        "BUG: KASAN",
+        "UBSAN: ",
+        "WARNING: CPU",
         "avc:",
         "StrictMode: StrictMode policy violation",
         "Choreographer",
@@ -222683,6 +225038,9 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
         return TaskAnalyzer.saveImage(fileName, "violin_plot", outFile=outFile)
 
     def drawAvgGraph(self, graphStats, logFile, outFile=None, outFd=None):
+        # NOLABEL hides the value labels, same as drawGraph #
+        hasLabel = "NOLABEL" not in SysMgr.environList
+
         def _getTextAlign(idx, timeline):
             if idx < len(timeline) / 4:
                 return "left"
@@ -222812,18 +225170,21 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                         else:
                             name = "%d%%" % usage
 
-                        text(
-                            timeline[idx],
-                            usage + margin,
-                            name,
-                            fontsize=self.lfsize + 1,
-                            color="olive",
-                            fontweight="bold",
-                            bbox=dict(
-                                boxstyle="round", facecolor="wheat", alpha=0.3
-                            ),
-                            ha=_getTextAlign(idx, timeline),
-                        )
+                        if hasLabel:
+                            text(
+                                timeline[idx],
+                                usage + margin,
+                                name,
+                                fontsize=self.lfsize + 1,
+                                color="olive",
+                                fontweight="bold",
+                                bbox=dict(
+                                    boxstyle="round",
+                                    facecolor="wheat",
+                                    alpha=0.3,
+                                ),
+                                ha=_getTextAlign(idx, timeline),
+                            )
 
                 # -------------------- Total CPU usage -------------------- #
                 if "NOLOADPLOT" not in SysMgr.environList and sum(blkWait) > 0:
@@ -222870,18 +225231,21 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                         else:
                             name = "%d%%" % usage
 
-                        text(
-                            timeline[idx],
-                            usage + margin,
-                            name,
-                            fontsize=self.lfsize + 1,
-                            color=color,
-                            fontweight="bold",
-                            bbox=dict(
-                                boxstyle="round", facecolor="wheat", alpha=0.3
-                            ),
-                            ha=_getTextAlign(idx, timeline),
-                        )
+                        if hasLabel:
+                            text(
+                                timeline[idx],
+                                usage + margin,
+                                name,
+                                fontsize=self.lfsize + 1,
+                                color=color,
+                                fontweight="bold",
+                                bbox=dict(
+                                    boxstyle="round",
+                                    facecolor="wheat",
+                                    alpha=0.3,
+                                ),
+                                ha=_getTextAlign(idx, timeline),
+                            )
 
             # -------------------- Process CPU usage -------------------- #
             # Total Process CPU usage filtered #
@@ -222924,18 +225288,19 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                     else:
                         name = "%d%%" % usage
 
-                    text(
-                        timeline[idx],
-                        usage + margin,
-                        name,
-                        fontsize=self.lfsize + 1,
-                        color="green",
-                        fontweight="bold",
-                        bbox=dict(
-                            boxstyle="round", facecolor="wheat", alpha=0.3
-                        ),
-                        ha=_getTextAlign(idx, timeline),
-                    )
+                    if hasLabel:
+                        text(
+                            timeline[idx],
+                            usage + margin,
+                            name,
+                            fontsize=self.lfsize + 1,
+                            color="green",
+                            fontweight="bold",
+                            bbox=dict(
+                                boxstyle="round", facecolor="wheat", alpha=0.3
+                            ),
+                            ha=_getTextAlign(idx, timeline),
+                        )
 
             totalCpuCond, maxCpuCond, avgCpuCond, minCpuCond = (
                 TaskAnalyzer.getCpuCond()
@@ -223030,15 +225395,16 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                     else:
                         name = "%d%%" % usage
 
-                    text(
-                        timeline[pidx],
-                        usage + margin,
-                        name,
-                        fontsize=self.lfsize + 1,
-                        color=color,
-                        fontweight="bold",
-                        ha=_getTextAlign(maxIdx, timeline),
-                    )
+                    if hasLabel:
+                        text(
+                            timeline[pidx],
+                            usage + margin,
+                            name,
+                            fontsize=self.lfsize + 1,
+                            color=color,
+                            fontweight="bold",
+                            ha=_getTextAlign(maxIdx, timeline),
+                        )
 
                 labelList.append("%s - %s%%" % (idx, maxCpuPer))
 
@@ -223109,14 +225475,15 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                     if value == 0:
                         continue
                     size = convSize2Unit(value << 20)
-                    text(
-                        timeline[pidx],
-                        value,
-                        size,
-                        color=color,
-                        fontsize=self.lfsize + 1,
-                        ha=_getTextAlign(maxIdx, timeline),
-                    )
+                    if hasLabel:
+                        text(
+                            timeline[pidx],
+                            value,
+                            size,
+                            color=color,
+                            fontsize=self.lfsize + 1,
+                            ha=_getTextAlign(maxIdx, timeline),
+                        )
 
                 lastsize = UtilMgr.convSize2Unit(usage[-1] << 20)
 
@@ -223198,14 +225565,15 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                         else:
                             name = size
 
-                        text(
-                            timeline[pidx],
-                            value + margin,
-                            name,
-                            color=color,
-                            fontsize=self.lfsize + 1,
-                            ha=_getTextAlign(maxIdx, timeline),
-                        )
+                        if hasLabel:
+                            text(
+                                timeline[pidx],
+                                value + margin,
+                                name,
+                                color=color,
+                                fontsize=self.lfsize + 1,
+                                ha=_getTextAlign(maxIdx, timeline),
+                            )
 
                     labelList.append("%s [VSS] - %s" % (key, lastUsage))
 
@@ -223254,14 +225622,15 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                         else:
                             name = size
 
-                        text(
-                            timeline[pidx],
-                            value + margin,
-                            name,
-                            color=color,
-                            fontsize=self.lfsize + 1,
-                            ha=_getTextAlign(maxIdx, timeline),
-                        )
+                        if hasLabel:
+                            text(
+                                timeline[pidx],
+                                value + margin,
+                                name,
+                                color=color,
+                                fontsize=self.lfsize + 1,
+                                ha=_getTextAlign(maxIdx, timeline),
+                            )
 
                     mem = TaskAnalyzer.getMemStatStr()
 
@@ -234740,7 +237109,12 @@ function isAutoNamedPlot(name) {{
                 procLine,
             )
             if not m:
-                if "[Time:" in procLine:
+                """the title line of the bpf commands also has [Time: ..]: it is not the header of a top report, which
+                is the only format this parser reads, so it is not reported as an unparsable line
+                """
+                if "[Time:" in procLine and not procLine.lstrip().startswith(
+                    "[bpf"
+                ):
                     TA.warnProcLine("interval header", procLine)
             else:
                 d = m.groupdict()
@@ -256297,6 +258671,39 @@ function isAutoNamedPlot(name) {{
                             % scope,
                             True,
                         )
+                    elif res in ("log", "func", "fdtrace"):
+                        """these resources are monitored by a separate watcher process that was not launched while the
+                        entry was disabled, so launch it now (a watcher that is already running is not launched
+                        twice); an entry that is no longer part of the live config is not used
+                        """
+                        try:
+                            _live = SysMgr.thrData.get(res, {}).get(scope)
+                            _isLive = _live is entry or (
+                                isinstance(_live, list)
+                                and any(v is entry for v in _live)
+                            )
+                            if _isLive:
+                                {
+                                    "log": SysMgr.initLogWatcher,
+                                    "func": SysMgr.initFuncWatcher,
+                                    "fdtrace": SysMgr.initFdTraceWatcher,
+                                }[res]({scope: entry})
+                            else:
+                                SysMgr.printWarn(
+                                    "ENABLETHR: '%s' entry '%s' is not part of the live config, "
+                                    "its watcher is not launched"
+                                    % (res, scope),
+                                    True,
+                                )
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            SysMgr.printWarn(
+                                "ENABLETHR: failed to launch the '%s' watcher of '%s'"
+                                % (res, scope),
+                                True,
+                                True,
+                            )
                 SysMgr.printInfo(
                     "ENABLETHR: enabled %d entries in group '%s' %s"
                     % (len(entries), grp, ctxstr)
@@ -256942,8 +259349,21 @@ function isAutoNamedPlot(name) {{
                 """ give each provider its own dedup/rate-limit key -- otherwise _runLLMAskThread's pending-guard (keyed
                 on this 4th arg) marks the event pending on the first provider and silently skips every subsequent one
                 """
+                # last-tick evidence (e.g. BPF histogram) of this event, looked
+                # up by the ORIGINAL event name: the per-provider key above is
+                # only a dedup key and is not in reportData. Each provider gets
+                # its own dict so one thread can never alter another's context #
+                _evtData = {}
+                _einfo = self.reportData.get("event", {}).get(source, {})
+                if _einfo.get("evidence"):
+                    _evtData["evidence"] = _einfo["evidence"]
+
                 TaskAnalyzer._runLLMAskThread(
-                    "ASKAI", prompt, _opts, "%s:%s" % (source, _prov), {}
+                    "ASKAI",
+                    prompt,
+                    _opts,
+                    "%s:%s" % (source, _prov),
+                    _evtData,
                 )
         # AUTOSCHED #
         elif ocmd == "AUTOSCHED":
@@ -259763,6 +262183,7 @@ function isAutoNamedPlot(name) {{
         maxcnt=-1,
         skip=0,
         evidence=None,
+        ekey=None,
     ):
         value = None
 
@@ -259953,6 +262374,31 @@ function isAutoNamedPlot(name) {{
         # filename's field/timestamp separators) #
         for _ch in '<>=:"|?*\\&;`$':
             ename = ename.replace(_ch, "x")
+
+        """ ekey is a measurement-free key of the event (callers whose attr embeds the measured value, e.g. the eBPF
+        items, pass it). While the same event stays active across consecutive ticks keep using the name given at its
+        first tick, otherwise every changed value would look like a new event: 'finished' + 'started' every tick,
+        the command re-run, the escalation step and the rate limits reset. The name of the first tick is unchanged.
+        """
+        if ekey:
+            """the entries of a metric that differ only in their task filter or command are different events:
+            they must not share the name (and so the started/finished state) of each other
+            """
+            _akey = "%s_%s_%s_%s_%s_%s_%s_%s" % (
+                event,
+                ekey,
+                item,
+                comval.get("name", ""),
+                thresholdVal,
+                comval.get("process", ""),
+                comval.get("thread", ""),
+                comval.get("command", ""),
+            )
+            _prev = SysMgr.thrEvtAlias.get(_akey)
+            if _prev and _prev in SysMgr.thrEvtList:
+                ename = _prev
+            else:
+                SysMgr.thrEvtAlias[_akey] = ename
 
         SysMgr.thrEvtCntList.setdefault(ename, 0)
         SysMgr.thrEvtCntList[ename] += 1
@@ -260528,6 +262974,67 @@ function isAutoNamedPlot(name) {{
 
         return _build
 
+    # number of the consecutive ticks a per-pid key must stay unchanged before it is removed from its map #
+    BPF_PERPID_IDLE_TICKS = 30
+
+    # max number of the keys removed from one map in one tick: the removal is a syscall per key, and a tick must
+    # not be held for long (a map full of the keys of the exited tasks is emptied over several ticks) #
+    BPF_PERPID_PRUNE_PER_TICK = 512
+
+    def prunePerPidMap(self, map_fd, tick, touched, seen, idle, prefixes=None):
+        """Remove the keys of a per-pid BPF threshold map that did not change for BPF_PERPID_IDLE_TICKS ticks.
+
+        The per-pid maps (HASH, 65536 entries) are only ever filled by the kernel programs: the keys of the exited
+        tasks stay forever, and once the map is full a new task is silently not counted any more. A key whose value
+        did not change belongs to a task that no longer calls the function (or exited), and a later call of a living
+        task simply creates its key again with the count restarted at 0, which the delta logic here already accepts.
+
+        touched: set of the keys that changed in this tick (their idle counter restarts)
+        seen:    set of all the keys read in this tick
+        idle:    {(map_fd, key): last tick the key was seen changing}, updated in place
+        prefixes: the leading items of the baseline keys that belong to THIS map, e.g. [("FC", func)]: the same
+                  task key (pid_tgid) is in the per-pid maps of the other functions too, and their baselines must stay
+        """
+        limit = TaskAnalyzer.BPF_PERPID_IDLE_TICKS
+        for k in touched:
+            idle[(map_fd, k)] = tick
+
+        """ a key seen for the first time starts its idle counter now (a key that never changed after it was created
+        must be removed too) """
+        for k in seen:
+            idle.setdefault((map_fd, k), tick)
+
+        stale = [
+            ik
+            for ik, last in idle.items()
+            if ik[0] == map_fd and tick - last >= limit
+        ]
+        if not stale:
+            return
+
+        """ the oldest first, and a bounded number per tick """
+        stale.sort(key=lambda ik: idle[ik])
+        stale = stale[: TaskAnalyzer.BPF_PERPID_PRUNE_PER_TICK]
+
+        """ the baselines of the keys to remove are found with ONE pass over the baseline dict (a lookup per key would
+        scan up to 65536 entries for each removed key) """
+        gone = set(
+            ik[1] for ik in stale if BpfMgr.mapDelete(map_fd, ik[1]) >= 0
+        )
+        for ik in stale:
+            idle.pop(ik, None)
+        if gone:
+            prev = TaskAnalyzer._bpf_perpid_prev
+            heads = [tuple(x) for x in (prefixes or [])]
+            for pk in [
+                pk
+                for pk in prev
+                if isinstance(pk, tuple)
+                and pk[-1] in gone
+                and (not heads or pk[:-1] in heads)
+            ]:
+                prev.pop(pk, None)
+
     def checkBpfThreshold(self):
         """Read BPF maps and fire threshold events each interval.
 
@@ -260540,6 +263047,146 @@ function isAutoNamedPlot(name) {{
         td = SysMgr.thrData
         if "bpf" not in td:
             return
+
+        """ The kernel programs keep counting into one shared histogram/counter per metric (and per function)
+        whichever entries are armed, and every read below is followed by a reset. So: read each shared map once per
+        tick (all the armed entries of the metric evaluate the same snapshot, not a map already reset by the previous
+        entry) and drain the maps of the metrics that have no armed entry (their stale counts would otherwise be
+        evaluated at the first tick after a re-arm: oneshot+refresh, ENABLETHR) """
+        snap = {}
+        TaskAnalyzer._bpf_tick = getattr(TaskAnalyzer, "_bpf_tick", 0) + 1
+
+        def _histOnce(fd):
+            if fd not in snap:
+                snap[fd] = BpfMgr.histRead(fd)
+            return snap[fd]
+
+        def _cntOnce(fd):
+            if fd not in snap:
+                vb = BpfMgr.mapLookup(fd, BpfMgr._HIST_KEYS[0], 8)
+                snap[fd] = struct.unpack("<Q", vb)[0] if vb else 0
+            return snap[fd]
+
+        def _perpidOnce(fd, key_sz, val_sz, tags):
+            """Read a per-pid map once in a tick and return [(key, [delta of each tag's value])] of every key. The
+            baseline of the keys is advanced here, so the entries that read the same map in this tick all see the
+            same deltas (the first one does not consume them), and a map is still read while no entry of it is armed
+            (the baseline follows it: the first tick after a re-arm does not see all the counts of the idle time).
+            tags: baseline key heads of the value fields, in the order of the fields of the value
+            """
+            ck = ("pid", fd)
+            if ck in snap:
+                return snap[ck]
+            rows = []
+            prev = self._bpf_perpid_prev
+            for k_bytes, v_bytes in BpfMgr.iterMap(fd, key_sz, val_sz):
+                deltas = []
+                for idx, tag in enumerate(tags):
+                    cur = struct.unpack_from("<Q", v_bytes, 8 * idx)[0]
+                    pkey = tag + (k_bytes,)
+                    deltas.append(cur - prev.get(pkey, 0))
+                    prev[pkey] = cur
+                rows.append((k_bytes, deltas))
+            snap[ck] = rows
+            return rows
+
+        def _perpidIdle(fd, key_sz, val_sz, tags):
+            """The per-pid map of a function that no armed entry reads: keep the baseline moving and prune"""
+            _t = set()
+            _s = set()
+            for k_bytes, deltas in _perpidOnce(fd, key_sz, val_sz, tags):
+                _s.add(k_bytes)
+                if any(d > 0 for d in deltas):
+                    _t.add(k_bytes)
+            self.prunePerPidMap(
+                fd,
+                TaskAnalyzer._bpf_tick,
+                _t,
+                _s,
+                TaskAnalyzer._bpf_perpid_idle,
+                [tag for tag in tags],
+            )
+
+        drained = set()
+        for name, vlist in td["bpf"].items():
+            try:
+                _items = vlist if isinstance(vlist, list) else [vlist]
+                _fds = SysMgr.bpfThrFds.get(name)
+                if not _fds:
+                    continue
+
+                """ a map is drained when NO armed entry of the metric reads it. RUNQLAT/BLKLAT have one shared map
+                for the metric; the others have one map per function, so the entries of the other functions of the
+                same metric (still armed) must not keep a disarmed function from being drained """
+                _armed_all = False
+                _armed_func = set()
+                for _v in _items:
+                    if not isinstance(_v, dict) or _v.get("apply") != "true":
+                        continue
+                    _armed_all = True
+                    _armed_func.add(str(_v.get("func", "")).strip())
+
+                """ the per-pid maps are cumulative and never reset: while no entry reads one, its baseline must still
+                follow it, or the first tick after a re-arm sees the counts of the whole idle time as one delta """
+                _pp = SysMgr.bpfThrFds.get(name + "_pid", {})
+                if name == "RUNQLAT":
+                    _ppfd = _pp.get("fd", -1) if isinstance(_pp, dict) else -1
+                    if not _armed_all and _ppfd >= 0:
+                        _perpidIdle(_ppfd, 4, 16, [("RQ_ns",), ("RQ_cnt",)])
+                elif name in (
+                    "FUNCCOUNT",
+                    "FUNCLAT",
+                    "FUNCDATA",
+                ) and isinstance(_pp, dict):
+                    _tags = {
+                        "FUNCCOUNT": (8, 8, "FC"),
+                        "FUNCLAT": (8, 16, "FL"),
+                        "FUNCDATA": (8, 8, "FD"),
+                    }[name]
+                    for _f, _ppfd in _pp.items():
+                        if (
+                            _f in _armed_func
+                            or not isinstance(_ppfd, int)
+                            or _ppfd < 0
+                        ):
+                            continue
+                        if name == "FUNCLAT":
+                            _t = [("FL_ns", _f), ("FL_cnt", _f)]
+                        else:
+                            _t = [(_tags[2], _f)]
+                        _perpidIdle(_ppfd, _tags[0], _tags[1], _t)
+
+                if name in ("RUNQLAT", "BLKLAT"):
+                    _hf = _fds.get("hist", -1)
+                    if not _armed_all and _hf >= 0 and _hf not in drained:
+                        BpfMgr.histReset(_hf)
+                        drained.add(_hf)
+                elif name == "FUNCLAT":
+                    for _f, _hf in _fds.items():
+                        if (
+                            _f not in _armed_func
+                            and isinstance(_hf, int)
+                            and _hf >= 0
+                            and _hf not in drained
+                        ):
+                            BpfMgr.histReset(_hf)
+                            drained.add(_hf)
+                elif name in ("FUNCCOUNT", "FUNCDATA"):
+                    for _f, _cf in _fds.items():
+                        if (
+                            _f not in _armed_func
+                            and isinstance(_cf, int)
+                            and _cf >= 0
+                            and _cf not in drained
+                        ):
+                            BpfMgr.mapUpdate(
+                                _cf, BpfMgr._HIST_KEYS[0], BpfMgr._HIST_ZERO, 0
+                            )
+                            drained.add(_cf)
+            except SystemExit:
+                sys.exit(0)
+            except:
+                pass
 
         for name, vlist in td["bpf"].items():
             if not isinstance(vlist, list):
@@ -260592,28 +263239,16 @@ function isAutoNamedPlot(name) {{
                             proc_cc, thr_cc = {}, {}
                             total_ns, total_cnt = 0, 0
                             top_task = None
-                            for k_bytes, v_bytes in BpfMgr.iterMap(
-                                perpid_fd, 4, 16
+                            _touched = set()
+                            _seen = set()
+                            for k_bytes, (d_ns, d_cnt) in _perpidOnce(
+                                perpid_fd, 4, 16, [("RQ_ns",), ("RQ_cnt",)]
                             ):
+                                _seen.add(k_bytes)
                                 tid = struct.unpack("<I", k_bytes)[0]
-                                cur_ns = struct.unpack_from("<Q", v_bytes, 0)[
-                                    0
-                                ]
-                                cur_cnt = struct.unpack_from("<Q", v_bytes, 8)[
-                                    0
-                                ]
-                                pkey_ns = ("RQ_ns", k_bytes)
-                                pkey_cnt = ("RQ_cnt", k_bytes)
-                                d_ns = cur_ns - self._bpf_perpid_prev.get(
-                                    pkey_ns, 0
-                                )
-                                d_cnt = cur_cnt - self._bpf_perpid_prev.get(
-                                    pkey_cnt, 0
-                                )
-                                self._bpf_perpid_prev[pkey_ns] = cur_ns
-                                self._bpf_perpid_prev[pkey_cnt] = cur_cnt
                                 if d_ns <= 0 or d_cnt <= 0:
                                     continue
+                                _touched.add(k_bytes)
                                 tgid = BpfMgr._readTgidOfTid(tid) or tid
                                 if not BpfMgr._matchesProcThreadFilter(
                                     tid,
@@ -260628,6 +263263,14 @@ function isAutoNamedPlot(name) {{
                                 total_cnt += d_cnt
                                 if top_task is None:
                                     top_task = (proc_cc.get(tgid, "?"), tgid)
+                            self.prunePerPidMap(
+                                perpid_fd,
+                                TaskAnalyzer._bpf_tick,
+                                _touched,
+                                _seen,
+                                TaskAnalyzer._bpf_perpid_idle,
+                                [("RQ_ns",), ("RQ_cnt",)],
+                            )
                             if total_cnt > 0:
                                 avg_ms = (total_ns // total_cnt) // 1000000
                                 task_str = (
@@ -260639,6 +263282,7 @@ function isAutoNamedPlot(name) {{
                                     "RUNQLAT",
                                     comp,
                                     target=avg_ms,
+                                    ekey="RUNQLAT_AVG",
                                     attr="RUNQLAT_AVG_%dms_%s"
                                     % (avg_ms, task_str),
                                     oneshot=oneshot,
@@ -260655,7 +263299,7 @@ function isAutoNamedPlot(name) {{
                                         top_task=task_str,
                                     ),
                                 )
-                        buckets = BpfMgr.histRead(hist_fd)
+                        buckets = _histOnce(hist_fd)
                         ev = TaskAnalyzer._buildBpfEvidence(
                             "RUNQLAT", comval, buckets
                         )
@@ -260668,6 +263312,7 @@ function isAutoNamedPlot(name) {{
                                     "RUNQLAT",
                                     comp,
                                     target=val_ms,
+                                    ekey="RUNQLAT_P50",
                                     attr="RUNQLAT_P50_%dms" % val_ms,
                                     oneshot=oneshot,
                                     goneshot=goneshot,
@@ -260686,6 +263331,7 @@ function isAutoNamedPlot(name) {{
                                     "RUNQLAT",
                                     comp,
                                     target=val_ms,
+                                    ekey="RUNQLAT_P99",
                                     attr="RUNQLAT_P99_%dms" % val_ms,
                                     oneshot=oneshot,
                                     goneshot=goneshot,
@@ -260704,6 +263350,7 @@ function isAutoNamedPlot(name) {{
                                     "RUNQLAT",
                                     comp,
                                     target=val_ms,
+                                    ekey="RUNQLAT_MAX",
                                     attr="RUNQLAT_MAX_%dms" % val_ms,
                                     oneshot=oneshot,
                                     goneshot=goneshot,
@@ -260719,7 +263366,7 @@ function isAutoNamedPlot(name) {{
                         hist_fd = fds.get("hist", -1)
                         if hist_fd < 0:
                             continue
-                        buckets = BpfMgr.histRead(hist_fd)
+                        buckets = _histOnce(hist_fd)
                         ev = TaskAnalyzer._buildBpfEvidence(
                             "BLKLAT", comval, buckets
                         )
@@ -260732,6 +263379,7 @@ function isAutoNamedPlot(name) {{
                                     "BLKLAT",
                                     comp,
                                     target=val_ms,
+                                    ekey="BLKLAT_P99",
                                     attr="BLKLAT_P99_%dms" % val_ms,
                                     oneshot=oneshot,
                                     goneshot=goneshot,
@@ -260750,6 +263398,7 @@ function isAutoNamedPlot(name) {{
                                     "BLKLAT",
                                     comp,
                                     target=val_ms,
+                                    ekey="BLKLAT_MAX",
                                     attr="BLKLAT_MAX_%dms" % val_ms,
                                     oneshot=oneshot,
                                     goneshot=goneshot,
@@ -260776,20 +263425,18 @@ function isAutoNamedPlot(name) {{
                             proc_cc, thr_cc = {}, {}
                             total_cnt = 0
                             top_task = None
-                            for k_bytes, v_bytes in BpfMgr.iterMap(
-                                perpid_fd, 8, 8
+                            _touched = set()
+                            _seen = set()
+                            for k_bytes, (delta,) in _perpidOnce(
+                                perpid_fd, 8, 8, [("FC", func)]
                             ):
+                                _seen.add(k_bytes)
                                 pid_tgid = struct.unpack("<Q", k_bytes)[0]
                                 tid = pid_tgid & 0xFFFFFFFF
                                 tgid = pid_tgid >> 32
-                                cur = struct.unpack("<Q", v_bytes)[0]
-                                pkey = ("FC", func, k_bytes)
-                                delta = cur - self._bpf_perpid_prev.get(
-                                    pkey, 0
-                                )
-                                self._bpf_perpid_prev[pkey] = cur
                                 if delta <= 0:
                                     continue
+                                _touched.add(k_bytes)
                                 if not BpfMgr._matchesProcThreadFilter(
                                     tid,
                                     tgid,
@@ -260802,6 +263449,14 @@ function isAutoNamedPlot(name) {{
                                 total_cnt += delta
                                 if top_task is None:
                                     top_task = (proc_cc.get(tgid, "?"), tgid)
+                            self.prunePerPidMap(
+                                perpid_fd,
+                                TaskAnalyzer._bpf_tick,
+                                _touched,
+                                _seen,
+                                TaskAnalyzer._bpf_perpid_idle,
+                                [("FC", func)],
+                            )
                             if "count" in comval and total_cnt > 0:
                                 task_str = (
                                     "%s(%d)" % top_task if top_task else "?"
@@ -260812,6 +263467,7 @@ function isAutoNamedPlot(name) {{
                                     "FUNCCOUNT",
                                     comp,
                                     target=total_cnt,
+                                    ekey="FUNCCOUNT_%s" % func,
                                     attr="FUNCCOUNT_%s_%d_%s"
                                     % (func, total_cnt, task_str),
                                     oneshot=oneshot,
@@ -260831,10 +263487,7 @@ function isAutoNamedPlot(name) {{
                                 )
                         else:
                             cnt_fd = fds[func]
-                            vb = BpfMgr.mapLookup(
-                                cnt_fd, BpfMgr._HIST_KEYS[0], 8
-                            )
-                            cnt = struct.unpack("<Q", vb)[0] if vb else 0
+                            cnt = _cntOnce(cnt_fd)
                             if "count" in comval and cnt > 0:
                                 self.setThresholdEvent(
                                     comval,
@@ -260842,6 +263495,7 @@ function isAutoNamedPlot(name) {{
                                     "FUNCCOUNT",
                                     comp,
                                     target=cnt,
+                                    ekey="FUNCCOUNT_%s" % func,
                                     attr="FUNCCOUNT_%s_%d" % (func, cnt),
                                     oneshot=oneshot,
                                     goneshot=goneshot,
@@ -260874,7 +263528,7 @@ function isAutoNamedPlot(name) {{
                             "FUNCLAT_pid", {}
                         ).get(func, -1)
                         hist_fd = fds[func]
-                        buckets = BpfMgr.histRead(hist_fd)
+                        buckets = _histOnce(hist_fd)
                         ev = TaskAnalyzer._buildBpfEvidence(
                             "FUNCLAT", comval, buckets, func=func
                         )
@@ -260884,30 +263538,21 @@ function isAutoNamedPlot(name) {{
                             proc_cc, thr_cc = {}, {}
                             total_ns, total_cnt = 0, 0
                             top_task = None
-                            for k_bytes, v_bytes in BpfMgr.iterMap(
-                                perpid_fd, 8, 16
+                            _touched = set()
+                            _seen = set()
+                            for k_bytes, (d_ns, d_cnt) in _perpidOnce(
+                                perpid_fd,
+                                8,
+                                16,
+                                [("FL_ns", func), ("FL_cnt", func)],
                             ):
+                                _seen.add(k_bytes)
                                 pid_tgid = struct.unpack("<Q", k_bytes)[0]
                                 tid = pid_tgid & 0xFFFFFFFF
                                 tgid = pid_tgid >> 32
-                                cur_ns = struct.unpack_from("<Q", v_bytes, 0)[
-                                    0
-                                ]
-                                cur_cnt = struct.unpack_from("<Q", v_bytes, 8)[
-                                    0
-                                ]
-                                pkey_ns = ("FL_ns", func, k_bytes)
-                                pkey_cnt = ("FL_cnt", func, k_bytes)
-                                d_ns = cur_ns - self._bpf_perpid_prev.get(
-                                    pkey_ns, 0
-                                )
-                                d_cnt = cur_cnt - self._bpf_perpid_prev.get(
-                                    pkey_cnt, 0
-                                )
-                                self._bpf_perpid_prev[pkey_ns] = cur_ns
-                                self._bpf_perpid_prev[pkey_cnt] = cur_cnt
                                 if d_ns <= 0 or d_cnt <= 0:
                                     continue
+                                _touched.add(k_bytes)
                                 if not BpfMgr._matchesProcThreadFilter(
                                     tid,
                                     tgid,
@@ -260921,6 +263566,14 @@ function isAutoNamedPlot(name) {{
                                 total_cnt += d_cnt
                                 if top_task is None:
                                     top_task = (proc_cc.get(tgid, "?"), tgid)
+                            self.prunePerPidMap(
+                                perpid_fd,
+                                TaskAnalyzer._bpf_tick,
+                                _touched,
+                                _seen,
+                                TaskAnalyzer._bpf_perpid_idle,
+                                [("FL_ns", func), ("FL_cnt", func)],
+                            )
                             if "avg" in comval and total_cnt > 0:
                                 avg_ms = (total_ns // total_cnt) // 1000000
                                 task_str = (
@@ -260932,6 +263585,7 @@ function isAutoNamedPlot(name) {{
                                     "FUNCLAT",
                                     comp,
                                     target=avg_ms,
+                                    ekey="FUNCLAT_%s_AVG" % func,
                                     attr="FUNCLAT_%s_AVG_%dms_%s"
                                     % (func, avg_ms, task_str),
                                     oneshot=oneshot,
@@ -260959,6 +263613,7 @@ function isAutoNamedPlot(name) {{
                                         "FUNCLAT",
                                         comp,
                                         target=val_ms,
+                                        ekey="FUNCLAT_%s_AVG" % func,
                                         attr="FUNCLAT_%s_AVG_%dms"
                                         % (func, val_ms),
                                         oneshot=oneshot,
@@ -260978,6 +263633,7 @@ function isAutoNamedPlot(name) {{
                                     "FUNCLAT",
                                     comp,
                                     target=val_ms,
+                                    ekey="FUNCLAT_%s_P99" % func,
                                     attr="FUNCLAT_%s_P99_%dms"
                                     % (func, val_ms),
                                     oneshot=oneshot,
@@ -260997,6 +263653,7 @@ function isAutoNamedPlot(name) {{
                                     "FUNCLAT",
                                     comp,
                                     target=val_ms,
+                                    ekey="FUNCLAT_%s_MAX" % func,
                                     attr="FUNCLAT_%s_MAX_%dms"
                                     % (func, val_ms),
                                     oneshot=oneshot,
@@ -261025,20 +263682,18 @@ function isAutoNamedPlot(name) {{
                             proc_cc, thr_cc = {}, {}
                             total_cnt = 0
                             top_task = None
-                            for k_bytes, v_bytes in BpfMgr.iterMap(
-                                perpid_fd, 8, 8
+                            _touched = set()
+                            _seen = set()
+                            for k_bytes, (delta,) in _perpidOnce(
+                                perpid_fd, 8, 8, [("FD", func)]
                             ):
+                                _seen.add(k_bytes)
                                 pid_tgid = struct.unpack("<Q", k_bytes)[0]
                                 tid = pid_tgid & 0xFFFFFFFF
                                 tgid = pid_tgid >> 32
-                                cur = struct.unpack("<Q", v_bytes)[0]
-                                pkey = ("FD", func, k_bytes)
-                                delta = cur - self._bpf_perpid_prev.get(
-                                    pkey, 0
-                                )
-                                self._bpf_perpid_prev[pkey] = cur
                                 if delta <= 0:
                                     continue
+                                _touched.add(k_bytes)
                                 if not BpfMgr._matchesProcThreadFilter(
                                     tid,
                                     tgid,
@@ -261051,6 +263706,14 @@ function isAutoNamedPlot(name) {{
                                 total_cnt += delta
                                 if top_task is None:
                                     top_task = (proc_cc.get(tgid, "?"), tgid)
+                            self.prunePerPidMap(
+                                perpid_fd,
+                                TaskAnalyzer._bpf_tick,
+                                _touched,
+                                _seen,
+                                TaskAnalyzer._bpf_perpid_idle,
+                                [("FD", func)],
+                            )
                             if "count" in comval and total_cnt > 0:
                                 task_str = (
                                     "%s(%d)" % top_task if top_task else "?"
@@ -261061,6 +263724,7 @@ function isAutoNamedPlot(name) {{
                                     "FUNCDATA",
                                     comp,
                                     target=total_cnt,
+                                    ekey="FUNCDATA_%s" % func,
                                     attr="FUNCDATA_%s_%d_%s"
                                     % (func, total_cnt, task_str),
                                     oneshot=oneshot,
@@ -261079,10 +263743,7 @@ function isAutoNamedPlot(name) {{
                                     ),
                                 )
                         else:
-                            vb = BpfMgr.mapLookup(
-                                cnt_fd, BpfMgr._HIST_KEYS[0], 8
-                            )
-                            cnt = struct.unpack("<Q", vb)[0] if vb else 0
+                            cnt = _cntOnce(cnt_fd)
                             if "count" in comval and cnt > 0:
                                 self.setThresholdEvent(
                                     comval,
@@ -261090,6 +263751,7 @@ function isAutoNamedPlot(name) {{
                                     "FUNCDATA",
                                     comp,
                                     target=cnt,
+                                    ekey="FUNCDATA_%s" % func,
                                     attr="FUNCDATA_%s_%d" % (func, cnt),
                                     oneshot=oneshot,
                                     goneshot=goneshot,

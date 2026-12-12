@@ -223,7 +223,11 @@ def bpfTrace(
         interval:   display interval in seconds (default 1)
         target:     optional process name or PID to filter (-g)
         func_name:  kernel function name for bpftop/bpfsnoop (passed as positional arg)
-        extra_opts: list of -q KEY[:VALUE] option strings (e.g. ["LAT", "ADDUSERSTACK"])
+        extra_opts: list of -q KEY[:VALUE] option strings (e.g. ["LAT", "ADDUSERSTACK"]);
+                    options of every command: BPFSTATS (run count/time/CPU% of its BPF programs),
+                    PRINTSUMMARY (final summary without -o, bpfrunqtop);
+                    snoop commands that use a perf ring buffer: RINGPAGES:<N> (power of two, default 64),
+                    a "N events lost" warning means it should be enlarged
         device_id:  Android device serial for bpfbinder* commands (adb -s <device_id>)
     """
     if command not in _ALLOWED["bpfTrace"]:

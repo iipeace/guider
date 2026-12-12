@@ -209,8 +209,8 @@ CATALOG: dict = {
         "mcp_tool": "systemMonitor",
         "semaphore": False,
         "android_only": False,
-        "description": "Container/cgroup resource top monitor",
-        "examples": ["guider ctop"],
+        "description": "Monitor system resources against thresholds from a config file (-C guider.conf): cpu/mem/io/psi/fd/etc. polled items, eBPF items (RUNQLAT/BLKLAT/FUNCCOUNT/FUNCLAT/FUNCDATA, root required) and event-driven log/func/fdtrace watchers that run as child processes. Entries marked apply:true run their commands (SAVE, etc.) when triggered. For per-cgroup resource usage use cgtop",
+        "examples": ["guider ctop -C guider.conf"],
     },
     "cgtop": {
         "requires_root": False,
@@ -281,8 +281,8 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "BPF signal attribution top: aggregate signal delivery per (sig, sender, target, si_code) tuple",
-        "examples": ["guider bpfsigtop", "guider bpfsigtop -q SIGFILTER:9", "guider bpfsigtop -q IGNORESELF"],
+        "description": "BPF signal attribution top: aggregate signal delivery per (sig, sender, target, si_code) tuple. -q options: SIGFILTER, IGNORESELF, KEEPCOMM (keep names of processes that exit before the read)",
+        "examples": ["guider bpfsigtop", "guider bpfsigtop -q SIGFILTER:9", "guider bpfsigtop -q IGNORESELF", "guider bpfsigtop -q KEEPCOMM"],
     },
     "dbustop": {
         "requires_root": True,
@@ -328,7 +328,7 @@ CATALOG: dict = {
         "filtering (FDCNTFILTER), full fd+path listing (FDLIST), in-kernel "
         "syscall-number filtering (SYSCALLFILTER), and process-name filtering "
         "by the target's own comm (PROCCOMMFILTER, unlike -g's per-thread match; "
-        "prefix a pattern with '!' to exclude a process instead of including it)",
+        "prefix a pattern with '!' to exclude a process instead of including it). -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "main_arg_name": "func_name",
         "main_arg_desc": "kernel function to trace (e.g. 'do_sys_openat2')",
         "examples": [
@@ -349,8 +349,8 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "CPU on-stack sampler at 99Hz (SW_CPU_CLOCK)",
-        "examples": ["guider bpfstacktop"],
+        "description": "CPU on-stack sampler at 99Hz (SW_CPU_CLOCK). -q options: FREQ:<HZ>, ADDUSERSTACK, FUNCONLY (merge the samples of one function: remove +0x<offset> of the leaf), NOIDLE (drop the idle task samples), EVENT:page-fault-major (any other value is ignored with a warning), OFFCPU, DRAWFLAME, BPFSTATS",
+        "examples": ["guider bpfstacktop", "guider bpfstacktop -q FUNCONLY"],
     },
     "bpfwaittop": {
         "requires_root": True,
@@ -385,8 +385,12 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Real-time exec() event stream (TIME|PID|COMM|FILENAME) via perf ring buffer",
-        "examples": ["guider bpfexecsnoop", "guider bpfexecsnoop -R 30"],
+        "description": "Real-time exec() event stream (TIME|PROCESS(PID)|PARENT(PPID)|FILENAME) via perf ring buffer. -q ARGV adds the ARGS column read by BPF at the entry of execve/execveat (works for programs that end immediately, kernel 5.5+; uses raw_syscalls/sys_enter when syscalls/sys_enter_execve is missing, e.g. Android kernels without CONFIG_FTRACE_SYSCALLS; FILENAME is shortened to 30 characters; -q ARGNUM:<N> and -q ARGLEN:<N> set the count and bytes of the arguments, default 8 x 32, at most 384 bytes; when only one is given the other is reduced to fit). -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
+        "examples": [
+            "guider bpfexecsnoop",
+            "guider bpfexecsnoop -R 30",
+            "guider bpfexecsnoop -q ARGV",
+        ],
     },
     "bpfmmaptop": {
         "requires_root": True,
@@ -397,7 +401,7 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Anonymous mmap() allocation top per process (outstanding/total bytes) via eBPF",
+        "description": "Anonymous mmap() allocation top per process (outstanding/total bytes) via eBPF. -q options: ADDUSERSTACK, SHOWADDR, MINTHRESH",
         "examples": ["guider bpfmmaptop", "guider bpfmmaptop -q ADDUSERSTACK -H 1"],
     },
     "bpfheaptop": {
@@ -405,14 +409,14 @@ CATALOG: dict = {
         "output_type": "json",
         "streaming": True,
         "default_duration": "10s",
-        "min_kernel": "4.9",
+        "min_kernel": "5.5",
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
         "description": (
             "Heap allocation top (malloc/calloc/realloc/free) via eBPF uprobes on libc — NOT tracepoint-based; "
             "resolves libc.so path from /proc/self/maps and attaches uprobes to malloc/calloc/realloc/memalign/"
-            "free symbol offsets"
+            "free symbol offsets; uses probe_read_kernel (kernel 5.5+). -q options: ADDUSERSTACK, ADDMMAP, SHOWADDR, MINTHRESH"
         ),
         "examples": ["guider bpfheaptop", "guider bpfheaptop -q ADDUSERSTACK"],
     },
@@ -425,8 +429,8 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Per-process file I/O top (read/write bytes, avg latency) via sys_enter/exit_read/write tracepoints",
-        "examples": ["guider bpfiotop", "guider bpfiotop -i 3 -R 60"],
+        "description": "Per-process file I/O top (read/write bytes, avg latency) via sys_enter/exit_read/write tracepoints (read/write syscalls only by default; add -q ALLRW to also count pread64/readv/preadv/preadv2 and pwrite64/writev/pwritev/pwritev2; processes that end inside the interval show as ? unless -q KEEPCOMM records their names at fork/exec; -q ADDPPID adds the parent comm and PID). -q SHOWFD gives one row per process and fd with its path (the CLI option -a also lifts the 20-row limit; -a and -Q are not passed by the MCP tool). -q KEEPNAME records the file name of each fd at open time in the kernel, so the FILENAME of a process that already exited is not empty. -q options: SHOWFD, READONLY, WRITEONLY, ALLRW, KEEPCOMM, KEEPNAME, ADDPPID, IOURING",
+        "examples": ["guider bpfiotop", "guider bpfiotop -i 3 -R 60", "guider bpfiotop -q ALLRW -i 3 -R 30", "guider bpfiotop -q KEEPCOMM,ADDPPID -i 3 -R 30", "guider bpfiotop -q SHOWFD,KEEPNAME,KEEPCOMM -i 3 -R 30"],
     },
     "bpfblktop": {
         "requires_root": True,
@@ -437,7 +441,7 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Block I/O latency attribution via block_rq_issue/complete",
+        "description": "Block I/O latency attribution via block_rq_issue/complete. -q options: DEVFILTER:<device> (a /dev/<name> node), ELAPFILTER, PROCCOMMFILTER, ADDUSERSTACK, DRAWFLAME",
         "examples": ["guider bpfblktop"],
     },
     "bpfrunqtop": {
@@ -449,8 +453,8 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Runqueue latency histogram via sched_wakeup+sched_switch",
-        "examples": ["guider bpfrunqtop"],
+        "description": "Runqueue latency histogram via sched_wakeup+sched_switch. -q options: PERCORE (per-CPU histograms, -J adds cpuHistogram), SHOWLOAD, MIGRATION, MIGRATIONCORE, AMDAHL, ELAPFILTER, PRINTSUMMARY (final summary without -o), BPFSTATS",
+        "examples": ["guider bpfrunqtop", "guider bpfrunqtop -q PERCORE"],
     },
     "bpfrestop": {
         "requires_root": True,
@@ -488,7 +492,7 @@ CATALOG: dict = {
         "mcp_tool": "networkTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "TCP retransmit attribution per flow via tcp_retransmit_skb",
+        "description": "TCP retransmit attribution per flow via tcp_retransmit_skb. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "examples": ["guider bpftcpretrans"],
     },
     "bpfdroptop": {
@@ -512,7 +516,7 @@ CATALOG: dict = {
         "mcp_tool": "networkTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "TCP RTT latency histogram (ns, log2 buckets) via tcp_probe tracepoint",
+        "description": "TCP RTT latency histogram (ns, log2 buckets) via tcp_probe tracepoint. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "examples": ["guider bpftcplat"],
     },
     "bpfudptop": {
@@ -536,7 +540,7 @@ CATALOG: dict = {
         "mcp_tool": "networkTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Real-time UDP sendto event stream (TIME|PROCESS(PID)|LEN|DPORT|SOCKFD|DNS) via perf ring buffer; decodes DNS query names (sendto, plus sendmsg/sendmmsg for DNS only; first 48 payload bytes, long names end with [...]); -q DNSONLY shows only DNS queries, -q NODNS hides them",
+        "description": "Real-time UDP sendto event stream (TIME|PROCESS(PID)|LEN|DPORT|SOCKFD|DNS) via perf ring buffer; decodes DNS query names (sendto, plus sendmsg/sendmmsg for DNS only; first 48 payload bytes, long names end with [...]); -q DNSONLY shows only DNS queries, -q NODNS hides them. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "examples": [
             "guider bpfudpsnoop",
             "guider bpfudpsnoop -q DNSONLY -R 30",
@@ -552,7 +556,7 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Futex/lock contention latency per stack via futex_wait kprobe",
+        "description": "Futex/lock contention latency per stack via futex_wait kprobe (user-space mutex/condvar; kernel locks are not covered). -q options: ADDLOCKADDR (group by lock address; with ADDUSERSTACK each address also shows the user stack of its longest waiter), ADDUSERSTACK, ELAPFILTER, PROCCOMMFILTER, DRAWFLAME",
         "examples": ["guider bpflocktop"],
     },
     "bpfbinderlat": {
@@ -576,7 +580,7 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": True,
-        "description": "Real-time Binder transaction stream via binder_transaction tracepoint",
+        "description": "Real-time Binder transaction stream via binder_transaction tracepoint. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "examples": ["guider bpfbindersnoop"],
     },
     "bpfbinderpool": {
@@ -612,7 +616,7 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Real-time per-syscall event stream with arguments",
+        "description": "Real-time per-syscall event stream with arguments. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "examples": ["guider bpfsyscallsnoop", "guider bpfsyscallsnoop -q ADDUSERSTACK"],
     },
     "bpfpkttop": {
@@ -636,7 +640,7 @@ CATALOG: dict = {
         "mcp_tool": "networkTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "XDP packet stream: real-time per-packet metadata",
+        "description": "XDP packet stream: real-time per-packet metadata. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "examples": ["guider bpfpktsnoop"],
     },
     "bpfnetlat": {
@@ -660,7 +664,7 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "HW watchpoint streaming via perf ring buffer",
+        "description": "HW watchpoint streaming via perf ring buffer. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "main_arg_name": "addr",
         "main_arg_desc": "memory address to watch (e.g. '0xffff80001234abcd')",
         "examples": ["guider bpfwatch <addr>"],
@@ -700,7 +704,7 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Page cache hit/miss top monitor",
+        "description": "Page cache hit/miss top monitor. -q options: HIT, MISS, DIRTY (select counters), -H <depth> for call stacks",
         "examples": ["guider bpfcachetop"],
     },
     "bpfkleaktop": {
@@ -712,7 +716,7 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Kernel memory leak detection top",
+        "description": "Kernel memory leak detection top via __kmalloc/kfree kprobes. -q ACCU reads commands from stdin and is meant for an interactive terminal only (do not use it through MCP)",
         "examples": ["guider bpfkleaktop"],
     },
     "bpflsmopen": {
@@ -724,7 +728,7 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "LSM hook open event monitor",
+        "description": "LSM hook open event monitor. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "examples": ["guider bpflsmopen"],
     },
     "bpfprogtop": {
@@ -1030,7 +1034,7 @@ CATALOG: dict = {
         "mcp_tool": "networkTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "TCP connection lifecycle events (connect/accept/close)",
+        "description": "TCP connection establishment events (IPv4 only) from inet_sock_set_state; reports connections reaching ESTABLISHED (connect/accept). Close events are not reported. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "examples": ["guider bpftcplife"],
     },
 
@@ -1331,8 +1335,8 @@ CATALOG: dict = {
         "mcp_tool": "visualize",
         "semaphore": False,
         "android_only": False,
-        "description": "Draw time-series graph from recorded data",
-        "examples": ["guider drawtime -I report.out"],
+        "description": "Draw a segment timeline (SVG) from a JSON file of timeline events/segments. -q options: FILTER, EVENT, DURATION, DURATIONMIN, TIMEUNIT, CONVGROUP, STROKE, STROKEINTERVAL, STROKEDURATION. For time-series resource graphs use draw/drawcpu/drawmem/drawio",
+        "examples": ["guider drawtime timeline.json"],
     },
     "drawcpu": {
         "requires_root": False,
@@ -1391,7 +1395,7 @@ CATALOG: dict = {
         "mcp_tool": "visualize",
         "semaphore": False,
         "android_only": False,
-        "description": "Draw an interactive flame graph (SVG) from call-stack data: guider call-stack reports (.out/.out.gz), saved .sample files, or folded stacks (one 'frame1;frame2;frame3 <count>' per line, root first). Pass several files via the visualize MCP tool's input_files list to merge them into one graph. -q options: MINWIDTH:<percent> drops frames narrower than the given percentage of total samples (keeps big graphs small), JSONREPORT with SKIPSVG prints the call tree as JSON instead of an SVG (use visualize(report=True) to get it parsed under data.report), TARGETFUNC/EXCEPTFUNC/TARGETPATH/EXCEPTPATH filters, MAXSAMPLES:<n>, REVERSESTACK",
+        "description": "Draw an interactive flame graph (SVG) from call-stack data: guider call-stack reports (.out/.out.gz), saved .sample files, or folded stacks (one 'frame1;frame2;frame3 <count>' per line, root first). Pass several files via the visualize MCP tool's input_files list to merge them into one graph. -q options: MINWIDTH:<percent> drops frames narrower than the given percentage of total samples (keeps big graphs small), JSONREPORT with SKIPSVG prints the call tree as JSON instead of an SVG (use visualize(report=True) to get it parsed under data.report), TARGETFUNC/EXCEPTFUNC/TARGETPATH/EXCEPTPATH filters, MAXSAMPLES:<n>, REVERSESTACK, FAIRCOUNT, ADDPROCCOMM, SAVESAMPLE, LIMITDEPTH, DEPTHBT/DEPTHLT, TREE, DRAWBY",
         "examples": ["guider drawflame stacks.out", "guider drawflame a.out b.out -q MINWIDTH:0.01", "guider drawflame stacks.out -q JSONREPORT,SKIPSVG"],
     },
     "drawflamediff": {
@@ -1415,7 +1419,7 @@ CATALOG: dict = {
         "mcp_tool": "visualize",
         "semaphore": False,
         "android_only": False,
-        "description": "Draw a scatter plot (relative time vs. latency/value) from JSON-lines output of BPF/trace commands recorded with -J (bpfsnoop, bpfsyscallsnoop, bpftcplat, strace, btrace). Several JSONL files can be passed via the visualize MCP tool's input_files list. -q options: YFIELD:<field>, DENSITY (heatmap), MARKOUTLIER, TIMEBUCKET, LOGSCALE, COMMFILTER, NAMEFILTER, COLORBY",
+        "description": "Draw a scatter plot (relative time vs. latency/value) from JSON-lines output of BPF/trace commands recorded with -J (bpfsnoop, bpfsyscallsnoop, bpftcplat, strace, btrace). Several JSONL files can be passed via the visualize MCP tool's input_files list. -q options: YFIELD:<field>, DENSITY (heatmap), MARKOUTLIER, TIMEBUCKET, LOGSCALE, COMMFILTER, NAMEFILTER, COLORBY (default: name), GRIDSIZE, NOPERCENTILE, ASKAI, SAVEDATA",
         "examples": ["guider drawscatter events.jsonl", "guider drawscatter events.jsonl -q DENSITY,LOGSCALE"],
     },
     "drawhist": {
@@ -1427,7 +1431,7 @@ CATALOG: dict = {
         "mcp_tool": "visualize",
         "semaphore": False,
         "android_only": False,
-        "description": "Draw histogram of report statistics; several report files can be merged by passing them via the visualize MCP tool's input_files list. -q TARGETDRAW:\"cpuUsage+mem*\" selects the statistics to draw",
+        "description": "Draw histogram of report statistics; several report files can be merged by passing them via the visualize MCP tool's input_files list. -q TARGETDRAW:\"cpuUsage+mem*\" selects the statistics to draw; also XRANGE, ADDLABEL, EACHFILE",
         "examples": ["guider drawhist guider.out", "guider drawhist a.out b.out"],
     },
     "drawviolin": {
@@ -1463,7 +1467,7 @@ CATALOG: dict = {
         "mcp_tool": "visualize",
         "semaphore": False,
         "android_only": False,
-        "description": "Draw a latency histogram with per-comm p50/p90/p99 from JSON-lines output of event-level BPF/trace commands recorded with -J (bpfsnoop, bpfsyscallsnoop, bpftcplat, strace, btrace). Several JSONL files can be passed via the visualize MCP tool's input_files list. -q options: YFIELD:<field>, COMMFILTER, NAMEFILTER, LOGSCALE",
+        "description": "Draw a latency histogram with per-comm p50/p90/p99 from JSON-lines output of event-level BPF/trace commands recorded with -J (bpfsnoop, bpfsyscallsnoop, bpftcplat, strace, btrace). Several JSONL files can be passed via the visualize MCP tool's input_files list. -q options: YFIELD:<field>, COMMFILTER, NAMEFILTER, LOGSCALE, BUCKETS, TOPN, COLORBY (default: comm), NOPERCENTILE, SAVEDATA",
         "examples": ["guider drawlat events.jsonl", "guider drawlat events.jsonl -q YFIELD:elapsed_s,LOGSCALE"],
     },
 
@@ -1489,8 +1493,8 @@ CATALOG: dict = {
         "mcp_tool": "visualize",
         "semaphore": False,
         "android_only": False,
-        "description": "Draw bitmap representation of data",
-        "examples": ["guider drawbitmap -I data.out"],
+        "description": "Draw a page/memory bitmap image from a bitmap file saved with SAVEBITMAP (single input file only)",
+        "examples": ["guider drawbitmap bitmap.out"],
     },
     "drawconn": {
         "requires_root": False,

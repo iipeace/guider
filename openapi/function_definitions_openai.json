@@ -223,7 +223,7 @@
           "command": {
             "type": "string",
             "description": "guider visualization sub-command",
-            "enum": ["draw","drawtime","drawcpu","drawmem","drawnet","drawdisk","drawflame","drawflamediff","drawscatter","drawhist","drawviolin","drawstack","drawbitmap","drawconn","drawpsi","drawreq","drawrss","drawdiff","drawdelay","drawio","drawleak","drawpri","drawvss","drawavg","drawcpuavg","drawmemavg","drawvssavg","drawrssavg","convert"]
+            "enum": ["draw","drawtime","drawcpu","drawmem","drawnet","drawdisk","drawflame","drawflamediff","drawscatter","drawlat","drawbug","drawhist","drawviolin","drawstack","drawbitmap","drawconn","drawpsi","drawreq","drawrss","drawdiff","drawdelay","drawio","drawleak","drawpri","drawvss","drawavg","drawcpuavg","drawmemavg","drawvssavg","drawrssavg","convert"]
           },
           "input_file": {
             "type": "string",
