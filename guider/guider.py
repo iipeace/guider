@@ -6897,11 +6897,27 @@ class UtilMgr(object):
 
     @staticmethod
     def getRange(start, end, step):
+        inf = float("inf")
+        if (
+            start != start
+            or end != end
+            or step != step
+            or abs(start) == inf
+            or abs(end) == inf
+            or abs(step) == inf
+        ):
+            raise ValueError("getRange() arguments must be finite numbers")
+        if step <= 0:
+            raise ValueError("getRange() step must be positive")
+
         def mrange(start, end, step):
             r = start
             while r < end:
                 yield r
-                r += step
+                nxt = r + step
+                if nxt <= r:
+                    raise ValueError("getRange() step is too small to advance")
+                r = nxt
 
         return [x for x in mrange(start, end, step)]
 
@@ -7969,14 +7985,44 @@ class UtilMgr(object):
             return obj
 
     @staticmethod
+    def _safePickleLoads(raw, extraGlobals=None):
+        pickle = SysMgr.getPkg("pickle", False)
+        io = SysMgr.getPkg("io", False)
+        safeGlobals = {
+            ("builtins", "set"): set,
+            ("builtins", "frozenset"): frozenset,
+            ("__builtin__", "set"): set,
+            ("__builtin__", "frozenset"): frozenset,
+        }
+        if extraGlobals:
+            safeGlobals.update(extraGlobals)
+
+        class _RestrictedUnpickler(pickle.Unpickler):
+            def find_class(self, module, name):
+                obj = safeGlobals.get((module, name))
+                if obj is not None:
+                    return obj
+                raise pickle.UnpicklingError(
+                    "global '%s.%s' is forbidden" % (module, name)
+                )
+
+        return _RestrictedUnpickler(io.BytesIO(raw)).load()
+
+    @staticmethod
     def decompObj(obj):
         # when NODEBUGCOMP is set, obj is an uncompressed list/dict — return as-is
         if not isinstance(obj, bytes):
             return obj
         try:
-            return SysMgr.getPicklePkg(False).loads(
-                SysMgr.getPkg("zlib", False).decompress(obj)
-            )
+            raw = SysMgr.getPkg("zlib", False).decompress(obj)
+            if raw[:1] == b"{":
+                json = SysMgr.getPkg("json", False)
+                if json:
+                    try:
+                        return json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        pass
+            return UtilMgr._safePickleLoads(raw)
         except SystemExit:
             sys.exit(0)
         except:
@@ -9817,17 +9863,41 @@ class UtilMgr(object):
         else:
             compressor = False
 
+        tmpPath = None
         try:
             if remove:
                 SysMgr.removeFiles(path)
 
-            if compressor:
-                with compressor.open(path, "wb") as fd:
+            openFlags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            rawFd = None
+            for attempt in range(8):
+                cand = "%s.tmp.%d.%d" % (path, os.getpid(), attempt)
+                try:
+                    rawFd = os.open(cand, openFlags, 0o600)
+                    tmpPath = cand
+                    break
+                except OSError:
+                    continue
+            if rawFd is None:
+                return False
+
+            with os.fdopen(rawFd, "wb") as fd:
+                if compressor:
+                    with compressor.GzipFile(fileobj=fd, mode="wb") as gz:
+                        pickle.dump(obj, gz, -1)
+                else:
                     pickle.dump(obj, fd, -1)
-            else:
-                with open(path, "wb") as fd:
-                    pickle.dump(obj, fd, -1)
-            os.chmod(path, 0o777)
+
+            os.chmod(tmpPath, 0o600)
+            if os.name == "nt" and os.path.exists(path):
+                os.remove(path)
+            os.rename(tmpPath, path)
+            tmpPath = None
             return True
         except SystemExit:
             sys.exit(0)
@@ -9838,29 +9908,94 @@ class UtilMgr(object):
                 reason=True,
             )
             return False
+        finally:
+            if tmpPath and os.path.exists(tmpPath):
+                try:
+                    os.remove(tmpPath)
+                except Exception:
+                    pass
 
     @staticmethod
     def loadObjectFromFile(path):
-        if not os.path.isfile(path):
+        stat = SysMgr.getPkg("stat", False)
+        if not stat:
             return None
 
-        pickle = SysMgr.getPicklePkg(False)
-        if not pickle:
-            return None
-
+        rawFd = None
         try:
-            with SysMgr.getPkg("gzip", False).open(path, "rb") as fd:
-                return pickle.load(fd)
+            openFlags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            rawFd = os.open(path, openFlags)
+            st = os.fstat(rawFd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(rawFd)
+                return None
+            if (st.st_mode & 0o022) != 0:
+                SysMgr.printWarn(
+                    "refusing to load group/world-writable cache '%s'" % path
+                )
+                os.close(rawFd)
+                return None
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                SysMgr.printWarn(
+                    "refusing to load cache '%s' owned by uid %d"
+                    % (path, st.st_uid)
+                )
+                os.close(rawFd)
+                return None
+
+            with os.fdopen(rawFd, "rb") as fd:
+                rawFd = None
+                raw = fd.read()
         except SystemExit:
             sys.exit(0)
         except:
-            try:
-                with open(path, "rb") as fd:
-                    return pickle.load(fd)
-            except SystemExit:
-                sys.exit(0)
-            except:
-                return None
+            if rawFd is not None:
+                try:
+                    os.close(rawFd)
+                except Exception:
+                    pass
+            return None
+
+        if not raw:
+            return None
+
+        try:
+            if raw[:2] == b"\x1f\x8b":
+                gzipPkg = SysMgr.getPkg("gzip", False)
+                ioPkg = SysMgr.getPkg("io", False)
+                if not gzipPkg or not ioPkg:
+                    return None
+                raw = gzipPkg.GzipFile(
+                    fileobj=ioPkg.BytesIO(raw), mode="rb"
+                ).read()
+
+            extraGlobals = {
+                ("__main__", "ElfAnalyzer"): ElfAnalyzer,
+                ("guider", "ElfAnalyzer"): ElfAnalyzer,
+                ("guider.guider", "ElfAnalyzer"): ElfAnalyzer,
+                ("builtins", "object"): object,
+                ("__builtin__", "object"): object,
+            }
+            for modName in ("copyreg", "copy_reg"):
+                mod = SysMgr.getPkg(modName, False)
+                if mod and hasattr(mod, "_reconstructor"):
+                    extraGlobals[(modName, "_reconstructor")] = (
+                        mod._reconstructor
+                    )
+            collPkg = SysMgr.getPkg("collections", False)
+            if collPkg and hasattr(collPkg, "OrderedDict"):
+                extraGlobals[("collections", "OrderedDict")] = (
+                    collPkg.OrderedDict
+                )
+
+            return UtilMgr._safePickleLoads(raw, extraGlobals=extraGlobals)
+        except SystemExit:
+            sys.exit(0)
+        except:
+            SysMgr.printWarn(
+                "failed to load cache object from '%s'" % path, reason=True
+            )
+            return None
 
     @staticmethod
     def printProgress(current=0, dest=0):
@@ -14007,10 +14142,22 @@ class NetworkMgr(object):
             totalSize = None
 
             # receive file info #
+            timeoutCnt = 0
             while 1:
+                if not sock.socket:
+                    raise Exception("broken connection")
+
+                ready = selectObj.select([sock.socket], [], [], 3)
+                if not ready[0]:
+                    timeoutCnt += 1
+                    if timeoutCnt >= 10:
+                        raise Exception("sender timeout")
+                    continue
+                timeoutCnt = 0
+
                 fileInfo = sock.recv(sock.recvSize)
                 if not fileInfo:
-                    continue
+                    raise Exception("broken connection")
 
                 # check termination condition #
                 name, size = fileInfo.decode().split("#", 1)
@@ -17827,14 +17974,14 @@ class Ext4Analyzer(object):
 
             FILE_TYPE = Ext4Analyzer.FILE_TYPE
             try:
-                dirnode = start.open_dir(path=path)
+                dirnode = list(start.open_dir(path=path))
                 if not dirnode:
                     self.failDirList.setdefault(path, None)
             except SystemExit:
                 sys.exit(0)
             except:
                 self.failDirList.setdefault(path, None)
-                SysMgr.printWarn("failed to open '%s' directory" % None, True)
+                SysMgr.printWarn("failed to open '%s' directory" % path, True)
                 return
 
             for fname, inode, ftype in dirnode:
@@ -146002,6 +146149,20 @@ class BpfMgr(object):
         drawflame = "DRAWFLAME" in SysMgr.environList
         US = 8 if show_ustack else 0  # extra payload bytes for ustack_id
         show_entry = "SHOWRET" in SysMgr.environList
+        if show_entry and (
+            "TRACEPOINT" in SysMgr.environList or use_hwbrk
+        ):
+            _mode_name = (
+                "TRACEPOINT"
+                if "TRACEPOINT" in SysMgr.environList
+                else "HWBRK"
+            )
+            SysMgr.printWarn(
+                "bpfsnoop: SHOWRET is not supported with %s mode"
+                " (disabling SHOWRET)" % _mode_name,
+                always=True,
+            )
+            show_entry = False
         TS = (
             8 if show_entry else 0
         )  # extra payload bytes for elapsed_ns (SHOWRET)
@@ -146897,7 +147058,22 @@ class BpfMgr(object):
                 _n_ssl_py * _ssl_py
             )  # bytes for all string slots in payload
 
-            proc_comm_cache = {}  # {tgid: proc_comm} cached per-run
+            _read_proc_comm = BpfMgr.makeCommResolver(BpfMgr._readProcComm)
+            proc_comm_cache = {}  # {tgid: last known proc_comm fallback}
+
+            def _resolve_proc_comm(tgid, pid=None, comm=None):
+                _name = _read_proc_comm(tgid)
+                if _name and _name != "?":
+                    if len(proc_comm_cache) > 65536:
+                        proc_comm_cache.clear()
+                    proc_comm_cache[tgid] = _name
+                    return _name
+                if pid == tgid and comm:
+                    if len(proc_comm_cache) > 65536:
+                        proc_comm_cache.clear()
+                    proc_comm_cache[tgid] = comm
+                    return comm
+                return proc_comm_cache.get(tgid, "?")
             kstack_sid_cache = (
                 {}
             )  # {kstack_id: [frame_str, ...]} avoids redundant BPF map lookups
@@ -147457,13 +147633,9 @@ class BpfMgr(object):
                                     _all_frames = kstack_frames + ustack_frames
                                     if comm_mode:
                                         if comm_mode == "proc":
-                                            if tgid not in proc_comm_cache:
-                                                proc_comm_cache[tgid] = (
-                                                    BpfMgr._readProcComm(tgid)
-                                                )
                                             _clabel = "%s[%d]" % (
-                                                proc_comm_cache.get(
-                                                    tgid, comm
+                                                _resolve_proc_comm(
+                                                    tgid, pid, comm
                                                 ),
                                                 tgid,
                                             )
@@ -147493,12 +147665,8 @@ class BpfMgr(object):
                                         _ev_dir = ">" if is_entry else "<"
                                         _line.append("%-1s" % _ev_dir)
                                     _line.append("%-20s" % fn)
-                                    if tgid not in proc_comm_cache:
-                                        proc_comm_cache[tgid] = (
-                                            BpfMgr._readProcComm(tgid)
-                                        )
-                                    _proc_comm = proc_comm_cache.get(
-                                        tgid, comm
+                                    _proc_comm = _resolve_proc_comm(
+                                        tgid, pid, comm
                                     )
                                     if use_only_proc:
                                         _line.append(
@@ -147839,19 +148007,9 @@ class BpfMgr(object):
                                                 )
                                                 if comm_mode:
                                                     if comm_mode == "proc":
-                                                        if (
-                                                            tgid
-                                                            not in proc_comm_cache
-                                                        ):
-                                                            proc_comm_cache[
-                                                                tgid
-                                                            ] = BpfMgr._readProcComm(
-                                                                tgid
-                                                            )
                                                         _clabel = "%s[%d]" % (
-                                                            proc_comm_cache.get(
-                                                                tgid,
-                                                                comm,
+                                                            _resolve_proc_comm(
+                                                                tgid, pid, comm
                                                             ),
                                                             tgid,
                                                         )
@@ -147958,7 +148116,15 @@ class BpfMgr(object):
                         _tg = _d[1]
                         if _tg and _tg not in _seen:
                             _seen.add(_tg)
-                            _proc_comms[_tg] = BpfMgr._readProcComm(_tg)
+                            _proc_comms[_tg] = _resolve_proc_comm(
+                                _tg,
+                                _tg if _tg in _tid_data else _t,
+                                (
+                                    _tid_data[_tg][2]
+                                    if _tg in _tid_data
+                                    else _d[2]
+                                ),
+                            )
                     if use_proc_summary or use_only_proc:
                         """compact TGID|Count|PROC layout # PROCSUMMARY: counts keyed by tgid → _proc_comms[tgid]
                         direct ONLYPROC: counts keyed by tid → remap to tid→proc_comm
@@ -166047,16 +166213,52 @@ class BpfMgr(object):
         return st
 
     @staticmethod
-    def _canBlfWriteFrame(st, ts_ns, channel, can_id_raw, dlc, data):
-        """Append one CAN_MESSAGE frame to internal buffer."""
+    def _canBlfWriteFrame(
+        st, ts_ns, channel, can_id_raw, dlc, data, is_fd=False
+    ):
+        """Append one CAN_MESSAGE or CAN_FD_MESSAGE frame to internal buffer."""
         import struct
 
-        dlc = min(dlc, 8)
-        pay = struct.pack("<HBBI", channel, 0, dlc, can_id_raw) + bytes(
-            data[:dlc]
-        )
+        if is_fd or dlc > 8:
+            data_len = min(max(dlc, 0), 64)
+            if data_len <= 8:
+                fd_dlc = data_len
+            elif data_len <= 12:
+                fd_dlc = 9
+            elif data_len <= 16:
+                fd_dlc = 10
+            elif data_len <= 20:
+                fd_dlc = 11
+            elif data_len <= 24:
+                fd_dlc = 12
+            elif data_len <= 32:
+                fd_dlc = 13
+            elif data_len <= 48:
+                fd_dlc = 14
+            else:
+                fd_dlc = 15
+            pay = struct.pack(
+                "<HBBIIBBBBI",
+                channel,
+                0,
+                fd_dlc,
+                can_id_raw,
+                0,
+                0,
+                1,
+                data_len,
+                0,
+                0,
+            ) + bytes(data[:data_len]).ljust(64, b"\x00")
+            obj_type = 100  # CAN_FD_MESSAGE
+        else:
+            dlc = min(max(dlc, 0), 8)
+            pay = struct.pack("<HBBI", channel, 0, dlc, can_id_raw) + bytes(
+                data[:dlc]
+            )
+            obj_type = 1  # CAN_MESSAGE
         obj_sz = 24 + len(pay)
-        obj = struct.pack("<4sHHII", b"LOBJ", 24, 1, obj_sz, 1)
+        obj = struct.pack("<4sHHII", b"LOBJ", 24, 1, obj_sz, obj_type)
         obj += struct.pack("<Q", ts_ns)
         obj += pay
         st["buf"] += obj
@@ -166587,6 +166789,10 @@ class BpfMgr(object):
                                     can_id_raw,
                                     dlc,
                                     data,
+                                    is_fd=bool(
+                                        use_canfd
+                                        and (len(raw) == 72 or dlc > 8)
+                                    ),
                                 )
 
                 _actual = time.monotonic() - t_start
@@ -167188,6 +167394,9 @@ class BpfMgr(object):
                                 can_id_raw,
                                 dlc_w,
                                 raw[8 : 8 + dlc_w],
+                                is_fd=bool(
+                                    use_canfd and (len(raw) == 72 or dlc_w > 8)
+                                ),
                             )
 
         except KeyboardInterrupt:
@@ -183601,7 +183810,7 @@ typedef struct {
                         "start loading the sample file '%s'%s..."
                         % (sf, getFileSize(sf))
                     )
-                sample = SysMgr.readFile(sf, byte=True)
+                sample = SysMgr.readFile(sf, byte=True, strip=False)
                 if not sample:
                     continue
 
@@ -184042,7 +184251,16 @@ typedef struct {
                     targetObj, pretty=False
                 ).encode()
             else:
-                sampleData = UtilMgr.compObj(targetObj)
+                jsonPkg = SysMgr.getPkg("json", False)
+                zlibPkg = SysMgr.getPkg("zlib", False)
+                if jsonPkg and zlibPkg:
+                    sampleData = zlibPkg.compress(
+                        jsonPkg.dumps(targetObj, ensure_ascii=False).encode(
+                            "utf-8"
+                        )
+                    )
+                else:
+                    sampleData = UtilMgr.compObj(targetObj)
 
             ret = SysMgr.writeFile(samplePath, sampleData, byte=True)
             if ret:
@@ -196612,6 +196830,13 @@ class DexAnalyzer(object):
             shift += 7
         return val, pos
 
+    @staticmethod
+    def _clamp_table_size(data_len, off, sz, stride):
+        if sz <= 0 or off < 0 or off >= data_len or stride <= 0:
+            return 0
+        max_entries = (data_len - off) // stride
+        return sz if sz <= max_entries else max_entries
+
     def _parse_header(self, data):
         if len(data) < 112:
             return None
@@ -196633,6 +196858,13 @@ class DexAnalyzer(object):
             mi_sz, mi_off = struct.unpack_from("<II", data, 88)
             cd_sz, cd_off = struct.unpack_from("<II", data, 96)
             data_sz, data_off = struct.unpack_from("<II", data, 104)
+            data_len = len(data)
+            si_sz = self._clamp_table_size(data_len, si_off, si_sz, 4)
+            ti_sz = self._clamp_table_size(data_len, ti_off, ti_sz, 4)
+            pi_sz = self._clamp_table_size(data_len, pi_off, pi_sz, 12)
+            fi_sz = self._clamp_table_size(data_len, fi_off, fi_sz, 8)
+            mi_sz = self._clamp_table_size(data_len, mi_off, mi_sz, 8)
+            cd_sz = self._clamp_table_size(data_len, cd_off, cd_sz, 32)
             return {
                 "magic": magic_str,
                 "checksum": checksum,
@@ -196661,7 +196893,8 @@ class DexAnalyzer(object):
 
     def _parse_strings(self, data, hdr):
         strings = []
-        si_off, si_sz = hdr["si_off"], hdr["si_sz"]
+        si_off = hdr["si_off"]
+        si_sz = self._clamp_table_size(len(data), si_off, hdr["si_sz"], 4)
         for i in range(si_sz):
             try:
                 data_off = struct.unpack_from("<I", data, si_off + i * 4)[0]
@@ -196675,7 +196908,8 @@ class DexAnalyzer(object):
 
     def _parse_types(self, data, hdr, strings):
         types = []
-        ti_off, ti_sz = hdr["ti_off"], hdr["ti_sz"]
+        ti_off = hdr["ti_off"]
+        ti_sz = self._clamp_table_size(len(data), ti_off, hdr["ti_sz"], 4)
         for i in range(ti_sz):
             try:
                 idx = struct.unpack_from("<I", data, ti_off + i * 4)[0]
@@ -196686,7 +196920,8 @@ class DexAnalyzer(object):
 
     def _parse_protos(self, data, hdr, strings, types):
         protos = []
-        pi_off, pi_sz = hdr["pi_off"], hdr["pi_sz"]
+        pi_off = hdr["pi_off"]
+        pi_sz = self._clamp_table_size(len(data), pi_off, hdr["pi_sz"], 12)
         for i in range(pi_sz):
             try:
                 base = pi_off + i * 12
@@ -196696,6 +196931,9 @@ class DexAnalyzer(object):
                 params = []
                 if params_off:
                     n_params = struct.unpack_from("<I", data, params_off)[0]
+                    n_params = self._clamp_table_size(
+                        len(data), params_off + 4, n_params, 2
+                    )
                     for j in range(n_params):
                         p_idx = struct.unpack_from(
                             "<H", data, params_off + 4 + j * 2
@@ -196710,7 +196948,8 @@ class DexAnalyzer(object):
 
     def _parse_fields(self, data, hdr, strings, types):
         fields_list = []
-        fi_off, fi_sz = hdr["fi_off"], hdr["fi_sz"]
+        fi_off = hdr["fi_off"]
+        fi_sz = self._clamp_table_size(len(data), fi_off, hdr["fi_sz"], 8)
         for i in range(fi_sz):
             try:
                 base = fi_off + i * 8
@@ -196738,7 +196977,8 @@ class DexAnalyzer(object):
 
     def _parse_methods(self, data, hdr, strings, types):
         methods_list = []
-        mi_off, mi_sz = hdr["mi_off"], hdr["mi_sz"]
+        mi_off = hdr["mi_off"]
+        mi_sz = self._clamp_table_size(len(data), mi_off, hdr["mi_sz"], 8)
         for i in range(mi_sz):
             try:
                 base = mi_off + i * 8
@@ -196762,7 +197002,9 @@ class DexAnalyzer(object):
                 methods_list.append({"class": "", "proto_idx": 0, "name": ""})
         return methods_list
 
-    def _parse_encoded_value(self, data, pos, strings):
+    def _parse_encoded_value(self, data, pos, strings, depth=0):
+        if depth >= 32 or pos < 0 or pos >= len(data):
+            return "?", len(data)
         try:
             vat = data[pos]
             pos += 1
@@ -196791,15 +197033,25 @@ class DexAnalyzer(object):
                 return "(ref)", pos
             elif vtype == 0x1C:  # array
                 n, pos = self._uleb128(data, pos)
+                n = min(n, max(0, len(data) - pos))
                 for _ in range(n):
-                    _, pos = self._parse_encoded_value(data, pos, strings)
+                    if pos >= len(data):
+                        break
+                    _, pos = self._parse_encoded_value(
+                        data, pos, strings, depth + 1
+                    )
                 return "[...]", pos
             elif vtype == 0x1D:  # annotation
                 _, pos = self._uleb128(data, pos)
                 n, pos = self._uleb128(data, pos)
+                n = min(n, max(0, len(data) - pos))
                 for _ in range(n):
+                    if pos >= len(data):
+                        break
                     _, pos = self._uleb128(data, pos)
-                    _, pos = self._parse_encoded_value(data, pos, strings)
+                    _, pos = self._parse_encoded_value(
+                        data, pos, strings, depth + 1
+                    )
                 return "@...", pos
             else:
                 pos += nbytes
@@ -196811,7 +197063,8 @@ class DexAnalyzer(object):
         self, data, hdr, strings, types, protos, fields_list, methods_list
     ):
         classes = []
-        cd_off, cd_sz = hdr["cd_off"], hdr["cd_sz"]
+        cd_off = hdr["cd_off"]
+        cd_sz = self._clamp_table_size(len(data), cd_off, hdr["cd_sz"], 32)
         for i in range(cd_sz):
             try:
                 base = cd_off + i * 32
@@ -196843,6 +197096,9 @@ class DexAnalyzer(object):
                         n_ifaces = struct.unpack_from(
                             "<I", data, interfaces_off
                         )[0]
+                        n_ifaces = self._clamp_table_size(
+                            len(data), interfaces_off + 4, n_ifaces, 2
+                        )
                         for j in range(n_ifaces):
                             iface_idx = struct.unpack_from(
                                 "<H", data, interfaces_off + 4 + j * 2
@@ -196870,6 +197126,10 @@ class DexAnalyzer(object):
                     n_if, pos = self._uleb128(data, pos)
                     n_dm, pos = self._uleb128(data, pos)
                     n_vm, pos = self._uleb128(data, pos)
+                    n_sf = self._clamp_table_size(len(data), pos, n_sf, 2)
+                    n_if = self._clamp_table_size(len(data), pos, n_if, 2)
+                    n_dm = self._clamp_table_size(len(data), pos, n_dm, 3)
+                    n_vm = self._clamp_table_size(len(data), pos, n_vm, 3)
 
                     field_idx = 0
                     sf_indices = []
@@ -196973,6 +197233,7 @@ class DexAnalyzer(object):
             return map_list
         try:
             n = struct.unpack_from("<I", data, map_off)[0]
+            n = self._clamp_table_size(len(data), map_off + 4, n, 12)
             for i in range(n):
                 base = map_off + 4 + i * 12
                 mtype = struct.unpack_from("<H", data, base)[0]
@@ -199771,13 +200032,18 @@ class ElfAnalyzer(object):
 
         # check modified time #
         try:
-            otime = os.stat(path).st_ctime
-            ctime = os.stat(cpath).st_ctime
+            ostat = os.stat(path)
+            cstat = os.stat(cpath)
 
-            if otime > ctime:
+            if (
+                ostat.st_ctime > cstat.st_ctime
+                or ostat.st_mtime > cstat.st_mtime
+            ):
                 SysMgr.printWarn(
                     "'%s' is more recent than the cache '%s'" % (path, cpath)
                 )
+                if not virt and "FORCEELFCACHE" not in SysMgr.environList:
+                    return None
         except SystemExit:
             sys.exit(0)
         except:
@@ -224882,16 +225148,28 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                 xv.set_edgecolor("yellow")
                 xv.set_alpha(0.5)
 
-                pval = xv.get_paths()[0].vertices[:, 0]
-                start = pval.min()
-                end = pval.max()
-                itemCnt = len(statList[xi])
-                inc = (end - start) / itemCnt
-
                 if not doScatter:
                     continue
 
-                xtickRange = UtilMgr.getRange(start, end, inc)
+                itemCnt = len(statList[xi])
+                if itemCnt <= 0:
+                    continue
+
+                pval = xv.get_paths()[0].vertices[:, 0]
+                start = pval.min()
+                end = pval.max()
+                inc = (end - start) / float(itemCnt)
+
+                if inc > 0:
+                    try:
+                        xtickRange = UtilMgr.getRange(start, end, inc)
+                    except ValueError:
+                        xtickRange = [start] * itemCnt
+                else:
+                    xtickRange = [start] * itemCnt
+
+                if len(xtickRange) < itemCnt:
+                    xtickRange.extend([end] * (itemCnt - len(xtickRange)))
 
                 # apply jitter #
                 xtickRange = [
