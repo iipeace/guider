@@ -133260,6 +133260,7 @@ class BpfMgr(object):
         import os
 
         tid_set = set()
+        has_filter = False
 
         def add_tgid_threads(tgid):
             threads = SysMgr.getThreadList(tgid)
@@ -133267,6 +133268,7 @@ class BpfMgr(object):
                 tid_set.update(threads)
 
         for v in SysMgr.environList.get("TIDFILTER", []):
+            has_filter = True
             try:
                 tid_set.add(int(v))
             except (ValueError, TypeError):
@@ -133275,6 +133277,7 @@ class BpfMgr(object):
                 )
 
         for v in SysMgr.environList.get("PIDFILTER", []):
+            has_filter = True
             try:
                 add_tgid_threads(int(v))
             except (ValueError, TypeError):
@@ -133284,6 +133287,8 @@ class BpfMgr(object):
 
         if "PROCCOMMFILTER" in SysMgr.environList:
             _pats = BpfMgr._collectPats("PROCCOMMFILTER")
+            if _pats:
+                has_filter = True
             for _p in _pats:
                 BpfMgr._checkProcCommPattern(_p)
 
@@ -133304,17 +133309,56 @@ class BpfMgr(object):
                     for tgid in BpfMgr._findTgidsByComm(_p):
                         add_tgid_threads(tgid)
 
-        for g in SysMgr.filterGroup or []:
-            g = str(g).strip()
-            if not g:
-                continue
-            try:
-                add_tgid_threads(int(g))
-            except ValueError:
-                for tgid in BpfMgr._findTgidsByComm(g):
-                    add_tgid_threads(tgid)
+        fg_items = [
+            str(g).strip() for g in (SysMgr.filterGroup or []) if str(g).strip()
+        ]
+        if fg_items:
+            has_filter = True
+            fg_has_neg = any(
+                g[:1] in ("^", "!") or g[:2] == "\\!" for g in fg_items
+            )
+            if fg_has_neg:
+                pos_pids, neg_pids = set(), set()
+                pos_pats, neg_pats = [], []
+                for g in fg_items:
+                    neg = False
+                    if g[:2] == "\\!":
+                        neg = True
+                        g = g[2:]
+                    elif g[:1] in ("^", "!"):
+                        neg = True
+                        g = g[1:]
+                    if not g:
+                        continue
+                    try:
+                        pid_val = int(g)
+                        (neg_pids if neg else pos_pids).add(pid_val)
+                    except ValueError:
+                        (neg_pats if neg else pos_pats).append(g)
 
-        if not tid_set:
+                for tgid in BpfMgr._findTgidsByComm("*"):
+                    if tgid in neg_pids:
+                        continue
+                    comm = SysMgr.getComm(tgid, default="")
+                    if neg_pats and comm and UtilMgr.isValidStr(comm, neg_pats):
+                        continue
+                    if pos_pids or pos_pats:
+                        if tgid not in pos_pids and not (
+                            pos_pats
+                            and comm
+                            and UtilMgr.isValidStr(comm, pos_pats)
+                        ):
+                            continue
+                    add_tgid_threads(tgid)
+            else:
+                for g in fg_items:
+                    try:
+                        add_tgid_threads(int(g))
+                    except ValueError:
+                        for tgid in BpfMgr._findTgidsByComm(g):
+                            add_tgid_threads(tgid)
+
+        if not has_filter:
             return -1
 
         # size to the actual filter set (a negated PROCCOMMFILTER can pull
@@ -204630,10 +204674,10 @@ Section header string table index: %d
                 elif encoding == ENC_FLAGS["DW_EH_PE_datarel"]:
                     addr += shaddr
                 else:
-                    SysMgr.printErr(
+                    SysMgr.printWarn(
                         "failed to recognize modifier %x" % encoding
                     )
-                    sys.exit(-1)
+                    raise ValueError("unknown modifier 0x%x" % encoding)
                 return addr
 
             def _decodeData(encFormat, fd):
@@ -204662,10 +204706,10 @@ Section header string table index: %d
                 elif encFormat == "DW_EH_PE_udata2":
                     val = struct.unpack("H", fd.read(2))[0]
                 else:
-                    SysMgr.printErr(
+                    SysMgr.printWarn(
                         "failed to recognize basic encoding %s" % encFormat
                     )
-                    sys.exit(-1)
+                    raise ValueError("unknown basic encoding %s" % encFormat)
 
                 return val
 
@@ -204697,6 +204741,9 @@ Section header string table index: %d
                     elif char == "R":
                         augdict["fdeEncoding"] = data
                         augpos += 1
+                    elif char in ("B", "G"):
+                        # AArch64 PAC ('B') and MTE ('G') take 0 bytes in augdata #
+                        pass
                     elif char == "S":
                         augpos += 1
                     elif char == "P":
@@ -204759,22 +204806,22 @@ Section header string table index: %d
                             func = struct.unpack("H", data)[0]
                             augpos += 2
                         else:
-                            SysMgr.printErr(
+                            SysMgr.printWarn(
                                 "failed to recognize encoding format %x"
                                 % basicEnc
                             )
-                            sys.exit(-1)
+                            break
 
                         augdict["personality"]["func"] = func
-                    elif char == "e" and string[idx + 1] == "h":
+                    elif char == "e" and idx + 1 < len(string) and string[idx + 1] == "h":
                         pass
-                    elif char == "h" and string[idx - 1] == "e":
+                    elif char == "h" and idx > 0 and string[idx - 1] == "e":
                         augpos += 1
                     else:
-                        SysMgr.printErr(
+                        SysMgr.printWarn(
                             'failed to recognize augmentation "%s"' % char
                         )
-                        sys.exit(-1)
+                        break
 
                 adstr = UtilMgr.convStr2Bytes(augdata)
 
@@ -205536,6 +205583,7 @@ Section header string table index: %d
                         SysMgr.printWarn(
                             "failed to get CIE info for FDE", reason=True
                         )
+                        fd.seek(startPos + size)
                         continue
 
                     if frameSectName == "eh_frame":
@@ -205544,11 +205592,12 @@ Section header string table index: %d
                         augdatastr = None
 
                         if "fdeEncoding" not in augdict:
-                            SysMgr.printErr(
+                            SysMgr.printWarn(
                                 "failed to find FDE encoding data from CIE %x"
                                 % cie["id"]
                             )
-                            sys.exit(-1)
+                            fd.seek(startPos + size)
+                            continue
                     else:
                         augstr = ""
                         augdict = {}
@@ -205560,6 +205609,7 @@ Section header string table index: %d
                         encoding = cie["augdict"]["fdeEncoding"]
                         basicEnc, encMod, encFormat = _getEncType(encoding)
                         if basicEnc is None:
+                            fd.seek(startPos + size)
                             continue
                     else:
                         encoding = ""
@@ -205567,12 +205617,18 @@ Section header string table index: %d
                         encMod = ENC_FLAGS["DW_EH_PE_absptr"]
                         encFormat = "DW_EH_PE_absptr"
 
-                    initLoc = _decodeData(encFormat, fd)
+                    try:
+                        initLoc = _decodeData(encFormat, fd)
 
-                    initLoc = _decodeAddr(initLoc, sh_addr, curOffset, encMod)
+                        initLoc = _decodeAddr(
+                            initLoc, sh_addr, curOffset, encMod
+                        )
 
-                    # Range Length #
-                    lenSize = _decodeData(encFormat, fd)
+                        # Range Length #
+                        lenSize = _decodeData(encFormat, fd)
+                    except ValueError:
+                        fd.seek(startPos + size)
+                        continue
 
                     # Augmentation Size #
                     if "z" in augstr:
@@ -205767,11 +205823,13 @@ Section header string table index: %d
             tableEnc = struct.unpack("B", fd.read(1))[0]
             basicEnc, tEncMod, tEncFormat = _getEncType(tableEnc)
 
-            # eh_frame_ptr #
-            ehframePtr = _decodeData(efpEncFormat, fd) + sh_offset + 4
-
-            # fde_count #
-            fdeCnt = _decodeData(fcEncFormat, fd) if isTarget else 0
+            # eh_frame_ptr & fde_count #
+            try:
+                ehframePtr = _decodeData(efpEncFormat, fd) + sh_offset + 4
+                fdeCnt = _decodeData(fcEncFormat, fd) if isTarget else 0
+            except ValueError:
+                ehframePtr = 0
+                fdeCnt = 0
 
             if printable:
                 printer(
@@ -205792,13 +205850,15 @@ Section header string table index: %d
             for idx in xrange(fdeCnt):
                 curPos = fd.tell() - sh_offset
 
-                # address for the function #
-                initLoc = _decodeData(tEncFormat, fd)
-                initLoc = _decodeAddr(initLoc, sh_addr, curPos, tEncMod)
+                # address for the function & FDE #
+                try:
+                    initLoc = _decodeData(tEncFormat, fd)
+                    initLoc = _decodeAddr(initLoc, sh_addr, curPos, tEncMod)
 
-                # address for the FDE #
-                addr = _decodeData(tEncFormat, fd)
-                addr = _decodeAddr(addr, sh_addr, curPos, tEncMod)
+                    addr = _decodeData(tEncFormat, fd)
+                    addr = _decodeAddr(addr, sh_addr, curPos, tEncMod)
+                except ValueError:
+                    break
 
                 sym = self.addrTable.get(initLoc, "")
                 if not sym:
@@ -206434,8 +206494,8 @@ Section header string table index: %d
                 sig = "I" if addrSize == 4 else "Q"
                 value = unpack(sig, table[pos : pos + addrSize])
                 pos += addrSize
-            # strx/addrx/udata/ref_udata/loclistx/rnglistx #
-            elif form in (0x1A, 0x1B, 0x0F, 0x15, 0x22, 0x23):
+            # strx/addrx/udata/ref_udata/loclistx/rnglistx/GNU_*_index #
+            elif form in (0x1A, 0x1B, 0x0F, 0x15, 0x22, 0x23, 0x1F01, 0x1F02):
                 value, nsize = decULEB(table, pos)
                 pos += nsize
             # indirect: real form is encoded inline as a ULEB128,
@@ -206464,12 +206524,12 @@ Section header string table index: %d
             elif form == 0x2B:
                 value = unpack("I", table[pos : pos + 3] + b"\x00")
                 pos += 3
-            # addrx4/data4/strx4/ref/ref4 #
-            elif form in (0x2C, 0x06, 0x28, 0x02, 0x13):
+            # addrx4/data4/strx4/ref/ref4/ref_sup4 #
+            elif form in (0x2C, 0x06, 0x28, 0x02, 0x13, 0x1C):
                 value = unpack("I", table[pos : pos + 4])
                 pos += 4
-            # data8/ref8/ref_sig8 #
-            elif form in (0x07, 0x14, 0x20):
+            # data8/ref8/ref_sig8/ref_sup8 #
+            elif form in (0x07, 0x14, 0x20, 0x24):
                 value = unpack("Q", table[pos : pos + 8])
                 pos += 8
             # block/block1/block2/block4 #
@@ -206590,7 +206650,7 @@ Section header string table index: %d
                 value = table[pos : pos + 16]
                 pos += 16
             else:
-                SysMgr.printErr(
+                SysMgr.printWarn(
                     "not implemented %s(0x%x) decoder"
                     % (
                         (
@@ -206601,7 +206661,7 @@ Section header string table index: %d
                         form,
                     ),
                 )
-                sys.exit(-1)
+                raise ValueError("unsupported DWARF form 0x%x" % form)
 
             return value, pos, addStr, opcode, opval
 
@@ -207362,19 +207422,24 @@ Section header string table index: %d
                     dircnt, nsize = decULEB(table, pos)
                     pos += nsize
 
-                    for i in xrange(dircnt):
-                        dirdata = []
-                        for d in dirFormat:
-                            value, pos, addStr, opcode, opval = _decodeForm(
-                                table,
-                                pos,
-                                ElfAnalyzer.DW_FORM[d[1]],
-                                addrSize,
-                                dwarfFormat,
-                                refTable=refTable,
-                            )
-                            dirdata.append(value)
-                        dirs.append(dirdata[0])
+                    try:
+                        for i in xrange(dircnt):
+                            dirdata = []
+                            for d in dirFormat:
+                                value, pos, addStr, opcode, opval = (
+                                    _decodeForm(
+                                        table,
+                                        pos,
+                                        ElfAnalyzer.DW_FORM[d[1]],
+                                        addrSize,
+                                        dwarfFormat,
+                                        refTable=refTable,
+                                    )
+                                )
+                                dirdata.append(value)
+                            dirs.append(dirdata[0])
+                    except ValueError:
+                        continue
 
                     # file name entry format #
                     defcnt = unpack("B", table[pos : pos + 1])
@@ -207411,19 +207476,24 @@ Section header string table index: %d
                     filecnt, nsize = decULEB(table, pos)
                     pos += nsize
 
-                    for i in xrange(filecnt):
-                        fdata = []
-                        for d in filenameFormat:
-                            value, pos, addStr, opcode, opval = _decodeForm(
-                                table,
-                                pos,
-                                ElfAnalyzer.DW_FORM[d[1]],
-                                addrSize,
-                                dwarfFormat,
-                                refTable=refTable,
-                            )
-                            fdata.append(value)
-                        filenames.append(fdata)
+                    try:
+                        for i in xrange(filecnt):
+                            fdata = []
+                            for d in filenameFormat:
+                                value, pos, addStr, opcode, opval = (
+                                    _decodeForm(
+                                        table,
+                                        pos,
+                                        ElfAnalyzer.DW_FORM[d[1]],
+                                        addrSize,
+                                        dwarfFormat,
+                                        refTable=refTable,
+                                    )
+                                )
+                                fdata.append(value)
+                            filenames.append(fdata)
+                    except ValueError:
+                        continue
                 else:
                     # legacy directories #
                     while 1:
@@ -242437,16 +242507,21 @@ function isAutoNamedPlot(name) {{
                 if self.threadData[val]["lastStatus"] == "S":
                     # apply core off time #
                     coreId = "0[%s]" % idx
-                    if self.threadData[coreId]["lastOff"] > 0:
-                        diff = itime - self.threadData[coreId]["start"]
-                        self.threadData[coreId]["usage"] += diff
-                        self.intData[index][coreId]["totalUsage"] += diff
+                    if (
+                        key == coreId
+                        and self.threadData[coreId]["lastOff"] > 0
+                    ):
+                        diff = itime - float(self.threadData[coreId]["start"])
+                        if diff > 0:
+                            self.threadData[coreId]["usage"] += diff
+                            curIntval["totalUsage"] += diff
                         self.threadData[coreId]["start"] = itime
                     continue
 
-                curIntval["totalUsage"] += itime - float(
-                    self.threadData[val]["start"]
-                )
+                if val == key:
+                    tstart = float(self.threadData[val]["start"])
+                    if tstart > 0 and itime > tstart:
+                        curIntval["totalUsage"] += itime - tstart
 
             # mark life flag #
             if tdata["new"] != " ":
@@ -242518,7 +242593,7 @@ function isAutoNamedPlot(name) {{
 
             # first interval #
             if SysMgr.intervalNow == intervalEnable:
-                curIntval["cpuUsage"] = float(tdata["usage"])
+                curIntval["cpuUsage"] = curIntval["totalUsage"]
                 curIntval["preempted"] = float(tdata["cpuWait"])
                 curIntval["coreSchedCnt"] = float(tdata["coreSchedCnt"])
                 curIntval["brUsage"] = long(tdata["reqRdBlock"])
@@ -259376,6 +259451,26 @@ function isAutoNamedPlot(name) {{
                     )
         # PAUSE #
         elif ocmd in ("PAUSE", "SLEEP"):
+            # get and validate duration before mutating monitoring flags #
+            duration = UtilMgr.lstrip(cmd, "PAUSE:")
+            duration = UtilMgr.lstrip(duration, "SLEEP:")
+            untimed = False
+            if ocmd == cmd or not duration:
+                untimed = True
+                duration = -1
+            else:
+                try:
+                    duration = long(duration)
+                    if duration < 0:
+                        raise ValueError("negative duration")
+                except:
+                    SysMgr.printErr("wrong duration " + ctxstr)
+                    return None
+
+            if not untimed and duration == 0:
+                SysMgr.printInfo("wake up from sleep mode " + ctxstr)
+                return True
+
             if ocmd == "PAUSE":
                 SysMgr.clearPrint()
                 SysMgr.clearProcBuffer()
@@ -259393,30 +259488,21 @@ function isAutoNamedPlot(name) {{
                 # wait for RESTART event #
                 SysMgr.waitEnable = True
 
-            # get duration #
-            duration = UtilMgr.lstrip(cmd, "PAUSE:")
-            duration = UtilMgr.lstrip(duration, "SLEEP:")
-            if ocmd == cmd or not duration:
-                duration = -1
+            if untimed:
                 SysMgr.printInfo("entered sleep mode " + ctxstr)
             else:
-                try:
-                    duration = long(duration)
-                    SysMgr.printInfo(
-                        "start waiting for %s seconds %s"
-                        % (UtilMgr.convNum(duration), ctxstr)
-                    )
-                except:
-                    SysMgr.printErr("wrong duration " + ctxstr)
-                    return None
+                SysMgr.printInfo(
+                    "start waiting for %s seconds %s"
+                    % (UtilMgr.convNum(duration), ctxstr)
+                )
 
             while 1:
                 time.sleep(1)
 
                 # check duration #
-                if duration >= 0:
+                if not untimed:
                     duration -= 1
-                    if duration == 0:
+                    if duration <= 0:
                         SysMgr.printInfo("wake up from sleep mode " + ctxstr)
                         """ a timed PAUSE must actually resume monitoring once its duration elapses - nothing else ever
                         reset these flags, so even a finite "PAUSE:N" previously left the entire threshold/ASKRUN
