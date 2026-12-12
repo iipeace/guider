@@ -8613,10 +8613,18 @@ class UtilMgr(object):
         try:
             timeObj = datetime.datetime.strptime(timestr, timefmt)
             if isSec:
-                # seconds from UTC 1970-01-01 00:00:00 #
-                return (
-                    timeObj - datetime.datetime.fromtimestamp(0)
-                ).total_seconds()
+                if timeObj.tzinfo is None and timefmt.endswith("Z"):
+                    # UTC timestamp: seconds from UTC 1970-01-01 00:00:00 #
+                    return (
+                        timeObj - datetime.datetime(1970, 1, 1)
+                    ).total_seconds()
+                elif hasattr(timeObj, "timestamp"):
+                    return timeObj.timestamp()
+                else:
+                    return (
+                        time.mktime(timeObj.timetuple())
+                        + timeObj.microsecond / 1000000.0
+                    )
             else:
                 return timeObj
         except SystemExit:
@@ -13623,6 +13631,7 @@ class NetworkMgr(object):
         self.ip = None
         self.port = None
         self.path = None
+        self.boundPath = None
         self.socket = None
         self.request = None
         self.status = None
@@ -13756,6 +13765,7 @@ class NetworkMgr(object):
                             while 1:
                                 try:
                                     self.socket.bind(self.path)
+                                    self.boundPath = self.path
                                     break
                                 except SystemExit:
                                     sys.exit(0)
@@ -13767,6 +13777,7 @@ class NetworkMgr(object):
                                     time.sleep(1)
                         else:
                             self.socket.bind(self.path)
+                            self.boundPath = self.path
 
                         # change permission #
                         try:
@@ -13824,6 +13835,7 @@ class NetworkMgr(object):
                 except:
                     if uds:
                         self.socket.bind(self.path)
+                        self.boundPath = self.path
                     else:
                         self.socket.bind((self.ip, self.port))
 
@@ -13835,6 +13847,7 @@ class NetworkMgr(object):
                     if os.path.exists(myPath):
                         os.remove(myPath)
                     self.socket.bind(myPath)
+                    self.boundPath = myPath
 
             if not blocking:
                 self.socket.setblocking(0)
@@ -14044,23 +14057,26 @@ class NetworkMgr(object):
                 sys.exit(-1)
 
             # accept #
-            try:
-                sock, addr = connMan.accept()
-            except SystemExit:
-                sys.exit(0)
-            except IOError as err:
-                if err.errno != errno.EINTR:
+            while 1:
+                try:
+                    sock, addr = connMan.accept()
+                    break
+                except SystemExit:
+                    sys.exit(0)
+                except IOError as err:
+                    if err.errno == errno.EINTR:
+                        continue
                     SysMgr.printWarn(
                         "failed to accept the connection request", reason=True
                     )
                     return
-            except SysMgr.getPkg("socket").timeout:
-                return
-            except:
-                SysMgr.printWarn(
-                    "failed to accept the connection request", reason=True
-                )
-                return
+                except SysMgr.getPkg("socket").timeout:
+                    return
+                except:
+                    SysMgr.printWarn(
+                        "failed to accept the connection request", reason=True
+                    )
+                    return
 
             addrStr = "%s:%s" % (addr[0], addr[1])
             SysMgr.printInfo("connected to the new client (%s)" % (addrStr))
@@ -14166,19 +14182,24 @@ class NetworkMgr(object):
                 elif not size:
                     continue
 
+                if "\x00" in name:
+                    raise Exception("invalid filename '%s'" % name)
+                fname = os.path.basename(name.replace("\\", "/"))
+                if not fname or fname in (".", ".."):
+                    raise Exception("invalid filename '%s'" % name)
+
                 # send ACK for file info #
                 totalSize = long(size)
                 sock.send("ACK".encode())
                 break
 
-            fname = os.path.basename(name)
             if des:
                 if os.path.isdir(des):
                     target = os.path.join(des, fname)
                 else:
                     target = des
             else:
-                target = name
+                target = fname
 
             dirPos = target.rfind("/")
             if dirPos >= 0:
@@ -15463,14 +15484,12 @@ class NetworkMgr(object):
 
     def __del__(self):
         try:
-            if not self.path or self.pid != SysMgr.pid:
+            boundPath = getattr(self, "boundPath", None)
+            if not boundPath or self.pid != SysMgr.pid:
                 raise Exception()
 
-            cliUdsSock = self.path + "." + str(SysMgr.pid)
-            if os.path.exists(cliUdsSock):
-                os.remove(cliUdsSock)
-            else:
-                os.remove(self.path)
+            if os.path.exists(boundPath):
+                os.remove(boundPath)
         except SystemExit:
             sys.exit(0)
         except:
@@ -15709,7 +15728,9 @@ class Timeline(object):
             config.FONT_SIZE = data.get("font_size", 3)
             config.TICKS = data.get("time_ticks", 5)
             config.TIME_AXIS_HEIGHT = data.get("time_axis_height", 5)
-            config.PALETTE = config._conv_palette(data.get("palette", []))
+            palette = data.get("palette")
+            if palette:
+                config.PALETTE = config._conv_palette(palette)
             config.TIMEUNIT = data.get("time_unit")
             config.TIMEFACTOR = data.get("time_factor", 1)
             if config.LABEL_SIZE_MIN == 0:
@@ -16035,7 +16056,10 @@ class Timeline(object):
         start = float(start) / self.time_factor
 
         for idx, segment in enumerate(
-            sorted(self.segments, key=lambda e: (e.time_start, len(e.state)))
+            sorted(
+                self.segments,
+                key=lambda e: (e.time_start, len(e.state) if e.state else 0),
+            )
         ):
             UtilMgr.printProgress(idx, len(self.segments))
             self._draw_segment(segment, dwg, start)
@@ -21621,7 +21645,10 @@ class FunctionAnalyzer(object):
         if not SysMgr.userEnable:
             return None
 
-        if "ADDR2LINE" not in SysMgr.environList:
+        if (
+            "ADDR2LINE" not in SysMgr.environList
+            and "LLVMSYMBOLIZER" not in SysMgr.environList
+        ):
             try:
                 symbolList = []
                 binObj = ElfAnalyzer.getObject(binPath)
@@ -21657,7 +21684,7 @@ class FunctionAnalyzer(object):
                 "use '%s' as the addr2line path" % ", ".join(addr2linePath)
             )
         else:
-            for path in SysMgr.environList["ADDR2LINE"]:
+            for path in SysMgr.environList.get("ADDR2LINE", []):
                 if not os.path.isfile(path):
                     SysMgr.printErr(
                         "failed to find %s to use addr2line" % path
@@ -21674,7 +21701,7 @@ class FunctionAnalyzer(object):
                     toolEntries.append((p, "llvm"))
                 else:
                     SysMgr.printWarn("llvm-symbolizer not found at %s" % p)
-        for p in SysMgr.environList["ADDR2LINE"]:
+        for p in SysMgr.environList.get("ADDR2LINE", []):
             # auto-detect if this is actually llvm-symbolizer #
             basename = os.path.basename(p)
             if "llvm-symbolizer" in basename:
@@ -21684,12 +21711,14 @@ class FunctionAnalyzer(object):
 
         for path, toolType in toolEntries:
             if toolType == "llvm":
-                # llvm-symbolizer: --output-style=GNU for addr2line-compatible output #
+                # llvm-symbolizer: --output-style=GNU --no-inlines -a for 3-line addr2line-compatible output #
                 args = [
                     path,
                     "--output-style=GNU",
+                    "--no-inlines",
                     "-C",
                     "-f",
+                    "-a",
                     "-e",
                     binPath,
                 ]
@@ -48795,8 +48824,9 @@ class AndroidMgr(object):
         # continuous (duration_ms: 0) session instead -- treating it as
         # javaTarget here would hang forever waiting for a perfetto
         # process that never exits on its own and never gets SIGINT'd #
+        isJavaDump = "JAVADUMP" in SysMgr.environList
         javaTarget = (
-            "JAVADUMP" in SysMgr.environList
+            isJavaDump
             and "JAVADUMPINTERVAL" not in SysMgr.environList
         )
 
@@ -50276,7 +50306,7 @@ trigger_config {
             if "COMPRESS" in SysMgr.environList:
                 config += "\ncompression_type: ZSTD\n"
 
-            statusDict["javadump"] = javaTarget
+            statusDict["javadump"] = isJavaDump
 
             if not heapProf:
                 SysMgr.printErr("no command option")
@@ -50512,7 +50542,7 @@ trigger_config {
                     if (
                         term
                         or "HEAPPROF" not in SysMgr.environList
-                        or javaTarget
+                        or isJavaDump
                     )
                     else SysMgr.getTids("heapprofd", False, True)
                 )
@@ -50742,7 +50772,7 @@ trigger_config {
         if any(k in SysMgr.environList for k in ("SQL", "METRIC", "QUERY")):
             AndroidMgr._runTraceProcessor(outPath, statusDict)
 
-        if javaTarget:
+        if isJavaDump:
             AndroidMgr.convJavaHeapDump(fpath, ret, statusDict)
         else:
             AndroidMgr.convPerfettoSample(fpath, ret, statusDict, sysResStr)
@@ -53056,8 +53086,9 @@ trigger_config {
 
     @staticmethod
     def _parseProtoHeapGraph(data):
-        """Parse binary HeapGraph proto → (type_names, types, class_names, type_kinds, stats, roots, pid).
-        HeapGraph fields: 1=pid, 2=objects, 3=types(old), 4=roots, 5=class_names(old), 9=types(new).
+        """Parse binary HeapGraph proto → (type_names, types, class_names, type_kinds, stats, roots, pid, continued).
+        HeapGraph fields: 1=pid, 2=objects, 3=types(old), 4=field_names, 5=continued(varint)/class_names(old LEN),
+                          6=index(varint), 7=roots, 9=types(new).
         HeapGraphType new: f1=id, f2=location_id(NOT Kind enum), f3=class_name(LEN).
         HeapGraphType old: f1=id, f2=ciid, f3=kind(varint), f5=class_name(LEN).
         Kind enum (old format only): 0=I,1=I,2=I,3=S,4=A,5=I.
@@ -53095,6 +53126,7 @@ trigger_config {
         stats = {}
         roots = {}
         pid = 0
+        continued = False
         _pkv = AndroidMgr._parseProtoPackedVarints
         _pi = UtilMgr._protoIter
         for fnum, wt, val in _pi(data):
@@ -53168,7 +53200,7 @@ trigger_config {
                                 class_names[ciid] = cname
                         elif ciid:
                             types[tid] = ciid
-                elif fnum == 4 and wt == 2:  # HeapGraphRoot (repeated)
+                elif fnum == 7 and wt == 2:  # HeapGraphRoot (repeated)
                     oids = []
                     root_type = -1
                     for fn2, wt2, v2 in _pi(val):
@@ -53191,6 +53223,8 @@ trigger_config {
                         roots["ROOT_UNKNOWN"] = roots.get(
                             "ROOT_UNKNOWN", 0
                         ) + len(oids)
+                elif fnum == 5 and wt == 0:  # continued (bool)
+                    continued = bool(val)
                 elif fnum == 5 and wt == 2:  # class_names (old InternedString)
                     iid = 0
                     s = ""
@@ -53203,7 +53237,16 @@ trigger_config {
                         class_names[iid] = s
             except Exception:
                 continue
-        return type_names, types, class_names, type_kinds, stats, roots, pid
+        return (
+            type_names,
+            types,
+            class_names,
+            type_kinds,
+            stats,
+            roots,
+            pid,
+            continued,
+        )
 
     @staticmethod
     def _parseProtoInternedData(data, state):
@@ -53299,49 +53342,67 @@ trigger_config {
 
     @staticmethod
     def _parseProtoProfilePacket(data, profile_data):
-        """Parse binary ProfilePacket proto, merging into profile_data.
-        Fields: 5=process_dumps (pid=1, samples=2: {cid=1,alloc=2,freed=3,acnt=5,fcnt=6}).
+        """Parse binary ProfilePacket proto, tracking per-PID dump boundaries.
+        Fields: 5=process_dumps (pid=1, samples=2: {cid=1,alloc=2,freed=3,acnt=5,fcnt=6}),
+                6=continued (bool), 7=index (uint64).
         """
         _pi = UtilMgr._protoIter
+        continued = False
+        raw_dumps = []
         for fnum, wt, val in _pi(data):
+            if fnum == 5 and wt == 2:  # process_dumps
+                raw_dumps.append(val)
+            elif fnum == 6 and wt == 0:  # continued
+                continued = bool(val)
+
+        cur_dumps = profile_data.setdefault("_heapprof_cur", {})
+        latest_dumps = profile_data.setdefault("_heapprof_latest", {})
+
+        for val in raw_dumps:
             try:
-                if fnum == 5 and wt == 2:  # process_dumps
-                    pkt_pid = 0
-                    for fn2, wt2, v2 in _pi(val):
-                        if fn2 == 1 and wt2 == 0:
-                            pkt_pid = v2
-                        elif fn2 == 2 and wt2 == 2:  # samples: HeapSample
-                            cid = alloc = freed = acnt = fcnt = 0
-                            for fn3, wt3, v3 in _pi(v2):
-                                if fn3 == 1 and wt3 == 0:
-                                    cid = v3
-                                elif fn3 == 2 and wt3 == 0:
-                                    alloc = v3
-                                elif fn3 == 3 and wt3 == 0:
-                                    freed = v3
-                                elif fn3 == 5 and wt3 == 0:
-                                    acnt = v3
-                                elif fn3 == 6 and wt3 == 0:
-                                    fcnt = v3
-                            if cid:
-                                stk = profile_data["stacks"]
-                                if cid in stk:
-                                    s = stk[cid]
-                                    s["self_allocated"] += alloc
-                                    s["self_freed"] += freed
-                                    s["alloc_count"] += acnt
-                                    s["free_count"] += fcnt
-                                else:
-                                    stk[cid] = {
-                                        "self_allocated": alloc,
-                                        "self_freed": freed,
-                                        "alloc_count": acnt,
-                                        "free_count": fcnt,
-                                    }
-                    if pkt_pid:
-                        profile_data["pids"].add(pkt_pid)
+                pkt_pid = 0
+                samples = []
+                for fn2, wt2, v2 in _pi(val):
+                    if fn2 == 1 and wt2 == 0:
+                        pkt_pid = v2
+                    elif fn2 == 2 and wt2 == 2:  # samples: HeapSample
+                        cid = alloc = freed = acnt = fcnt = 0
+                        for fn3, wt3, v3 in _pi(v2):
+                            if fn3 == 1 and wt3 == 0:
+                                cid = v3
+                            elif fn3 == 2 and wt3 == 0:
+                                alloc = v3
+                            elif fn3 == 3 and wt3 == 0:
+                                freed = v3
+                            elif fn3 == 5 and wt3 == 0:
+                                acnt = v3
+                            elif fn3 == 6 and wt3 == 0:
+                                fcnt = v3
+                        if cid:
+                            samples.append((cid, alloc, freed, acnt, fcnt))
+                if pkt_pid:
+                    profile_data["pids"].add(pkt_pid)
+                p_stk = cur_dumps.setdefault(pkt_pid, {})
+                for cid, alloc, freed, acnt, fcnt in samples:
+                    if cid in p_stk:
+                        s = p_stk[cid]
+                        s["self_allocated"] += alloc
+                        s["self_freed"] += freed
+                        s["alloc_count"] += acnt
+                        s["free_count"] += fcnt
+                    else:
+                        p_stk[cid] = {
+                            "self_allocated": alloc,
+                            "self_freed": freed,
+                            "alloc_count": acnt,
+                            "free_count": fcnt,
+                        }
             except Exception:
                 continue
+
+        if not continued:
+            for _p in list(cur_dumps):
+                latest_dumps[_p] = cur_dumps.pop(_p)
 
     @staticmethod
     def _parseProtoPerfSample(data, profile_data):
@@ -54144,6 +54205,25 @@ trigger_config {
             SysMgr.printErr("failed to parse proto: %s" % e, True)
             return None
 
+        _hp_latest = profile_data.pop("_heapprof_latest", None) or {}
+        _hp_cur = profile_data.pop("_heapprof_cur", None) or {}
+        if _hp_latest or _hp_cur:
+            stk = profile_data["stacks"]
+            _hp_pids = list(_hp_latest.keys()) + [
+                _p for _p in _hp_cur if _p not in _hp_latest
+            ]
+            for _p in _hp_pids:
+                _p_stk = _hp_latest[_p] if _p in _hp_latest else _hp_cur[_p]
+                for _cid, _sv in _p_stk.items():
+                    if _cid in stk:
+                        _s = stk[_cid]
+                        _s["self_allocated"] += _sv["self_allocated"]
+                        _s["self_freed"] += _sv["self_freed"]
+                        _s["alloc_count"] += _sv["alloc_count"]
+                        _s["free_count"] += _sv["free_count"]
+                    else:
+                        stk[_cid] = dict(_sv)
+
         return hgraph_list, profile_data, intern_state
 
     @staticmethod
@@ -54191,21 +54271,43 @@ trigger_config {
             if _result is None:
                 _printErr("failed to parse binary Perfetto file '%s'" % path)
                 return -1
-            for tn, tp, cn, tk, st, ro, p in _result[0]:
+            in_prog = {}
+            latest = {}
+            for item in _result[0]:
+                tn, tp, cn, tk, st, ro, p = item[:7]
+                cont = item[7] if len(item) > 7 else False
                 if p:
                     pid = p
                 type_names.update(tn)
                 types.update(tp)
                 class_names.update(cn)
                 type_kinds.update(tk)
+                p_st, p_ro = in_prog.setdefault(p, ({}, {}))
                 for tid, (cnt, sz) in st.items():
+                    rec = p_st.get(tid)
+                    if rec:
+                        rec[0] += cnt
+                        rec[1] += sz
+                    else:
+                        p_st[tid] = [cnt, sz]
+                for rt, cnt in ro.items():
+                    p_ro[rt] = p_ro.get(rt, 0) + cnt
+                if not cont:
+                    latest[p] = (p_st, p_ro)
+                    in_prog.pop(p, None)
+            all_pids = list(latest.keys()) + [
+                _k for _k in in_prog if _k not in latest
+            ]
+            for _p in all_pids:
+                p_st, p_ro = latest[_p] if _p in latest else in_prog[_p]
+                for tid, (cnt, sz) in p_st.items():
                     rec = stats.get(tid)
                     if rec:
                         rec[0] += cnt
                         rec[1] += sz
                     else:
                         stats[tid] = [cnt, sz]
-                for rt, cnt in ro.items():
+                for rt, cnt in p_ro.items():
                     roots[rt] = roots.get(rt, 0) + cnt
         else:
             scripts = AndroidMgr.getScripts(path, scripts, retfd=True)
@@ -62840,25 +62942,29 @@ Commands:
         if not SysMgr.importPkgItems("ctypes", False):
             return
 
-        class rlimit(Structure):
-            _fields_ = (("rlim_cur", c_ulong), ("rlim_max", c_ulong))
-
         try:
             ret = SysMgr.loadLibcObj()
             if not ret:
                 raise Exception("no library")
 
-            rlim = rlimit()
-            rlim.rlim_cur = c_ulong(slim)
-            rlim.rlim_max = c_ulong(hlim)
+            targetPid = int(pid)
+            hasPrlimit = hasattr(SysMgr.libcObj, "prlimit")
+            hasPrlimit64 = hasattr(SysMgr.libcObj, "prlimit64")
+            fieldType = c_uint64 if (not hasPrlimit and hasPrlimit64) else c_ulong
 
-            if hasattr(SysMgr.libcObj, "prlimit") or hasattr(
-                SysMgr.libcObj, "prlimit64"
-            ):
-                if hasattr(SysMgr.libcObj, "prlimit"):
-                    func = SysMgr.libcObj.prlimit
-                else:
-                    func = SysMgr.libcObj.prlimit64
+            class rlimit(Structure):
+                _fields_ = (("rlim_cur", fieldType), ("rlim_max", fieldType))
+
+            rlim = rlimit()
+            rlim.rlim_cur = fieldType(slim)
+            rlim.rlim_max = fieldType(hlim)
+
+            if hasPrlimit or hasPrlimit64:
+                func = (
+                    SysMgr.libcObj.prlimit
+                    if hasPrlimit
+                    else SysMgr.libcObj.prlimit64
+                )
 
                 func.argtypes = (
                     c_int,
@@ -62871,11 +62977,20 @@ Commands:
                 oldrlim = rlimit()
 
                 ret = func(
-                    c_int(os.getpid()), rindex, byref(rlim), byref(oldrlim)
+                    c_int(targetPid), rindex, byref(rlim), byref(oldrlim)
                 )
                 if ret != 0:
                     raise Exception("error return %s" % ret)
-            elif hasattr(SysMgr.libcObj, "getrlimit"):
+            elif hasattr(SysMgr.libcObj, "setrlimit") and hasattr(
+                SysMgr.libcObj, "getrlimit"
+            ):
+                if targetPid not in (0, os.getpid()):
+                    raise Exception(
+                        "setrlimit cannot modify external pid %s" % targetPid
+                    )
+
+                SysMgr.libcObj.setrlimit.argtypes = (c_int, POINTER(rlimit))
+                SysMgr.libcObj.setrlimit.restype = c_int
                 SysMgr.libcObj.getrlimit.argtypes = (c_int, POINTER(rlimit))
                 SysMgr.libcObj.getrlimit.restype = c_int
 
@@ -62884,6 +62999,8 @@ Commands:
                     raise Exception("error return %s" % ret)
 
                 ret = SysMgr.libcObj.getrlimit(rindex, byref(rlim))
+                if ret != 0:
+                    raise Exception("error return %s" % ret)
             else:
                 raise Exception("no function")
 
@@ -90069,10 +90186,17 @@ Key Value List:
                         except:
                             yield None
 
-                def _remove(d):
+                def _remove(d, baseReal=None, basePrefix=None):
                     flist = UtilMgr.getFileList(
                         [d], sort=True, exceptDir=False
                     )
+                    if baseReal is not None:
+                        safeList = []
+                        for fp in flist:
+                            rp = os.path.realpath(fp)
+                            if rp == baseReal or rp.startswith(basePrefix):
+                                safeList.append(fp)
+                        flist = safeList
                     res = SysMgr.removeFiles(flist)
                     if res:
                         _printInfo("removed '%s'" % ",".join(res))
@@ -90081,38 +90205,49 @@ Key Value List:
 
                 def _download(d):
                     try:
-                        fd = open(d, "rb")
+                        with open(d, "rb") as fd:
+                            for packet in _getPacket(fd):
+                                if not packet:
+                                    break
+                                if connObj:
+                                    connObj.write(packet)
                     except SystemExit:
                         sys.exit(0)
                     except:
                         _printErr("failed to open '%s'" % d, True)
                         sys.exit(-1)
 
-                    for packet in _getPacket(fd):
-                        if not packet:
-                            break
-                        if connObj:
-                            connObj.write(packet)
-
                 for d in cmdOpt:
+                    baseReal = basePrefix = None
                     if "NOLIMITPATH" in SysMgr.environList:
                         pass
                     elif not origOutPath:
                         _printErr("no output path in Guider")
                         sys.exit(-1)
-                    elif d.startswith("/"):
-                        normOutPath = origOutPath.rstrip("/") + "/"
-                        if d != origOutPath and not d.startswith(normOutPath):
+                    else:
+                        baseReal = os.path.realpath(origOutPath)
+                        basePrefix = baseReal.rstrip(os.sep) + os.sep
+                        cand = (
+                            d
+                            if os.path.isabs(d)
+                            else os.path.join(origOutPath, d)
+                        )
+                        candReal = os.path.realpath(cand)
+                        if (
+                            candReal != baseReal
+                            and not candReal.startswith(basePrefix)
+                        ):
                             _printErr("'%s' is not in '%s'" % (d, origOutPath))
                             sys.exit(-1)
-                    elif not os.path.exists(os.path.join(origOutPath, d)):
-                        _printErr("'%s' is not in '%s'" % (d, origOutPath))
-                        sys.exit(-1)
-                    else:
-                        d = os.path.join(origOutPath, d)
+                        if not os.path.isabs(d) and not os.path.exists(
+                            candReal
+                        ):
+                            _printErr("'%s' is not in '%s'" % (d, origOutPath))
+                            sys.exit(-1)
+                        d = candReal
 
                     if mainCmd == "remove":
-                        _remove(d)
+                        _remove(d, baseReal, basePrefix)
                     elif mainCmd == "download":
                         _download(d)
 
@@ -100218,14 +100353,14 @@ Key Value List:
         except:
             SysMgr.printErr("failed to get name list for readahead", True)
 
-        raAllowIndexList = []
-        raDenyIndexList = []
+        raAllowIndexList = set()
+        raDenyIndexList = set()
         if raAllowList or raDenyList:
             for idx, path in enumerate(nameList):
-                if raAllowList and not UtilMgr.isValidStr(path, raAllowList):
-                    raAllowIndexList.append(idx)
-                elif raDenyList and UtilMgr.isValidStr(path, raDenyList):
-                    raDenyIndexList.append(idx)
+                if raAllowList and UtilMgr.isValidStr(path, raAllowList):
+                    raAllowIndexList.add(idx)
+                if raDenyList and UtilMgr.isValidStr(path, raDenyList):
+                    raDenyIndexList.add(idx)
 
         totalSize = 0
         failFileList = {}
@@ -100975,7 +101110,7 @@ Key Value List:
                     myEnv[var[0]] = var[1].rstrip(" |\n")
 
         try:
-            myEnv = deepcopy(os.environ)
+            myEnv = dict(os.environ)
 
             if "CLEARENV" in SysMgr.environList:
                 exceptList = {}
@@ -100985,7 +101120,7 @@ Key Value List:
                     envlist = myEnv
                 # clear specific variables #
                 else:
-                    envlist = SysMgr.environList["CLEARENV"]
+                    envlist = list(SysMgr.environList["CLEARENV"])
 
                     # check exception list #
                     for env in list(envlist):
@@ -101159,7 +101294,9 @@ Key Value List:
         else:
             SysMgr.environList.update(itemDict)
 
-        os.environ.update(SysMgr.getEnvList())
+        newEnv = SysMgr.getEnvList()
+        if newEnv is not None:
+            os.environ.update(newEnv)
 
     @staticmethod
     def parseEnvironVars():
@@ -101174,7 +101311,10 @@ Key Value List:
         else:
             SysMgr.environList = newList
 
-        os.environ = SysMgr.getEnvList()
+        newEnv = SysMgr.getEnvList()
+        if newEnv is not None:
+            os.environ.clear()
+            os.environ.update(newEnv)
 
     @staticmethod
     def initEnvironment():
@@ -101848,6 +101988,28 @@ Key Value List:
         SysMgr.llmEventPending = {}
         SysMgr._nrReportLock = lock()
         SysMgr._llmCostLock = lock()
+
+        # drop per-process/volatile symbol & JIT caches inherited from parent
+        # while keeping disk ELF caches intact for CoW memory sharing
+        if FuncPerfMgr._jit_sym_elfs:
+            FuncPerfMgr._jit_sym_elfs.clear()
+        if FuncPerfMgr._ip_sym_cache:
+            FuncPerfMgr._ip_sym_cache.clear()
+        if FuncPerfMgr._maps_cache:
+            FuncPerfMgr._maps_cache.clear()
+        if FuncPerfMgr._dso_range_cache:
+            FuncPerfMgr._dso_range_cache.clear()
+        if FuncPerfMgr._comm_cache:
+            FuncPerfMgr._comm_cache.clear()
+        FuncPerfMgr._zygote_pid = None
+        if ElfAnalyzer.cachedFiles:
+            for _k in list(ElfAnalyzer.cachedFiles):
+                if ElfAnalyzer.isJITFile(ElfAnalyzer.cachedFiles[_k]):
+                    ElfAnalyzer.cachedFiles.pop(_k, None)
+        if TaskAnalyzer.fileIntData:
+            TaskAnalyzer.fileIntData.clear()
+        if TaskAnalyzer.dirLastData:
+            TaskAnalyzer.dirLastData.clear()
 
     @staticmethod
     def initSharedResource(mute, net=True):
@@ -104766,8 +104928,10 @@ Key Value List:
             else:
                 try:
                     start, end = list(map(long, coreRange))
+                    if start < 0 or start > end:
+                        raise ValueError("invalid CPU range")
                     for idx in range(start, end + 1):
-                        vals[0] = idx
+                        vals[0] = str(idx)
                         targetlist.append(list(vals))
                 except SystemExit:
                     sys.exit(0)
@@ -104788,14 +104952,13 @@ Key Value List:
 
             try:
                 if "avail" in cpulist[core]:
+                    availNums = list(map(long, cpulist[core]["avail"]))
                     avail = list(map(convNum, cpulist[core]["avail"]))
+                    curNum = long(status["cur"].replace(",", ""))
 
-                    idx = (
-                        UtilMgr.bisect_left(
-                            avail, status["cur"].replace(",", "")
-                        )
-                        - 1
-                    )
+                    idx = UtilMgr.bisect_left(availNums, curNum)
+                    if idx >= len(availNums) or availNums[idx] != curNum:
+                        idx -= 1
 
                     if idx >= 0:
                         avail[idx] = convColor("*%s" % avail[idx], "GREEN")
@@ -109843,8 +110006,21 @@ Key Value List:
             return times
 
         def _executeCmd(path):
+            shlex = SysMgr.getPkg("shlex", False)
+            quoteFn = getattr(shlex, "quote", None) if shlex else None
+            if quoteFn is None:
+                pipes = SysMgr.getPkg("pipes", False)
+                quoteFn = getattr(pipes, "quote", None) if pipes else None
+            if quoteFn is None:
+                quoteFn = lambda s: "'" + s.replace("'", "'\"'\"'") + "'"
+            quotedPath = quoteFn(path)
+
             for cmd in SysMgr.customCmd:
-                command = cmd.replace("TARGET", path)
+                command = re.sub(
+                    r'"TARGET"|\'TARGET\'|TARGET',
+                    lambda m: quotedPath,
+                    cmd,
+                )
                 SysMgr.printInfo("execute '%s'" % command)
 
                 try:
@@ -128519,9 +128695,12 @@ class FuncPerfMgr(object):
             SysMgr.printErr("failed to open perf sampling event")
             return False
 
-        # reset comm cache and JIT symbol cache for this recording session
+        # reset comm cache and JIT/symbol caches for this recording session
         FuncPerfMgr._comm_cache.clear()
         FuncPerfMgr._jit_sym_elfs.clear()
+        FuncPerfMgr._ip_sym_cache.clear()
+        FuncPerfMgr._maps_cache.clear()
+        FuncPerfMgr._dso_range_cache.clear()
         FuncPerfMgr._zygote_pid = None
 
         # load Android JIT symbols before recording starts
@@ -129910,7 +130089,7 @@ class FuncPerfMgr(object):
             )
         except Exception:
             pass
-        master_elf.mergeSymTable(force=True, onlyFunc=False)
+        master_elf.mergeSymTable(force=True, onlyFunc=False, removeOrig=False)
         master_elf._jit_sfaddrs = known_sfaddrs
 
     @staticmethod
@@ -129980,6 +130159,13 @@ class FuncPerfMgr(object):
             for elfObj in new_entries:
                 FuncPerfMgr._mergeElfIntoMaster(elfObj, master_elf)
             FuncPerfMgr._finalizeJITMaster(master_elf, known_sfaddrs)
+            if FuncPerfMgr._ip_sym_cache:
+                is_zygote = pid == FuncPerfMgr._zygote_pid
+                for _ck in list(FuncPerfMgr._ip_sym_cache):
+                    if is_zygote or _ck[0] == pid:
+                        _val = FuncPerfMgr._ip_sym_cache.get(_ck)
+                        if _val and _val[0].startswith("0x"):
+                            FuncPerfMgr._ip_sym_cache.pop(_ck, None)
 
     @staticmethod
     def _getZygotePid():
@@ -158604,8 +158790,9 @@ class BpfMgr(object):
         Reads filename via dentry->d_name.name pointer chain and emits
         a payload to perf ring buffer.
 
-        Payload at fp-168 (168 bytes):
-          [u64 pid_tgid][comm[16]][filename[128]][u64 pad(8)]
+        Payload at fp-168 (152 bytes):
+          [u64 pid_tgid][comm[16]][filename[128]]
+        Scratch at fp-16 (8 bytes, not included in emitted payload).
 
         struct file offsets (common 64-bit Linux 4.x-6.x):
           f_path.dentry at +24 (file->f_path.mnt at +16, dentry at +24)
@@ -158629,7 +158816,7 @@ class BpfMgr(object):
         )
         FID = ConfigMgr.BPF_FUNC_ID
 
-        PAYLOAD = 168
+        PAYLOAD = 152
         PT_OFF = -168  # fp-168: pid_tgid (u64)
         COMM_OFF = -160  # fp-160: comm[16]
         FN_OFF = -144  # fp-144: filename[128]
@@ -160447,9 +160634,9 @@ class BpfMgr(object):
             """ matches the target PROCESS's own name (tgid-level /proc/<tgid>/comm), not the calling thread's comm --
             use -g/THREADCOMMFILTER for that. Supports "!"-prefixed negation via the shared BpfMgr._patOk() """
             _proccomm_pats = BpfMgr._collectPats("PROCCOMMFILTER")
-            _proc_comm_cache = (
-                {}
-            )  # {tgid: proc_comm}, only used when _proccomm_pats is set
+            _resolve_proc_comm = BpfMgr.makeCommResolver(
+                lambda t: SysMgr.getComm(t, default="?"), unknown="?"
+            )
 
             lineLen = SysMgr.lineLength
             twoLine = "=" * lineLen
@@ -160498,12 +160685,8 @@ class BpfMgr(object):
                         if not BpfMgr._matchesFilter(tgid, tgid, comm):
                             continue
                         if _proccomm_pats:
-                            if tgid not in _proc_comm_cache:
-                                _proc_comm_cache[tgid] = SysMgr.getComm(
-                                    tgid, default="?"
-                                )
                             if not BpfMgr._patOk(
-                                _proc_comm_cache[tgid], _proccomm_pats
+                                _resolve_proc_comm(tgid), _proccomm_pats
                             ):
                                 continue
 
@@ -161405,7 +161588,9 @@ class BpfMgr(object):
             target would otherwise leak through a negated filter, same bug already fixed for bpfsyscallsnoop/bpflsmopen
             """
             _proccomm_pats = BpfMgr._collectPats("PROCCOMMFILTER")
-            _proc_comm_cache = {}
+            _resolve_proc_comm = BpfMgr.makeCommResolver(
+                lambda t: SysMgr.getComm(t, default=""), unknown=""
+            )
 
             """ BTFILTER / IGNBTFILTER match the call chain of the hit (the kernel stack in the kernel-VA mode, the user
             stack in the user-VA mode), see BpfMgr.makeBtFilter(); an event that does not pass is dropped before it is
@@ -161445,12 +161630,8 @@ class BpfMgr(object):
                         ):
                             continue
                         if _proccomm_pats:
-                            if tgid not in _proc_comm_cache:
-                                _proc_comm_cache[tgid] = SysMgr.getComm(
-                                    tgid, default=""
-                                )
                             if not BpfMgr._patOk(
-                                _proc_comm_cache[tgid], _proccomm_pats
+                                _resolve_proc_comm(tgid), _proccomm_pats
                             ):
                                 continue
                         if _bt_pass is not None:
@@ -176712,121 +176893,120 @@ class DltAnalyzer(object):
         tryCnt = 0
         read1stMsg = False
 
-        while 1:
-            try:
-                ret = dltObj.dlt_message_init(byref(msg), verb)
-                if ret < 0:
-                    SysMgr.printErr(
-                        "failed to initialize the DLT message buffer"
-                    )
-                    sys.exit(-1)
+        ret = dltObj.dlt_message_init(byref(msg), verb)
+        if ret < 0:
+            SysMgr.printErr("failed to initialize the DLT message buffer")
+            sys.exit(-1)
 
+        try:
+            while 1:
                 try:
-                    ret = dlt_receiver_receive(byref(dltReceiver), verbVal)
-                    if ret <= 0:
-                        if quitFlag:
-                            tryCnt += 1
-                            if tryCnt > 5:
-                                sys.exit(0)
+                    try:
+                        ret = dlt_receiver_receive(byref(dltReceiver), verbVal)
+                        if ret <= 0:
+                            if quitFlag:
+                                tryCnt += 1
+                                if tryCnt > 5:
+                                    sys.exit(0)
 
-                        time.sleep(0.1)
-                        continue
-                    else:
-                        tryCnt = 0
+                            time.sleep(0.1)
+                            continue
+                        else:
+                            tryCnt = 0
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        sys.exit(-1)
+
+                    while 1:
+                        ret = dltObj.dlt_message_read(
+                            byref(msg),
+                            cast(dltReceiver.buf, POINTER(c_uint8)),
+                            c_uint(dltReceiver.bytesRcvd),
+                            c_int(0),
+                            c_int(verb),
+                        )
+                        if ret != 0:
+                            """
+                            handle error return
+                            DLT_MESSAGE_ERROR_UNKNOWN (-1)
+                            DLT_MESSAGE_ERROR_SIZE    (-2)
+                            DLT_MESSAGE_ERROR_CONTENT (-3)
+                            """
+
+                            ret = dltObj.dlt_receiver_move_to_begin(
+                                byref(dltReceiver)
+                            )
+                            if ret < 0:
+                                SysMgr.printErr(
+                                    "failed to move the pointer of receiver buffer"
+                                )
+                                sys.exit(-1)
+
+                            break
+
+                        size = (
+                            msg.headersize
+                            + msg.datasize
+                            - sizeof(DltStorageHeader)
+                        )
+                        if msg.found_serialheader:
+                            size += DLT_ID_SIZE
+
+                        if (
+                            dltObj.dlt_receiver_remove(byref(dltReceiver), size)
+                            < 0
+                        ):
+                            SysMgr.printErr("failed to remove data from buffer")
+                            sys.exit(-1)
+
+                        if not read1stMsg:
+                            read1stMsg = True
+                            continue
+                        elif level and DltAnalyzer.getMsgLogLevel(msg) > level:
+                            continue
+
+                        if verb:
+                            dltObj.dlt_message_print_ascii(
+                                byref(msg),
+                                byref(buf),
+                                c_uint32(msg.headersize),
+                                c_int(verb),
+                            )
+
+                        if msg.standardheader.contents.htyp & DLT_HTYP_WEID:
+                            dltObj.dlt_set_storageheader(
+                                msg.storageheader, msg.headerextra.ecu
+                            )
+                        else:
+                            dltObj.dlt_set_storageheader(
+                                msg.storageheader, c_char_p("".encode())
+                            )
+
+                        DltAnalyzer.handleMessage(
+                            dltObj,
+                            msg,
+                            buf,
+                            mode,
+                            verb,
+                            cond=watchcond,
+                            since=since,
+                            until=until,
+                        )
+
+                        if msgLimit:
+                            msgCnt += 1
+                            if msgCnt >= msgLimit:
+                                return
                 except SystemExit:
                     sys.exit(0)
                 except:
-                    sys.exit(-1)
-
-                while 1:
-                    ret = dltObj.dlt_message_read(
-                        byref(msg),
-                        cast(dltReceiver.buf, POINTER(c_uint8)),
-                        c_uint(dltReceiver.bytesRcvd),
-                        c_int(0),
-                        c_int(verb),
+                    SysMgr.printWarn(
+                        "failed to process DLT message", True, reason=True
                     )
-                    if ret != 0:
-                        """
-                        handle error return
-                        DLT_MESSAGE_ERROR_UNKNOWN (-1)
-                        DLT_MESSAGE_ERROR_SIZE    (-2)
-                        DLT_MESSAGE_ERROR_CONTENT (-3)
-                        """
-
-                        ret = dltObj.dlt_receiver_move_to_begin(
-                            byref(dltReceiver)
-                        )
-                        if ret < 0:
-                            SysMgr.printErr(
-                                "failed to move the pointer of receiver buffer"
-                            )
-                            sys.exit(-1)
-
-                        break
-
-                    size = (
-                        msg.headersize
-                        + msg.datasize
-                        - sizeof(DltStorageHeader)
-                    )
-                    if msg.found_serialheader:
-                        size += DLT_ID_SIZE
-
-                    if (
-                        dltObj.dlt_receiver_remove(byref(dltReceiver), size)
-                        < 0
-                    ):
-                        SysMgr.printErr("failed to remove data from buffer")
-                        sys.exit(-1)
-
-                    if not read1stMsg:
-                        read1stMsg = True
-                        continue
-                    elif level and DltAnalyzer.getMsgLogLevel(msg) > level:
-                        continue
-
-                    if verb:
-                        dltObj.dlt_message_print_ascii(
-                            byref(msg),
-                            byref(buf),
-                            c_uint32(msg.headersize),
-                            c_int(verb),
-                        )
-
-                    if msg.standardheader.contents.htyp & DLT_HTYP_WEID:
-                        dltObj.dlt_set_storageheader(
-                            msg.storageheader, msg.headerextra.ecu
-                        )
-                    else:
-                        dltObj.dlt_set_storageheader(
-                            msg.storageheader, c_char_p("".encode())
-                        )
-
-                    DltAnalyzer.handleMessage(
-                        dltObj,
-                        msg,
-                        buf,
-                        mode,
-                        verb,
-                        cond=watchcond,
-                        since=since,
-                        until=until,
-                    )
-
-                    if msgLimit:
-                        msgCnt += 1
-                        if msgCnt >= msgLimit:
-                            return
-            except SystemExit:
-                sys.exit(0)
-            except:
-                SysMgr.printWarn(
-                    "failed to process DLT message", True, reason=True
-                )
-                continue
-
-        dltObj.dlt_message_free(byref(msg), verb)
+                    continue
+        finally:
+            dltObj.dlt_message_free(byref(msg), verb)
 
 
 class Debugger(object):
@@ -181692,10 +181872,7 @@ typedef struct {
         if path in self.pathData[func]:
             self.pathData[func][path] += cnt
         else:
-            self.pathData[func] = {
-                "total": cnt,
-                path: cnt,
-            }
+            self.pathData[func][path] = cnt
 
     def dlopen(self, fname, flags=None):
         if not os.path.exists(fname):
@@ -193777,7 +193954,7 @@ typedef struct {
 
             SysMgr.printPipe(oneLine + suffix)
 
-        if instance.envFlags["PRINTFILE"]:
+        if instance.envFlags["PRINTFILE"] and instance.pathData:
             SysMgr.printPipe(
                 "\n[Access File Summary] [NrFunc: %s] [NrAccess: %s] %s%s"
                 % (
@@ -200944,10 +201121,14 @@ class ElfAnalyzer(object):
 
         self.sortedAddrTable = []
         self.sortedSymTable = []
+        if hasattr(self, "_sym_cache"):
+            self._sym_cache.clear()
 
         self.onlyFunc = onlyFunc
 
-        if "RMSYMTAB" in SysMgr.environList:
+        if "RMSYMTAB" in SysMgr.environList and not getattr(
+            self, "jitFile", False
+        ):
             removeOrig = True
 
         tempSymTable = {}
@@ -201612,19 +201793,26 @@ class ElfAnalyzer(object):
         cursor = [4]
 
         def pop():
+            if cursor[0] >= len(data):
+                raise IndexError("EOF")
             val, nsize = decSLEB(data, cursor[0])
             cursor[0] += nsize
             return val
 
+        MAX_PACKED_RELOCS = 4000000
         relocs = []
         try:
             numRelocs = pop()
+            if numRelocs <= 0 or numRelocs > MAX_PACKED_RELOCS:
+                return []
             offset = pop()
             info = 0
             addend = 0
             while len(relocs) < numRelocs:
                 groupSize = pop()
                 groupFlags = pop()
+                if groupSize <= 0 or groupSize > numRelocs - len(relocs):
+                    break
 
                 groupOffsetDelta = 0
                 if groupFlags & GROUPED_BY_OFFSET_DELTA:
@@ -203505,7 +203693,7 @@ Section header string table index: %d
             fd.seek(sh_offset)
             versym_section = fd.read(sh_size)
 
-            for i in xrange(long(sh_size / sh_entsize)):
+            for i in xrange(long(sh_size / sh_entsize) if sh_entsize else 0):
                 target = versym_section[i * sh_entsize : (i + 1) * sh_entsize]
                 symidx = struct.unpack("H", target)[0]
                 """ mask off VERSYM_HIDDEN(0x8000): a symbol with a non-default version sets this bit, which must not be
@@ -203677,7 +203865,9 @@ Section header string table index: %d
             isTarget = _isValidSect(shname)
             printable = debug and isTarget
 
-            nrItems = long(sh_size / sh_entsize) if isTarget else 0
+            nrItems = (
+                long(sh_size / sh_entsize) if (isTarget and sh_entsize) else 0
+            )
 
             if printable:
                 printer(
@@ -203878,7 +204068,9 @@ Section header string table index: %d
             isTarget = _isValidSect(shname)
             printable = debug and isTarget
 
-            nrItems = long(sh_size / sh_entsize) if isTarget else 0
+            nrItems = (
+                long(sh_size / sh_entsize) if (isTarget and sh_entsize) else 0
+            )
 
             if printable:
                 printer(
@@ -204047,7 +204239,11 @@ Section header string table index: %d
                     )
                     nrItems = len(packedRelocs)
                 else:
-                    nrItems = long(sh_size / sh_entsize) if isTarget else 0
+                    nrItems = (
+                        long(sh_size / sh_entsize)
+                        if (isTarget and sh_entsize)
+                        else 0
+                    )
 
                 if printable:
                     printer(
@@ -204220,9 +204416,13 @@ Section header string table index: %d
                 if isRelr:
                     nrItems = len(relr_addrs) if isTarget else 0
                 elif isAndroidPacked:
-                    nrItems = len(packedRelocs)
+                    nrItems = len(packedRelocs) if packedRelocs else 0
                 else:
-                    nrItems = long(sh_size / sh_entsize) if isTarget else 0
+                    nrItems = (
+                        long(sh_size / sh_entsize)
+                        if (isTarget and sh_entsize)
+                        else 0
+                    )
 
                 if printable:
                     if isRelr:
@@ -207024,6 +207224,7 @@ Section header string table index: %d
 
             contents = []
             lineTable = []
+            nrItems = len(set(stmt_list))
 
             if printable:
                 printer(
@@ -207683,7 +207884,9 @@ Section header string table index: %d
         isTarget = _isValidSect(shname)
         printable = debug and isTarget
 
-        nrItems = long(sh_size / sh_entsize) if isTarget else 0
+        nrItems = (
+            long(sh_size / sh_entsize) if (isTarget and sh_entsize) else 0
+        )
 
         if printable:
             printer(
@@ -216057,10 +216260,18 @@ class TaskAnalyzer(object):
 
         resDict = {}
 
+        mdUsage = {}
         if "MEMDUMP" in SysMgr.environList:
-            mdUsage = graphStats.pop("mdUsage")
-        else:
-            mdUsage = {}
+            if "mdUsage" in graphStats:
+                mdUsage = graphStats.pop("mdUsage") or {}
+            else:
+                for key in list(graphStats):
+                    if not key.endswith(":mdUsage"):
+                        continue
+                    subMd = graphStats.pop(key) or {}
+                    fname = key[: -len(":mdUsage")]
+                    for proc, mstats in subMd.items():
+                        mdUsage["%s:%s" % (fname, proc)] = mstats
 
         try:
             if graphStats and not onlyChart:
@@ -216152,13 +216363,7 @@ class TaskAnalyzer(object):
 
         seq = 0
         self.tmpCnt = 0
-        height = (
-            long(len(data) / 2)
-            if len(data) & 1 != 0
-            else long(len(data) / 2 + 1)
-        )
-        if height == 0:
-            height = 1
+        height = (len(data) + 1) >> 1
         skipLabel = []
 
         incFilter = SysMgr.environList.get("INCFILTER")
@@ -216436,11 +216641,7 @@ class TaskAnalyzer(object):
         seq = 0
         self.tmpCnt = 0
 
-        height = (
-            long(len(data) / 2)
-            if len(data) & 1 != 0
-            else long(len(data) / 2 + 1)
-        )
+        height = (len(data) + 1) >> 1
 
         propList = {
             "count": 0,
@@ -221406,11 +221607,15 @@ class TaskAnalyzer(object):
                 _bsec = float(_bsec_val or 30.0)
             except (ValueError, TypeError):
                 _bsec = 30.0
+            if not (_bsec > 0.0) or _bsec == float("inf"):
+                _bsec = 30.0
             import numpy as _np_tb
 
             _arr_x_tb = _np_tb.array(all_x)
             _arr_y_tb = _np_tb.array(all_y) * _yscale
             _max_t_tb = _arr_x_tb.max() if n_ev else 0
+            if _max_t_tb > 0 and _max_t_tb + _bsec <= _max_t_tb:
+                _bsec = 30.0
             _bkt_x_tb, _bkt_p50_tb, _bkt_p90_tb = [], [], []
             _b_tb = 0.0
             while _b_tb < _max_t_tb:
@@ -221422,7 +221627,10 @@ class TaskAnalyzer(object):
                     _bkt_x_tb.append(_b_tb + _bsec / 2)
                     _bkt_p50_tb.append(_ys_tb_s[int(0.50 * _n_tb)])
                     _bkt_p90_tb.append(_ys_tb_s[int(0.90 * _n_tb)])
-                _b_tb += _bsec
+                _next_b_tb = _b_tb + _bsec
+                if _next_b_tb <= _b_tb:
+                    break
+                _b_tb = _next_b_tb
             if _bkt_x_tb:
                 ax.plot(
                     _bkt_x_tb,
@@ -240562,6 +240770,7 @@ function isAutoNamedPlot(name) {{
             TaskAnalyzer.procTreeData = {}
             TaskAnalyzer.procPrioData = {}
             TaskAnalyzer.procTempData = {}
+            TaskAnalyzer.fileIntData = {}
 
             SysMgr.shrinkHeap()
 
@@ -242444,7 +242653,10 @@ function isAutoNamedPlot(name) {{
                 curIntval["cpuUsage"] > intervalEnable
                 or self.finishTime != "0"
             ):
-                ftime = float(self.intData[index - 1][key]["firstLogTime"])
+                if index > 0 and key in self.intData[index - 1]:
+                    ftime = float(self.intData[index - 1][key]["firstLogTime"])
+                else:
+                    ftime = 0.0
 
                 # first interval #
                 if index == 0:
@@ -242464,41 +242676,29 @@ function isAutoNamedPlot(name) {{
                 # recalculate previous intervals if no context switching since profile start #
                 remainTime = curIntval["cpuUsage"]
                 if curIntval["cpuUsage"] > self.thisInterval:
-                    for idx in xrange(
-                        long(curIntval["cpuUsage"] / intervalEnable), -1, -1
-                    ):
-                        try:
-                            self.intData[idx][key]
-                        except SystemExit:
-                            sys.exit(0)
-                        except:
-                            if idx not in self.intData:
-                                continue
-                            self.intData[idx][key] = dict(self.init_intData)
-                        try:
-                            self.intData[idx - 1][key]
-                        except SystemExit:
-                            sys.exit(0)
-                        except:
-                            if idx - 1 not in self.intData:
-                                continue
-                            self.intData[idx - 1][key] = dict(
-                                self.init_intData
-                            )
+                    startIdx = min(
+                        long(curIntval["cpuUsage"] / intervalEnable),
+                        len(self.intData) - 1,
+                    )
+                    for idx in xrange(startIdx, 0, -1):
+                        self.intData[idx].setdefault(
+                            key, dict(self.init_intData)
+                        )
+                        self.intData[idx - 1].setdefault(
+                            key, dict(self.init_intData)
+                        )
                         prevIntervalData = self.intData[idx - 1][key]
 
                         # make previous intervals of core there was no context switching #
                         longRunCore = tdata["longRunCore"]
                         if longRunCore >= 0:
                             longRunCoreId = "0[%s]" % longRunCore
-                            try:
-                                self.intData[idx][longRunCoreId]
-                            except SystemExit:
-                                sys.exit(0)
-                            except:
-                                self.intData[idx][longRunCoreId] = dict(
-                                    self.init_intData
-                                )
+                            self.intData[idx].setdefault(
+                                longRunCoreId, dict(self.init_intData)
+                            )
+                            self.intData[idx - 1].setdefault(
+                                longRunCoreId, dict(self.init_intData)
+                            )
 
                         if remainTime >= intervalEnable:
                             remainTime = (
@@ -242553,20 +242753,12 @@ function isAutoNamedPlot(name) {{
             ):
                 # recalculate previous intervals if no context switching since profile start #
                 remainTime = curIntval["preempted"]
-                for idx in xrange(index + 1, -1, -1):
-                    try:
-                        self.intData[idx][key]
-                    except SystemExit:
-                        sys.exit(0)
-                    except:
-                        self.intData[idx][key] = dict(self.init_intData)
-
-                    try:
-                        self.intData[idx - 1][key]
-                    except SystemExit:
-                        sys.exit(0)
-                    except:
-                        self.intData[idx - 1][key] = dict(self.init_intData)
+                startIdx = min(index + 1, len(self.intData) - 1)
+                for idx in xrange(startIdx, 0, -1):
+                    self.intData[idx].setdefault(key, dict(self.init_intData))
+                    self.intData[idx - 1].setdefault(
+                        key, dict(self.init_intData)
+                    )
 
                     if remainTime >= intervalEnable:
                         self.intData[idx - 1][key][
@@ -247052,6 +247244,15 @@ function isAutoNamedPlot(name) {{
         self.reportData.setdefault("file", {})
 
         size = UtilMgr.getEnvironNum("RECFILESIZE", False, 0, False, True)
+        if size < 0:
+            tail = True
+            readSize = abs(size)
+        else:
+            tail = False
+            readSize = -1 if size == 0 else size
+        maxEntries = UtilMgr.getEnvironNum(
+            "RECFILEMAX", False, 1000, False, True
+        )
 
         # save file data for this interval #
         for path in SysMgr.environList["RECFILE"]:
@@ -247088,16 +247289,9 @@ function isAutoNamedPlot(name) {{
                     TaskAnalyzer.dirLastData[path] = curData
                     continue
             else:
-                # update size #
-                if size < 0:
-                    tail = True
-                    size = abs(size)
-                else:
-                    tail = False
-                    if size == 0:
-                        size = -1
-
-                curData = repr(SysMgr.readFile(path, size, tail)).strip("'")
+                curData = repr(SysMgr.readFile(path, readSize, tail)).strip(
+                    "'"
+                )
                 if TaskAnalyzer.fileIntData[path]:
                     lastData = max(
                         TaskAnalyzer.fileIntData[path].items(),
@@ -247107,6 +247301,14 @@ function isAutoNamedPlot(name) {{
                         continue
 
             TaskAnalyzer.fileIntData[path][SysMgr.uptime] = curData
+            if maxEntries > 0 and len(TaskAnalyzer.fileIntData[path]) > maxEntries:
+                TaskAnalyzer.fileIntData[path].pop(
+                    min(
+                        TaskAnalyzer.fileIntData[path],
+                        key=lambda e: float(e),
+                    ),
+                    None,
+                )
 
     def saveProcStat(self):
         # get process list #
@@ -250131,7 +250333,7 @@ function isAutoNamedPlot(name) {{
                     ioCoreUsage = coreStats[idx]["io"]
                     irqCoreUsage = coreStats[idx]["irq"]
                     idleCoreUsage = coreStats[idx]["idle"]
-                    stealUsage = coreStats[idx]["steal"]
+                    stealCoreUsage = coreStats[idx]["steal"]
 
                     # get total usage #
                     if SysMgr.totalEnable or rawDelta:
@@ -250156,7 +250358,7 @@ function isAutoNamedPlot(name) {{
                     perCoreStats[idx]["iowait"] = ioCoreUsage
                     perCoreStats[idx]["irq"] = irqCoreUsage
                     perCoreStats[idx]["idle"] = idleCoreUsage
-                    perCoreStats[idx]["steal"] = stealUsage
+                    perCoreStats[idx]["steal"] = stealCoreUsage
                     perCoreStats[idx]["total"] = totalCoreUsage
 
                     # per-core CPU lifetime average #
@@ -250454,7 +250656,7 @@ function isAutoNamedPlot(name) {{
                             ("kernel", kerCoreUsage),
                             ("iowait", ioCoreUsage),
                             ("irq", irqCoreUsage),
-                            ("steal", stealUsage),
+                            ("steal", stealCoreUsage),
                             ("total", totalCoreUsage),
                             ("curFreq", curFreq),
                             ("minFreq", minFreq),
