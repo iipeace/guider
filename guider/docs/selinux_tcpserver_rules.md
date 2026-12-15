@@ -78,8 +78,8 @@ event, funcall, funcschema, getactlist, getappstat, getconf, getdumplist,
 getpeak, getpermlist, getpkg, getpkgattr, getpkginfo, getpkglist,
 getpkglistinfo, getprop, getsettings, gfxmon, gfxtop, iotest, jobs, kill,
 logcat, logmon, memmon, memprof, memtest, memtop, ntop, overlay, printboot,
-ps, pslist, remove, resmon, ressum, restop, restopsum, run, runpkglist, save,
-savemin, saveraw, scrcap, screeninfo, scrrec, setprop, setsettings,
+printevent, ps, pslist, remove, resmon, ressum, restop, restopsum, run, runpkglist,
+save, savemin, saveraw, scrcap, screeninfo, scrrec, setprop, setsettings,
 stoppkglist, sysdump, sysinfo, syslist, taskresmon, tkill, updateconf
 ```
 

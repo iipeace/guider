@@ -2509,6 +2509,19 @@ CATALOG: dict = {
         "examples": ["guider printboot -J", "guider printboot -q SORT:cpu -J"],
     },
 
+    "printevent": {
+        "requires_root": False,
+        "output_type": "json",
+        "streaming": False,
+        "default_duration": "",
+        "min_kernel": "",
+        "mcp_tool": "runCommand",
+        "semaphore": False,
+        "android_only": False,
+        "description": "Print a one-line-per-event table of critical events (Android ANR/crash/tombstone, kernel OOM-kill/Oops/panic/segfault, LMK, Linux .crash and coredump files); duplicates are merged; src is the source file path of the event; -I reads saved kernel logs (dmesg, dmesg -T, journalctl, syslog, raw /dev/kmsg, logcat; plain or gz/xz, at most 64MB each) and /dev/kmsg may need root when dmesg_restrict=1; -q SINCE:<duration> (30m, 1h, 2d) keeps only events newer than now minus the duration, it is not an epoch; -q UPTIME adds an UPTIME column to the table and uptime/bootEpoch (seconds since boot) to -J output, except for -I files (shown as - in the table)",
+        "examples": ["guider printevent -J", "guider printevent -q SINCE:1h -g system_server -J", "guider printevent -I dmesg.txt -J", "guider printevent -J -q UPTIME", "guider printevent -q UPTIME"],
+    },
+
     # ------------------------------------------------------------------ #
     #  runCommand (util category — network/IPC/systemd/misc-report)       #
     # ------------------------------------------------------------------ #

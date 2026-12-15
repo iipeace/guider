@@ -1595,6 +1595,7 @@ COMMAND(182):
                     printdbussub      <D-Bus>         (Linux)
                     printdir          <Dir>           (Linux/Android/MacOS/Windows)
                     printenv          <Env>           (Linux/Android)
+                    printevent        <Event>         (Linux/Android)
                     printext          <Ext4>          (Linux/Android/MacOS/Windows)
                     printinfo         <System>        (Linux/Android)
                     printkconf        <kernel>        (Linux/Android)

@@ -7,7 +7,7 @@ __module__ = "guider"
 __credits__ = "Peace Lee"
 __license__ = "GPLv2"
 __version__ = "3.9.9"
-__revision__ = "261212"
+__revision__ = "261215"
 __maintainer__ = "Peace Lee"
 __email__ = "iipeace5@gmail.com"
 __repository__ = "https://github.com/iipeace/guider"
@@ -56480,6 +56480,7 @@ Commands:
         - LOGCAT/LOGMON{|Option}
         - MEMPROF{|Option}
         - MEMTOP/MEMMON|Option
+        - PRINTEVENT{|Option}
         - PS/PSLIST
         - REMOVE|Path
         - RESTOP/RESMON/TASKRESMON{|Option}
@@ -70035,6 +70036,7 @@ Commands:
                 "printconn": ("IPC Conn", "Linux/Android"),
                 "printdir": ("Dir", "Linux/Android/MacOS/Windows"),
                 "printenv": ("Env", "Linux/Android"),
+                "printevent": ("Event", "Linux/Android"),
                 "printext": ("Ext4", "Linux/Android/MacOS/Windows"),
                 "printinfo": ("System", "Linux/Android"),
                 "printkconf": ("kernel", "Linux/Android"),
@@ -70222,6 +70224,8 @@ Usage:
           [monitor]  PRINTCG | BINDERSTAT | WINDOWSTAT | ACTUALFD
                      GPUMEM | GPUALLMEM | GPUMEMSUM
                      MONDIR:<path> | CRASHDIR:<path> | ANRDIR:<path>
+                     SINCE:<sec|1h> (printevent: only events newer than now - duration, not an epoch)
+                     UPTIME (printevent: add UPTIME column, -J: add uptime and bootEpoch)
                      PROCMAP:<pat> | EXCEPTSHM | DROPFILECACHE | ADDTOMBSTONE
                      DLYSUM | DLYTGID
                      CGUCMN | CGFRZ | CGOOM
@@ -84396,6 +84400,96 @@ Examples:
                         cmd, mode, desc
                     )
 
+                elif SysMgr.checkMode("printevent"):
+                    desc = "Print critical events such as crash, ANR and OOM"
+                    helpStr = (
+                        _getDesc(desc, t=0)
+                        + """
+Options:
+    -o  <FILE>                  set output path
+    -g  <COMM|PID>              set task filter (case-sensitive substring of the process name or exact PID, comma-separated)
+    -I  <FILE>                  set saved kernel log (dmesg) files, plain or .gz/.xz, comma-separated
+    -J                          print in JSON format
+    -Q                          print all rows in a stream (ASCII separators, one-line JSON)
+    -q  <NAME{:VALUE}>          set environment variables
+          [source]   ANRDIR:<path> | CRASHDIR:<path>
+          [filter]   SINCE:<duration> (only events newer than now - duration, e.g. 30, 30m, 1h, 1.5h, 2d, NOT an epoch time)
+          [output]   UPTIME (table: add UPTIME column, -J: add uptime and bootEpoch)
+    -v                          verbose
+
+Columns:
+    TIME                        local time of the event (kernel log time = boot time + timestamp, so it can drift by the suspended time)
+    UPTIME                      seconds since boot of the event (-q UPTIME only, shown after TIME, negative before the boot, - if unknown)
+    KIND (kernel log)           OOM_KILL | SEGFAULT | TRAP | KERNEL_PANIC | KERNEL_OOPS | KERNEL_BUG | LMK_KILL
+    KIND (file)                 ANR | JAVA_CRASH | NATIVE_CRASH | LOW_MEM | CRASH | COREDUMP
+    PROCESS(PID)                name and ID of the process, shown as name(pid)
+    SIGNAL                      signal that stopped the process
+    REASON [SRC]                short reason of the event, followed by the path of the file the event was read from in brackets
+
+Notes:
+    - Sources: kernel logs are read from /dev/kmsg (shown as SRC), use -I <dmesg file> if it is not readable (dmesg_restrict)
+    - Sources: Android events are read from /data/anr, /data/system/dropbox and /data/tombstones
+    - Sources: Linux events are read from /var/crash/*.crash and the names of /var/lib/systemd/coredump/core.* files
+    - Sources: files of -q ANRDIR/CRASHDIR with a dropbox timestamp in the name (name@<epoch>) are filtered by tag (crash, anr, TOMBSTONE)
+    - Sources: that is the same as the default dropbox scan, so StrictMode and WTF entries are not listed
+    - Sources: printevent can be requested over TCP (e.g. from HPerf), -I/ANRDIR/CRASHDIR are read on the daemon host
+    - Sources: SRC paths of the daemon host are returned, and they may expose local file paths
+    - Time: -I reads dmesg, dmesg -T, journalctl (short, short-iso), syslog, raw /dev/kmsg (6,seq,usec,-;msg) and logcat lines
+    - Time: the times of dmesg -T, journalctl, syslog and logcat lines of -I are absolute
+    - Time: kernel log time of -I = file mtime - largest [sec.usec] stamp + event stamp, so a copied or edited file drifts (fix it with touch -d)
+    - Time: -q UPTIME is seconds since boot (same clock as the history timeline, negative before the boot), -J adds uptime and bootEpoch
+    - Time: bootEpoch is the epoch time that uptime is based on (time - bootEpoch = uptime), and there is no UPTIME column in -J
+    - Time: -q UPTIME uses the raw /dev/kmsg stamp for the live kernel log, other events use time - bootEpoch
+    - Time: -q UPTIME shows - and adds no -J fields for -I kernel log events (their time is derived from the file mtime) or if uptime is unavailable
+    - Filter: -q SINCE:<duration> accepts seconds, 30m, 1h, 1.5h and 2d, and an epoch or negative value is an error
+    - Filter: -q SINCE is always a filter on the epoch time of the events, whether -q UPTIME is set or not
+    - Filter: events are sorted by time, and the same event found in several sources is printed once
+    - Filter: the same means the same second, kind, process, PID, signal and reason, and the SRC paths are merged
+    - Limits: -I reads regular files and /dev/stdin only (/dev/fd/0 and /proc/self/fd/0 too), at most 64MB per file
+    - Limits: -I reads the last 64MB of a regular file and the first 64MB of a .gz/.xz file or a pipe, and a line is cut to 4096 chars
+    - Output: control characters in the table are replaced with ?
+    - Output: merged SRC paths are comma-separated and sorted, and a path that contains a comma is split when merged
+    - Output: PROCESS(PID) shows only the name if the PID is unknown, -(PID) if the name is unknown and is empty if both are unknown
+    - Output: a long name is cut but the PID never, and a long reason is cut but SRC never
+    - Output: REASON [SRC] shows only the reason if SRC is empty and only [SRC] if the reason is empty
+    - Output: -J keeps process, pid, reason and src as separate fields
+                        """
+                    )
+
+                    helpStr += """
+Examples:
+    - {2:1}
+        # {0:1} {1:1}
+
+    - {2:1} in JSON format
+        # {0:1} {1:1} -J
+
+    - {2:1} of specific processes
+        # {0:1} {1:1} -g system_server
+
+    - {2:1} of the last hour
+        # {0:1} {1:1} -q SINCE:1h
+
+    - {2:1} with the UPTIME column (seconds since boot)
+        # {0:1} {1:1} -q UPTIME
+
+    - {2:1} with uptime (seconds since boot) in JSON format
+        # {0:1} {1:1} -J -q UPTIME
+
+    - {2:1} from a saved kernel log
+        # dmesg > dmesg.txt
+        # {0:1} {1:1} -I dmesg.txt
+
+    - {2:1} from a saved kernel log with absolute time
+        # dmesg -T > d.txt
+        # {0:1} {1:1} -I d.txt
+
+    - {2:1} from a pipe
+        # dmesg | {0:1} {1:1} -I /dev/stdin
+                    """.format(
+                        cmd, mode, desc
+                    )
+
                 elif SysMgr.checkMode("printboot"):
                     desc = "Print boot time info"
                     helpStr = (
@@ -89718,6 +89812,7 @@ Key Value List:
                     "ntop",
                     "overlay",
                     "printboot",
+                    "printevent",
                     "ps",
                     "pslist",
                     "remove",
@@ -90329,6 +90424,14 @@ Key Value List:
                 _setOutput(connObj)
 
                 AndroidMgr.doPrintBoot()
+
+            elif mainCmd == "printevent":
+                # jsonEnable is already applied from the '-J' option via
+                # parseAnalOption, and -I/-q ANRDIR/-q CRASHDIR are read on
+                # this host as they are in a local run #
+                _setOutput(connObj)
+
+                SysMgr.doPrintEvent()
 
             elif mainCmd in ("memtop", "memmon"):
                 if not cmdOpt:
@@ -94514,6 +94617,8 @@ Key Value List:
         trim=True,
         colorCtl=True,
         force=False,
+        extAscii=True,
+        decorated=False,
     ):
         if SysMgr.loggingEnable:
             SysMgr.printLog(line)
@@ -94813,7 +94918,22 @@ Key Value List:
                 SysMgr.printWarn("failed to print to console", reason=True)
                 return
 
-            nline = SysMgr.convExtAscii(line)
+            # callers printing raw data (not separators) opt out because
+            # the conversion rewrites '-------', '=', '|' anywhere in a line,
+            # so JSON must never go through it (it would corrupt the data),
+            # except the live graph modes and the callers passing decorated,
+            # which force jsonEnable but draw decorated tables and graphs #
+            if extAscii and (
+                not SysMgr.jsonEnable
+                or decorated
+                or SysMgr.liveGraphEnable
+                or SysMgr.psiGraphEnable
+                or SysMgr.cpuGraphEnable
+                or SysMgr.liveTaskGraphEnable
+            ):
+                nline = SysMgr.convExtAscii(line)
+            else:
+                nline = line
 
             try:
                 sys.stdout.write(nline)
@@ -98610,6 +98730,9 @@ Key Value List:
 
         elif SysMgr.checkMode("printenv"):
             SysMgr.doPrintEnv()
+
+        elif SysMgr.checkMode("printevent"):
+            SysMgr.doPrintEvent()
 
         elif SysMgr.checkMode("printslab"):
             SysMgr.doPrintSlab()
@@ -117293,6 +117416,1326 @@ Key Value List:
 
         if retval:
             return retList
+
+    # printevent: patterns of the kernel log events. They are matched after
+    # the timestamp, the log level token and the spaces around the first ':'
+    # are normalized, because LogMgr.getKmsg() splits a message at its first
+    # ':' and re-joins it with extra spaces #
+    EVENT_KINDS = {
+        "anr": "ANR",
+        "java": "JAVA_CRASH",
+        "native": "NATIVE_CRASH",
+        "lowmem": "LOW_MEM",
+    }
+    EVENT_GATE = (
+        "Kill",
+        "oom-kill:",
+        "segfault at",
+        "traps:",
+        "panic",
+        "Oops",
+        "BUG",
+        "Unable to handle",
+    )
+    EVENT_RE_MONO = re.compile(r"\[\s*(\d+\.\d+)\]")
+
+    # A monotonic stamp is plausible if it is finite and 0 <= stamp < #
+    # EVENT_MAX_MONO (10 years of uptime), and, when the time of the boot #
+    # is derived from an anchor (-I: the mtime), not bigger than the anchor #
+    # so that the boot time can not be negative. A line with an implausible #
+    # stamp is not used for the anchor and gives no event. An epoch time of #
+    # an event is valid if 0 < time < EVENT_MAX_EPOCH (the year 2100) #
+    EVENT_MAX_MONO = 3.2e8
+    EVENT_MAX_EPOCH = 4102444800
+
+    # lines of one incident are at most this far apart (seconds of stamp) #
+    EVENT_WINDOW = 1.0
+
+    # limits of the input: at most EVENT_MAXINPUT bytes are read from one -I #
+    # file (the LAST ones of a plain file, because the mtime anchor is the #
+    # end of the file and the newest part is the interesting one; the FIRST #
+    # ones of a stream or of the decompressed data of a gzip/xz file, which #
+    # can not be seeked, so the times derived from the mtime may be off), and #
+    # a kernel log line is cut to EVENT_MAXLINE characters before it is #
+    # matched (a kernel message is shorter than 1KB) #
+    EVENT_MAXINPUT = 64 << 20
+    EVENT_MAXLINE = 4096
+    EVENT_STDIN = ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
+
+    # control characters (C0, DEL and C1) are replaced in the table, so that #
+    # a name can not inject a terminal sequence or a forged row #
+    EVENT_RE_CTRL = re.compile(
+        r"[\x00-\x1f\x7f-\x9f]" if sys.version_info[0] >= 3 else r"[\x00-\x1f\x7f]"
+    )
+
+    # dropbox tags of the crash, ANR and tombstone entries, and the stamp #
+    # (UTC epoch) that every dropbox file name carries after the tag #
+    EVENT_DROPBOX_TAGS = ("*crash@*", "*anr@*", "*TOMBSTONE@*")
+    EVENT_RE_DROPBOX = re.compile(r"@\d{10,13}")
+
+    # time prefixes of the kernel log lines other than '[sec.usec]' #
+    EVENT_RE_LOGCAT = re.compile(r"^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\.(\d+)\s+")
+    EVENT_RE_DMESGT = re.compile(
+        r"^\[([A-Z][a-z]{2} [A-Z][a-z]{2}\s+\d{1,2} \d\d:\d\d:\d\d \d{4})\]\s*"
+    )
+    EVENT_RE_SYSLOG = re.compile(
+        r"^([A-Z][a-z]{2})\s+(\d{1,2}) (\d\d):(\d\d):(\d\d)\s+"
+    )
+    # raw /dev/kmsg record: PRIORITY,SEQ,TIMESTAMP(usec),FLAGS;MESSAGE #
+    EVENT_RE_RAWKMSG = re.compile(r"^\d{1,3},\d{1,20},(\d{1,20}),[^;]{0,64};")
+
+    # headers after the time: logcat 'PID TID L TAG:' (threadtime) and #
+    # 'L/TAG(PID):' (time), 'host kernel:' (syslog), '[sec.usec]' and the #
+    # tag of CONFIG_PRINTK_CALLER '[ T1234]' #
+    EVENT_RE_LOGCOL = re.compile(r"^\d+\s+\d+\s+[VDIWEF]\s+")
+    EVENT_RE_LOGBRIEF = re.compile(r"^[VDIWEF]/([^\s(]+)\s*\(\s*\d+\):\s*")
+    EVENT_RE_LOGTAG = re.compile(r"^([^\s:\[]+)\s*:\s*")
+
+    # tags (and message heads) that stay in a message, the matching needs them #
+    EVENT_KEEP_TAGS = (
+        "lmkd",
+        "lowmemorykiller",
+        "traps",
+        "Oops",
+        "BUG",
+        "oom-kill",
+    )
+    EVENT_RE_SYSHDR = re.compile(r"^(?:\S+\s+)?kernel:\s*")
+    EVENT_RE_MONOHEAD = re.compile(r"^\[\s*\d+\.\d+\]\s*")
+    EVENT_RE_CALLER = re.compile(r"^\[\s*[TC]\d+\]\s*")
+
+    EVENT_RE_PREGATE = re.compile(
+        "Kill|oom-kill|segfault at|traps|panic|Oops|BUG|Unable to handle"
+    )
+    EVENT_RE_LEVEL = re.compile(
+        r"^\((?:EMERG|ALERT|CRIT|ERR|WARNING|NOTICE|INFO|DEBUG)\)\s+"
+    )
+
+    # 'Killed process N (name)' of the kernel 4.18 or older follows the line #
+    # 'Out of memory: Kill process N (name) score S or sacrifice child' #
+    EVENT_RE_OOM = re.compile(
+        r"(Memory cgroup )?[Oo]ut of memory: Kill(?:ed)? process (\d+) \("
+    )
+    EVENT_RE_OOMBARE = re.compile(r"^Killed process (\d+) \(")
+    EVENT_OOM_ENDS = (") total-vm", ") anon-rss", ") score ", "),")
+    # 'oom-kill: constraint=C,...,task=NAME,pid=N,...': the head is matched by #
+    # the regex, the task and the pid are found by the code (linear) #
+    EVENT_RE_OOMKILL = re.compile(r"oom-kill: constraint=(\w+)")
+    EVENT_RE_OOMPID = re.compile(r",pid=(\d+)")
+    EVENT_RE_SEGV = re.compile(
+        r"^(.+?)\[(\d+)\]: segfault at (\S+) ip (\S+) sp \S+ error \d+"
+        r"(?: in (\S+))?"
+    )
+    # the text after the head ends at the first 'ip:' that follows a #
+    # whitespace, or at the end (see getEventTrapWhat()) #
+    EVENT_RE_TRAP = re.compile(r"^traps: (.+?)\[(\d+)\]\s+(?:trap )?")
+    # '---[ end Kernel panic - not syncing: ... ]---' is not a panic #
+    EVENT_RE_PANIC = re.compile(r"(?<!end )Kernel panic - not syncing: (.*)")
+    EVENT_RE_OOPS = re.compile(
+        r"(Unable to handle kernel .*|Internal error: Oops.*"
+        r"|BUG: unable to handle .*|BUG: kernel NULL pointer.*"
+        r"|^Oops(?::| -) ?(?:[0-9a-fA-F]{4}\b|[^\n]*\[#\d+\])[^\n]*)"
+    )
+    EVENT_RE_BUG = re.compile(
+        r"kernel BUG at (.*)|^(?:(?:NMI )?watchdog: )?BUG: (.*)"
+    )
+    # 'scheduling while atomic: comm/pid/' (regex) or a trailing '[comm:pid]' #
+    # (see getEventBugTask()) #
+    EVENT_RE_BUGTASK = re.compile(r"scheduling while atomic: (\S+?)/(\d+)/")
+    EVENT_RE_TASK = re.compile(r"\bPID:\s*(\d+)\s+Comm:\s*(\S+)")
+    EVENT_RE_LMK = re.compile(r"Kill(?:ing)? '([^']+)' \((\d+)\)")
+    EVENT_RE_LMKCTX = re.compile(r"(?:lowmemorykiller|lmkd)\s*:")
+    EVENT_RE_LMKADJ = re.compile(
+        r"(?:oom_adj_score|oom_score_adj|oom_adj|adj) (-?\d+)"
+    )
+    EVENT_RE_ISOTIME = re.compile(
+        r"(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)(?:[.,](\d+))?\s*"
+        r"(?:([+-])(\d\d):?(\d\d)|(Z)(?![A-Za-z0-9]))?"
+    )
+    EVENT_RE_CTIME = re.compile(
+        r"([A-Za-z]{3})\s+([A-Za-z]{3})\s+(\d{1,2})\s+"
+        r"(\d\d):(\d\d):(\d\d)\s+(\d{4})"
+    )
+    EVENT_RE_PROCPID = re.compile(r"^[ \t]+Pid:\s*(\d+)", re.M)
+
+    # fixed English names, strptime() of the names depends on the locale #
+    EVENT_MONTHS = {
+        "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+        "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+    }  # fmt: skip
+    EVENT_WDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    EVENT_TRAP_SIGNAL = (
+        ("divide", "SIGFPE"),
+        ("invalid opcode", "SIGILL"),
+        ("int3", "SIGTRAP"),
+        ("general protection", "SIGSEGV"),
+    )
+    eventLmkReg = None
+
+    @staticmethod
+    def convEventDate(nums, isUtc=False):
+        """
+        convert [year, month, day, hour, min, sec] to the epoch time (local
+        time unless isUtc). 0 is returned if the date or the time does not
+        exist, e.g. month 13 or Feb 30, which mktime() would normalize into
+        another date.
+        """
+        try:
+            year, mon, day, hour, mins, sec = nums
+            calendar = SysMgr.getPkg("calendar", False)
+            if not (
+                1 <= mon <= 12
+                and 1 <= day <= calendar.monthrange(year, mon)[1]
+                and hour < 24
+                and mins < 60
+                and sec < 61
+            ):
+                return 0
+
+            if isUtc:
+                ret = calendar.timegm(tuple(list(nums) + [0, 0, 0]))
+            else:
+                ret = time.mktime(tuple(list(nums) + [0, 0, -1]))
+            return ret if ret > 0 else 0
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return 0
+
+    @staticmethod
+    def convEventYear(nums, year, now):
+        """
+        convert [month, day, hour, min, sec] of local time without the year
+        to the epoch time: the year is the current one (year) and the
+        previous ones if the result is in the future (now is the epoch time of
+        the limit), 0 if no year gives a valid date (e.g. Feb 29).
+        """
+        for cand in xrange(year, year - 5, -1):
+            epoch = SysMgr.convEventDate([cand] + nums)
+            if epoch and epoch <= now:
+                return epoch
+        return 0
+
+    @staticmethod
+    def convEventTime(text):
+        """
+        convert the time string of an event to the epoch time. It accepts
+        'YYYY-MM-DD HH:MM:SS[.frac][+hhmm|Z]' (no zone means local time) and
+        'Wed Jan 07 14:07:33 2026' (local time, English names are parsed
+        by a fixed table because strptime() depends on the locale). 0 is
+        returned on failure or for a date that does not exist.
+        """
+        if not text:
+            return 0
+
+        try:
+            text = text.strip()
+            m = SysMgr.EVENT_RE_ISOTIME.match(text)
+            if m:
+                nums = [int(m.group(i)) for i in xrange(1, 7)]
+                frac = float("0.%s" % m.group(7)) if m.group(7) else 0
+                isUtc = bool(m.group(8) or m.group(11))
+                ret = SysMgr.convEventDate(nums, isUtc)
+                if not ret:
+                    return 0
+                if m.group(8):
+                    off = int(m.group(9)) * 3600 + int(m.group(10)) * 60
+                    ret -= off if m.group(8) == "+" else -off
+                return ret + frac
+
+            m = SysMgr.EVENT_RE_CTIME.match(text)
+            if m:
+                mon = SysMgr.EVENT_MONTHS.get(m.group(2))
+                if not mon or m.group(1) not in SysMgr.EVENT_WDAYS:
+                    return 0
+                nums = [int(m.group(7)), mon, int(m.group(3))]
+                nums += [int(m.group(i)) for i in xrange(4, 7)]
+                return SysMgr.convEventDate(nums)
+
+            return 0
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return 0
+
+    @staticmethod
+    def convEventStamp(line, year, now):
+        """
+        find the time of a kernel log line. None is returned for a line
+        without a known time, otherwise a tuple of (isMono, stamp, rest,
+        mode): stamp is the monotonic stamp in seconds (isMono) or the epoch
+        time, and None if the line has a time but it is not valid (the
+        impossible date or the implausible stamp, see EVENT_MAX_MONO).
+        rest is the text after the time. mode is 0 for a plain line, 1 for a
+        syslog line ('host kernel: ...') and 2 for a line of ISO time, which
+        may have the header 'host kernel:' (see normEventMsg()).
+
+        The forms are '[sec.usec]' (dmesg), '<6>[sec.usec]', '[Mon Dec 14
+        10:00:01 2026]' (dmesg -T), 'Dec 14 10:00:01 host kernel: ...'
+        (syslog, journalctl), '2026-12-14T10:00:01+0900 ...' (journalctl -o
+        short-iso, dmesg --time-format iso), '6,1234,5678900,-;msg' (raw
+        /dev/kmsg, usec since boot) and 'MM-DD HH:MM:SS.mmm' (logcat). A
+        wall time is checked before a '[sec.usec]' in the line, which logcat
+        lines carry as a part of the message.
+        """
+        head = line[:1]
+        if head == "[":
+            m = SysMgr.EVENT_RE_DMESGT.match(line)
+            if m:
+                ret = SysMgr.convEventTime(m.group(1))
+                return (False, ret or None, line[m.end() :], 0)
+        elif head.isdigit():
+            m = SysMgr.EVENT_RE_LOGCAT.match(line)
+            if m:
+                nums = [int(m.group(i)) for i in xrange(1, 6)]
+                ret = SysMgr.convEventYear(nums, year, now)
+                if ret:
+                    ret += float("0.%s" % m.group(6))
+                return (False, ret or None, line[m.end() :], 0)
+            else:
+                m = SysMgr.EVENT_RE_RAWKMSG.match(line)
+                if m:
+                    mono = int(m.group(1)) / 1000000.0
+                    if mono >= SysMgr.EVENT_MAX_MONO:
+                        mono = None
+                    return (True, mono, line[m.end() :], 0)
+
+                m = SysMgr.EVENT_RE_ISOTIME.match(line)
+                if m:
+                    ret = SysMgr.convEventTime(m.group(0))
+                    return (False, ret or None, line[m.end() :], 2)
+        elif head.isalpha():
+            m = SysMgr.EVENT_RE_SYSLOG.match(line)
+            mon = SysMgr.EVENT_MONTHS.get(m.group(1)) if m else None
+            if mon:
+                nums = [mon] + [int(m.group(i)) for i in xrange(2, 6)]
+                ret = SysMgr.convEventYear(nums, year, now)
+                return (False, ret or None, line[m.end() :], 1)
+
+        m = SysMgr.EVENT_RE_MONO.search(line[:120])
+        if m:
+            mono = float(m.group(1))
+            if not mono < SysMgr.EVENT_MAX_MONO:
+                mono = None
+            return (True, mono, line[m.end() :], 0)
+
+        return None
+
+    @staticmethod
+    def normEventMsg(msg, mode=0):
+        """
+        normalize the text of a kernel log line that follows the time: the
+        logcat columns ('0 0 E kernel : ' and 'E/kernel( 0): '), the syslog
+        header, a '[sec.usec]', the tag of CONFIG_PRINTK_CALLER ('[ T1234]'
+        or '[    C0]'), the log level token and the spaces around the first
+        ':' are removed or fixed. An empty string is returned for a line of
+        another sender than the kernel in a syslog line (mode 1, see
+        convEventStamp()), whose header must be 'host kernel:'.
+        """
+        msg = msg.strip()
+
+        m = SysMgr.EVENT_RE_LOGCOL.match(msg)
+        if m:
+            msg = msg[m.end() :]
+            m = SysMgr.EVENT_RE_LOGTAG.match(msg)
+            if m and m.group(1) not in SysMgr.EVENT_KEEP_TAGS:
+                msg = msg[m.end() :]
+        else:
+            m = SysMgr.EVENT_RE_LOGBRIEF.match(msg)
+            if m:
+                tag = m.group(1)
+                msg = msg[m.end() :]
+                if tag in SysMgr.EVENT_KEEP_TAGS:
+                    msg = "%s: %s" % (tag, msg)
+
+        if mode:
+            m = SysMgr.EVENT_RE_SYSHDR.match(msg)
+            if m:
+                msg = msg[m.end() :]
+            elif mode == 1:
+                return ""
+
+        m = SysMgr.EVENT_RE_MONOHEAD.match(msg)
+        if m:
+            msg = msg[m.end() :]
+        m = SysMgr.EVENT_RE_CALLER.match(msg)
+        if m:
+            msg = msg[m.end() :]
+
+        msg = SysMgr.EVENT_RE_LEVEL.sub("", msg, 1)
+
+        # the spaces around the first ':' become one space after it #
+        pos = msg.find(":")
+        if pos < 0:
+            return msg
+        return "%s: %s" % (msg[:pos].rstrip(), msg[pos + 1 :].lstrip())
+
+    @staticmethod
+    def getEventOomName(tail):
+        """
+        get the name of an OOM victim from the text that follows 'process
+        N (': the name ends at the first ') total-vm', ') anon-rss', ') score
+        ' or '),', so that a name with ')' like '(sd-pam)' is kept, or at the
+        last ')' of the text. None is returned if there is no ')'.
+        """
+        pos = -1
+        for token in SysMgr.EVENT_OOM_ENDS:
+            idx = tail.find(token)
+            if idx >= 0 and (pos < 0 or idx < pos):
+                pos = idx
+        if pos < 0:
+            tail = tail.rstrip()
+            pos = len(tail) - 1 if tail.endswith(")") else tail.find(")")
+        return tail[:pos] if pos >= 0 else None
+
+    @staticmethod
+    def getEventOomKill(msg, m):
+        """
+        get the event of 'oom-kill:constraint=C,...,task=NAME,pid=N,...'
+        (m is the match of EVENT_RE_OOMKILL): the task is the text after the
+        first ',task=' up to the first ',pid=N' that follows it, found by the
+        string search so that a long line costs linear time. None is
+        returned if there is no task or no pid.
+        """
+        pos = msg.find(",task=", m.end())
+        if pos < 0:
+            return None
+
+        pos += 6
+        pm = SysMgr.EVENT_RE_OOMPID.search(msg, pos)
+        if not pm:
+            return None
+
+        isCg = m.group(1) == "CONSTRAINT_MEMCG"
+        reason = "cgroup OOM" if isCg else "global OOM"
+        return ("OOM_KILL", msg[pos : pm.start()], pm.group(1), "SIGKILL", reason)
+
+    @staticmethod
+    def getEventTrapWhat(tail):
+        """
+        get the description of a 'traps:' line from the text after its head:
+        it ends at the first 'ip:' that follows a whitespace, and is stripped.
+        The string search keeps the cost linear for a line full of spaces.
+        """
+        pos = tail.find("ip:", 1)
+        while pos > 0 and not tail[pos - 1].isspace():
+            pos = tail.find("ip:", pos + 1)
+        return (tail[:pos] if pos > 0 else tail).strip()
+
+    @staticmethod
+    def getEventBugTask(msg):
+        """
+        get (comm, pid) of a BUG line: 'scheduling while atomic: comm/pid/'
+        or the trailing '[comm:pid]' (the leftmost one wins), or None. The
+        trailing form is found from the end of the line, not by a regex, so
+        that a line full of '[' costs linear time.
+        """
+        tm = SysMgr.EVENT_RE_BUGTASK.search(msg)
+
+        body = msg.rstrip()
+        if body.endswith("]"):
+            body = body[:-1]
+            end = len(body)
+            idx = end
+            while idx > 0 and body[idx - 1] in "0123456789":
+                idx -= 1
+
+            # '[' + comm (no space) + ':' + digits + ']' #
+            if idx < end and idx > 1 and body[idx - 1] == ":":
+                start = idx - 2
+                while start >= 0 and not body[start].isspace():
+                    start -= 1
+                # body[start] is a space or -1, the comm begins after it #
+                pos = body.find("[", start + 1, idx - 1)
+                if pos >= 0 and pos + 1 < idx - 1:
+                    if not tm or pos < tm.start():
+                        return (body[pos + 1 : idx - 1], body[idx:])
+
+        if tm:
+            return (tm.group(1), tm.group(2))
+        return None
+
+    @staticmethod
+    def matchKmsgEvent(msg):
+        """
+        match a normalized kernel log message and return a tuple of
+        (kind, process, pid, signal, reason), or None for a normal message.
+        """
+        if not any(g in msg for g in SysMgr.EVENT_GATE):
+            return None
+
+        # Out of memory: Killed process N (name) total-vm:... (kernel 4.19+) #
+        # Out of memory: Kill process N (name) score S or sacrifice child #
+        # Killed process N (name) total-vm:... (kernel 4.18 and older) #
+        m = SysMgr.EVENT_RE_OOM.search(msg)
+        if m:
+            isCg, pid = m.group(1), m.group(2)
+        else:
+            m = SysMgr.EVENT_RE_OOMBARE.match(msg)
+            isCg, pid = None, (m.group(1) if m else None)
+        if m:
+            name = SysMgr.getEventOomName(msg[m.end() :])
+            if name is not None:
+                reason = "cgroup OOM" if isCg else "global OOM"
+                return ("OOM_KILL", name, pid, "SIGKILL", reason)
+
+        m = SysMgr.EVENT_RE_OOMKILL.search(msg)
+        if m:
+            ret = SysMgr.getEventOomKill(msg, m)
+            if ret:
+                return ret
+
+        m = SysMgr.EVENT_RE_SEGV.search(msg)
+        if m:
+            reason = "segfault at %s ip %s" % (m.group(3), m.group(4))
+            if m.group(5):
+                reason += " in %s" % m.group(5).split("[")[0]
+            return ("SEGFAULT", m.group(1), m.group(2), "SIGSEGV", reason)
+
+        m = SysMgr.EVENT_RE_TRAP.search(msg)
+        if m:
+            what = SysMgr.getEventTrapWhat(msg[m.end() :])
+            sig = ""
+            for key, name in SysMgr.EVENT_TRAP_SIGNAL:
+                if key in what:
+                    sig = name
+                    break
+            return ("TRAP", m.group(1), m.group(2), sig, what)
+
+        m = SysMgr.EVENT_RE_PANIC.search(msg)
+        if m:
+            return ("KERNEL_PANIC", "", "", "", m.group(1).strip())
+
+        m = SysMgr.EVENT_RE_OOPS.search(msg)
+        if m:
+            return ("KERNEL_OOPS", "", "", "", m.group(1).strip())
+
+        m = SysMgr.EVENT_RE_BUG.search(msg)
+        if m:
+            reason = (m.group(1) or m.group(2) or "").strip()
+            comm, pid = SysMgr.getEventBugTask(msg) or ("", "")
+            return ("KERNEL_BUG", comm, pid, "", reason)
+
+        # LMK uses the same category of the bug report, but a message must #
+        # be of lowmemorykiller or lmkd (not just an unrelated "Killing '") #
+        if SysMgr.eventLmkReg is None:
+            pattern = ""
+            for name, regex, _ in TaskAnalyzer.BUG_LOG_CATS:
+                if name == "LMK_KILL":
+                    pattern = regex
+                    break
+            SysMgr.eventLmkReg = re.compile(pattern or r"(?!)")
+
+        if SysMgr.eventLmkReg.search(msg) and SysMgr.EVENT_RE_LMKCTX.search(msg):
+            m = SysMgr.EVENT_RE_LMK.search(msg)
+            if m:
+                reason = "low memory kill"
+                am = SysMgr.EVENT_RE_LMKADJ.search(msg)
+                if am:
+                    reason += " (adj %s)" % am.group(1)
+                return ("LMK_KILL", m.group(1), m.group(2), "SIGKILL", reason)
+
+        return None
+
+    @staticmethod
+    def parseKmsgEvents(
+        lines, bootEpoch=None, endEpoch=None, src=None, stats=None
+    ):
+        """
+        parse kernel log lines and return a list of event dicts, which have
+        time(epoch), kind, process, pid, signal, reason and src keys.
+
+        lines: raw strings that hold a time as convEventStamp() describes:
+          the '[sec.usec]' monotonic stamp that dmesg prints (the lines of
+          LogMgr.getKmsg() are accepted as well), the wall time of dmesg -T,
+          journalctl, syslog, a raw /dev/kmsg record or logcat. Lines
+          without a time are ignored.
+        bootEpoch: epoch time of the monotonic clock origin. If it is None,
+          endEpoch (epoch time of the last line, e.g. the mtime of the saved
+          file) is used to derive it from the biggest plausible stamp of the
+          lines (0 <= stamp < EVENT_MAX_MONO, so that one broken stamp can
+          not move the time of all the events).
+        src: path of the file that the lines were read from, the kernel
+          log device is used if it is None.
+        stats: a dict that is filled with 'lines' (non-blank lines without a
+          time) and 'stamped' (lines that carry a time, valid or not).
+
+        The lines that report one incident are merged: of the oops and BUG
+        lines within EVENT_WINDOW seconds of stamp the first is the only
+        event (the later ones of the same task, or of an unknown task, are
+        dropped unless an event of another kind comes between them), and so
+        is the OOM kill of one pid that is reported by several lines.
+        A line is cut to EVENT_MAXLINE characters before it is matched, so
+        a reason is at most that long.
+        The time of an event is not checked here, see doPrintEvent(). An event of a monotonic stamp
+        carries the raw stamp under the internal key 'mono', which
+        doPrintEvent() consumes (see convEventUptime()) so that it never
+        appears in an output.
+        """
+        src = src or SysMgr.kmsgPath
+        recs = []
+        maxMono = 0
+        nrLine = nrStamp = 0
+        year = time.localtime().tm_year
+        now = time.time() + 86400
+        maxLine = SysMgr.EVENT_MAXLINE
+        for line in lines:
+            # a longer line is cut so that every match costs a bounded time #
+            line = line[:maxLine].rstrip("\r\n")
+
+            rec = SysMgr.convEventStamp(line, year, now)
+            if rec is None:
+                if line.strip():
+                    nrLine += 1
+                continue
+
+            nrStamp += 1
+            if rec[1] is None:
+                continue
+
+            # a stamp that is bigger than the anchor can not be a part of #
+            # the uptime that ends at the anchor (boot time < 0) #
+            if rec[0] and bootEpoch is None and endEpoch is not None:
+                if rec[1] >= endEpoch:
+                    continue
+
+            if rec[0] and rec[1] > maxMono:
+                maxMono = rec[1]
+            recs.append(rec)
+
+        if bootEpoch is None and endEpoch is not None and maxMono:
+            bootEpoch = endEpoch - maxMono
+
+        events = []
+        lastBug = lastOom = None
+        kernelKinds = ("KERNEL_OOPS", "KERNEL_PANIC", "KERNEL_BUG")
+        window = SysMgr.EVENT_WINDOW
+        pregate = SysMgr.EVENT_RE_PREGATE
+        for idx, (isMono, stamp, raw, mode) in enumerate(recs):
+            if (isMono and bootEpoch is None) or not pregate.search(raw):
+                continue
+
+            ret = SysMgr.matchKmsgEvent(SysMgr.normEventMsg(raw, mode))
+            if not ret:
+                continue
+
+            kind, comm, pid, sig, reason = ret
+
+            etime = (bootEpoch + stamp) if isMono else stamp
+
+            # the old kernels report a victim by two lines #
+            if kind == "OOM_KILL":
+                prev, lastOom = lastOom, (pid, isMono, stamp)
+                if prev is not None:
+                    if (
+                        prev[0] == pid
+                        and prev[1] == isMono
+                        and abs(stamp - prev[2]) <= window
+                    ):
+                        continue
+
+            # the task of a kernel failure is reported by the following #
+            # lines, but not by the lines of the other event or the later #
+            # ones than the window #
+            if not pid and kind in kernelKinds:
+                for nxt in recs[idx + 1 : idx + 31]:
+                    if nxt[0] != isMono or abs(nxt[1] - stamp) > window:
+                        break
+
+                    m = SysMgr.EVENT_RE_TASK.search(nxt[2])
+                    if m:
+                        pid, comm = m.group(1), m.group(2)
+                        break
+
+                    if pregate.search(nxt[2]):
+                        nret = SysMgr.matchKmsgEvent(
+                            SysMgr.normEventMsg(nxt[2], nxt[3])
+                        )
+                        if nret and nret[0] not in kernelKinds:
+                            break
+
+            # an oops or a BUG is reported by several lines in a row: the #
+            # follow-up within the window of the previous one, which is not #
+            # separated by an event of another kind or of another task, is #
+            # dropped and the first one wins #
+            if kind in ("KERNEL_OOPS", "KERNEL_BUG"):
+                prev, lastBug = lastBug, (isMono, stamp, pid)
+                if prev is not None:
+                    if (
+                        prev[0] == isMono
+                        and abs(stamp - prev[1]) <= window
+                        and (not pid or not prev[2] or pid == prev[2])
+                    ):
+                        lastBug = prev
+                        continue
+            else:
+                lastBug = None
+
+            ev = {
+                "time": etime,
+                "kind": kind,
+                "process": comm,
+                "pid": pid,
+                "signal": sig,
+                "reason": reason,
+                "src": src,
+            }
+            if isMono:
+                ev["mono"] = stamp
+            events.append(ev)
+
+        if stats is not None:
+            stats["lines"] = stats.get("lines", 0) + nrLine
+            stats["stamped"] = stats.get("stamped", 0) + nrStamp
+
+        return events
+
+    @staticmethod
+    def convBugEvent(res, mtime, src):
+        """
+        convert a result of TaskAnalyzer.parseBugEvent() to an event dict.
+        None is returned for a file that is not a crash, ANR or low memory.
+        """
+        kind = SysMgr.EVENT_KINDS.get(res.get("kind"))
+        if not kind:
+            return None
+
+        # the time of the event > the time of the dropbox entry > the mtime #
+        etime = SysMgr.convEventTime(res.get("time"))
+        if not etime and res.get("nameTime"):
+            try:
+                calendar = SysMgr.getPkg("calendar", False)
+                etime = calendar.timegm(
+                    time.strptime(res["nameTime"], "%Y-%m-%d %H:%M:%S")
+                )
+            except SystemExit:
+                sys.exit(0)
+            except:
+                etime = 0
+        etime = etime or mtime
+
+        sig = ""
+        reason = res.get("abort") or res.get("subject") or ""
+        m = re.match(r"(\d+) \((\w+)\)(?:,\s*)?(.*)", res.get("signal") or "")
+        if m:
+            sig = m.group(2)
+            reason = reason or m.group(3)
+
+        return {
+            "time": etime,
+            "kind": kind,
+            "process": res.get("process") or "",
+            "pid": str(res.get("pid") or ""),
+            "signal": sig,
+            "reason": " ".join(reason.split()),
+            "src": src,
+        }
+
+    @staticmethod
+    def parseCrashEvent(text, mtime, src="crash"):
+        """convert the text of an apport '*.crash' file to an event dict"""
+        if not text.startswith("ProblemType: Crash"):
+            return None
+
+        head = text[:65536]
+        info = SysMgr.parseCrash(head)
+        keys = {}
+        for m in re.finditer(
+            r"^(Signal|Pid|ExecutablePath|Title): (.*)$", head, re.M
+        ):
+            keys.setdefault(m.group(1), m.group(2).strip())
+
+        # Pid is a field of the indented ProcStatus block of a real report #
+        if not keys.get("Pid"):
+            m = SysMgr.EVENT_RE_PROCPID.search(head)
+            if m:
+                keys["Pid"] = m.group(1)
+
+        proc = os.path.basename(keys.get("ExecutablePath", ""))
+        if not proc:
+            proc = (info.get("ProcCmdline") or "").split(" ", 1)[0]
+            proc = os.path.basename(proc)
+
+        sig = keys.get("Signal", "")
+        try:
+            sig = ConfigMgr.SIG_LIST[int(sig)] if sig else ""
+        except SystemExit:
+            sys.exit(0)
+        except:
+            pass
+
+        return {
+            "time": SysMgr.convEventTime(info.get("Date")) or mtime,
+            "kind": "CRASH",
+            "process": proc,
+            "pid": keys.get("Pid", ""),
+            "signal": sig,
+            "reason": keys.get("Title") or "apport crash report",
+            "src": src,
+        }
+
+    @staticmethod
+    def parseCoredumpName(name, src=None):
+        """
+        convert the name of a systemd-coredump file,
+        core.<comm>.<uid>.<bootid>.<pid>.<usec>[.<ext>], to an event dict.
+        Only the name is used, the content of the file is not read.
+        src is the path of the file, name is used if it is None.
+        """
+        base = os.path.basename(name)
+        if not base.startswith("core."):
+            return None
+
+        parts = base[5:].split(".")
+        if parts and not parts[-1].isdigit():
+            parts.pop()
+        if len(parts) < 5 or not (parts[-1].isdigit() and parts[-2].isdigit()):
+            return None
+
+        # the stamp must be a time that can be placed on the time line #
+        try:
+            etime = long(parts[-1]) / 1000000.0
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return None
+        if not 0 < etime < SysMgr.EVENT_MAX_EPOCH:
+            return None
+
+        return {
+            "time": etime,
+            "kind": "COREDUMP",
+            "process": ".".join(parts[:-4]),
+            "pid": parts[-2],
+            "signal": "",
+            "reason": "coredump (uid %s)" % parts[-4],
+            "src": src or name,
+        }
+
+    @staticmethod
+    def dedupEvents(events):
+        """
+        drop the duplicates of the events, which must be sorted by time. The
+        key is the time in whole seconds (the finest precision that every
+        source has, a longer one would split an event reported by sources
+        of different precision), kind, process, pid, signal and reason. src
+        is not a part of the key, the unique srcs of the duplicates are merged
+        into the src of the first one in ascending order (not in the order of
+        the appearance, which depends on the enumeration order of the sources),
+        e.g. '/data/anr/a,/data/system/dropbox/b'. The srcs are collected in a
+        set per key and sorted once at the end, so a long run of duplicates
+        costs O(n log k) for k unique srcs.
+
+        The internal keys of the uptime source ('mono' of a live kernel log
+        and 'nouptime' of a saved kernel log, see convEventUptime()) are
+        merged as well: nouptime > mono > local file, i.e. a merged event
+        that has a saved kernel log as one of its sources gets no uptime,
+        because its time may be derived from the mtime of the file.
+        """
+        seen = {}
+        merged = {}
+        ret = []
+        for ev in events:
+            key = (
+                int(ev["time"]),
+                ev["kind"],
+                ev["process"],
+                str(ev["pid"]),
+                ev["signal"],
+                ev["reason"],
+            )
+            prev = seen.get(key)
+            if prev is None:
+                seen[key] = ev
+                ret.append(ev)
+                continue
+
+            # collect the srcs of the duplicates, sorted once below #
+            srcs = merged.get(key)
+            if srcs is None:
+                srcs = merged[key] = set(
+                    s for s in (prev.get("src") or "").split(",") if s
+                )
+            srcs.update(s for s in (ev.get("src") or "").split(",") if s)
+
+            if ev.get("nouptime"):
+                prev.pop("mono", None)
+                prev["nouptime"] = True
+            elif "mono" in ev and not prev.get("nouptime"):
+                prev.setdefault("mono", ev["mono"])
+
+        for key, srcs in merged.items():
+            seen[key]["src"] = ",".join(sorted(srcs))
+
+        return ret
+
+    @staticmethod
+    def convEventUptime(events, bootEpoch=None):
+        """
+        consume the internal uptime keys of the events, which are never
+        printed. If bootEpoch (epoch time of the boot) is not None, 'uptime'
+        (seconds since the boot) and 'bootEpoch' (the epoch time that the
+        uptime is based on) are added to the events:
+          - live kernel log ('mono'): uptime is the raw monotonic stamp and
+            bootEpoch is time - uptime, so that time - bootEpoch == uptime
+          - saved kernel log ('nouptime'): the time is derived from the mtime
+            of the file, so neither of them is added
+          - others: uptime is time - bootEpoch rounded to 3 decimal places,
+            which is negative for an event before the boot
+        """
+        for ev in events:
+            mono = ev.pop("mono", None)
+            noUptime = ev.pop("nouptime", False)
+            if bootEpoch is None or noUptime:
+                continue
+
+            if mono is not None:
+                ev["uptime"] = mono
+                ev["bootEpoch"] = ev["time"] - mono
+            else:
+                ev["uptime"] = round(ev["time"] - bootEpoch, 3)
+                ev["bootEpoch"] = bootEpoch
+
+    @staticmethod
+    def printEventWarn(msg, reason=False):
+        """print a warning of printevent, which must not enter the JSON
+        stream of a server task"""
+        if "SERVERTASK" not in SysMgr.environList:
+            SysMgr.printWarn(msg, True, reason)
+
+    @staticmethod
+    def cleanEventText(text):
+        """replace the control characters (C0, DEL and C1) of a text with
+        '?' so that it can be printed to a terminal"""
+        return SysMgr.EVENT_RE_CTRL.sub("?", text)
+
+    @staticmethod
+    def openEventFile(path, warnOpen=True):
+        """
+        open a regular file (a symlink is followed) of printevent for a
+        bounded read. None is returned after a warning for anything else
+        (FIFO, device, socket, directory), which may block or never end. The
+        type is checked on the opened descriptor, which is opened with
+        O_NONBLOCK so that a FIFO without a writer does not block open().
+        The failure of open() is warned only if warnOpen is set.
+        """
+        stat = SysMgr.getPkg("stat", False)
+        shown = SysMgr.cleanEventText(path)
+
+        try:
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                SysMgr.printEventWarn("not a regular file '%s'" % shown)
+                return None
+
+            flags = os.O_RDONLY
+            flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+            fd = os.open(path, flags)
+        except SystemExit:
+            sys.exit(0)
+        except:
+            if warnOpen:
+                SysMgr.printEventWarn("failed to open '%s'" % shown, True)
+            return None
+
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                return os.fdopen(fd, "rb")
+            SysMgr.printEventWarn("not a regular file '%s'" % shown)
+        except SystemExit:
+            sys.exit(0)
+        except:
+            if warnOpen:
+                SysMgr.printEventWarn("failed to open '%s'" % shown, True)
+
+        try:
+            os.close(fd)
+        except SystemExit:
+            sys.exit(0)
+        except:
+            pass
+        return None
+
+    @staticmethod
+    def readEventInput(path):
+        """
+        read a saved kernel log (-I) and return a tuple of (text, mtime), or
+        None after a warning. Only a regular file is read, except for stdin
+        ('/dev/stdin'), which can be a pipe. At most EVENT_MAXINPUT bytes are
+        read, the rest is dropped with one warning:
+          - a plain file bigger than that: its LAST bytes, without the first
+            partial line, because the mtime is the time of the end of the file
+          - a gzip/xz file: the FIRST decompressed bytes, without the last
+            partial line (a stream can not be seeked), so the times derived
+            from the mtime may be off
+          - a pipe or a file of an unknown size: the FIRST bytes (no
+            decompression)
+        """
+        cap = SysMgr.EVENT_MAXINPUT
+        shown = SysMgr.cleanEventText(path)
+        stat = SysMgr.getPkg("stat", False)
+        fd = cfd = None
+        note = ""
+        isOff = False
+
+        try:
+            if path in SysMgr.EVENT_STDIN:
+                fd = os.fdopen(os.dup(0), "rb")
+            else:
+                fd = SysMgr.openEventFile(path)
+                if not fd:
+                    return None
+
+            size = os.fstat(fd.fileno()).st_size
+            isReg = stat.S_ISREG(os.fstat(fd.fileno()).st_mode)
+
+            if isReg and (
+                UtilMgr.isGzipFile(path, fd) or UtilMgr.isXzFile(path, fd)
+            ):
+                cfd = SysMgr.getCompFd(path, "rb", fd=fd)
+                if not cfd:
+                    return None
+
+                chunks = []
+                total = 0
+                while total <= cap:
+                    chunk = cfd.read(min(1 << 20, cap + 1 - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                data = b"".join(chunks)
+                del chunks
+
+                if len(data) > cap:
+                    data = data[: data.rfind(b"\n", 0, cap) + 1]
+                    isOff = True
+                    note = "the first %s of the decompressed data" % (
+                        UtilMgr.convSize2Unit(cap)
+                    )
+            else:
+                isTail = isReg and size > cap
+                if isTail:
+                    fd.seek(size - cap)
+                data = fd.read(cap + 1)
+                if isTail:
+                    data = data[data.find(b"\n") + 1 :]
+                    note = "the last %s" % UtilMgr.convSize2Unit(cap)
+                elif len(data) > cap:
+                    data = data[: data.rfind(b"\n", 0, cap) + 1]
+                    isOff = True
+                    note = "the first %s" % UtilMgr.convSize2Unit(cap)
+
+            mtime = os.fstat(fd.fileno()).st_mtime
+            text = UtilMgr.safeDecode(data)
+        except SystemExit:
+            sys.exit(0)
+        except:
+            SysMgr.printEventWarn("failed to read '%s'" % shown, True)
+            return None
+        finally:
+            for obj in (cfd, fd):
+                try:
+                    if obj:
+                        obj.close()
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    pass
+
+        if note:
+            SysMgr.printEventWarn(
+                "'%s' is too big, only %s was used%s"
+                % (
+                    shown,
+                    note,
+                    ", the times of the events may be off" if isOff else "",
+                )
+            )
+        return text, mtime
+
+    @staticmethod
+    def doPrintEvent():
+        SysMgr.printLogo(big=True, onlyFile=True)
+
+        def _readFile(path, size):
+            fd = SysMgr.openEventFile(path, False)
+            if not fd:
+                return None
+            try:
+                return fd.read(size)
+            finally:
+                fd.close()
+
+        # time window, -q SINCE:<sec|1h> #
+        cutoff = 0
+        val = SysMgr.environList.get("SINCE", [""])[0]
+        if val and val != "SET":
+            try:
+                sec = UtilMgr.convUnit2Time(str(val), isFloat=True, verb=False)
+            except SystemExit:
+                sys.exit(0)
+            except:
+                sec = 0
+            if sec <= 0:
+                SysMgr.printErr(
+                    "wrong SINCE value '%s', use seconds or 30m, 1h, 2d" % val
+                )
+                sys.exit(-1)
+            cutoff = time.time() - sec
+
+        events = []
+
+        if SysMgr.inputParam:
+            # a saved kernel log replaces the live kernel log #
+            # absolute paths so that the same file is read and shown once #
+            inputs = [
+                os.path.abspath(p.strip())
+                for p in SysMgr.inputParam.split(",")
+                if p.strip()
+            ]
+            for path in UtilMgr.cleanItem(inputs):
+                # one file at a time so that only its events are kept #
+                ret = SysMgr.readEventInput(path)
+                if not ret:
+                    continue
+                text, mtime = ret
+                del ret
+
+                # the time is derived from the mtime, no uptime #
+                stats = {}
+                for ev in SysMgr.parseKmsgEvents(
+                    text.split("\n"), None, mtime, path, stats
+                ):
+                    ev.pop("mono", None)
+                    ev["nouptime"] = True
+                    events.append(ev)
+                del text
+
+                # a file without any time gives no event for sure #
+                if (
+                    stats.get("lines")
+                    and not stats.get("stamped")
+                    and "SERVERTASK" not in SysMgr.environList
+                ):
+                    SysMgr.printWarn(
+                        "no timestamp found in '%s', supported are "
+                        "[sec.usec], [Mon Dec 14 10:00:01 2026], "
+                        "Dec 14 10:00:01 host kernel:, ISO 8601, "
+                        "raw /dev/kmsg and logcat (MM-DD HH:MM:SS.mmm) "
+                        "lines" % path,
+                        True,
+                    )
+        elif SysMgr.isLinux:
+            lines = LogMgr.getKmsg()
+            if lines is None:
+                SysMgr.printWarn(
+                    "failed to read %s (check dmesg_restrict), "
+                    "use -I <dmesg file> to analyze a saved kernel log"
+                    % SysMgr.kmsgPath,
+                    True,
+                )
+            else:
+                # kmsg stamps are CLOCK_MONOTONIC based #
+                bootEpoch = time.time() - UtilMgr.getClockTime()
+                events += SysMgr.parseKmsgEvents(lines, bootEpoch)
+
+        # Android: ANR, dropbox, tombstone, user directories #
+        sources = []
+        for key in ("ANRDIR", "CRASHDIR"):
+            for path in SysMgr.environList.get(key, []):
+                sources.append((os.path.abspath(path), None, None, True))
+        sources += [
+            ("/data/anr", None, None, False),
+            (
+                "/data/system/dropbox",
+                SysMgr.EVENT_DROPBOX_TAGS,
+                None,
+                False,
+            ),
+            ("/data/tombstones", None, ["*.pb"], False),
+        ]
+        for path, name, exc, isUser in sources:
+            for fpath in UtilMgr.getFiles(
+                path, name=name, recursive=False, exceptList=exc
+            ):
+                # a dropbox entry of a user directory is filtered by its #
+                # tag, the other entries (StrictMode, WTF, watchdog) are #
+                # not crashes; the files without a stamp are all kept #
+                base = os.path.basename(fpath)
+                if (
+                    isUser
+                    and SysMgr.EVENT_RE_DROPBOX.search(base)
+                    and not UtilMgr.isValidStr(base, SysMgr.EVENT_DROPBOX_TAGS)
+                ):
+                    continue
+
+                try:
+                    mtime = os.path.getmtime(fpath)
+                    if cutoff and mtime < cutoff:
+                        continue
+
+                    res = TaskAnalyzer.parseBugEvent(
+                        fpath, _readFile(fpath, 16777216), 4194304, 1
+                    )
+                    ev = SysMgr.convBugEvent(res, mtime, fpath)
+                    if ev:
+                        events.append(ev)
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    pass
+
+        # Linux: apport crash reports and systemd coredump names #
+        for path, name, isCore in (
+            ("/var/crash", ["*.crash"], False),
+            ("/var/lib/systemd/coredump", ["core.*"], True),
+        ):
+            for fpath in UtilMgr.getFiles(path, name=name, recursive=False):
+                try:
+                    mtime = os.path.getmtime(fpath)
+                    if cutoff and mtime < cutoff:
+                        continue
+
+                    if not isCore:
+                        ev = SysMgr.parseCrashEvent(
+                            UtilMgr.safeDecode(_readFile(fpath, 65536)),
+                            mtime,
+                            fpath,
+                        )
+                    else:
+                        ev = SysMgr.parseCoredumpName(fpath, fpath)
+                    if ev:
+                        events.append(ev)
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    pass
+
+        # drop the events of a time out of range (e.g. a broken stamp or a #
+        # file name) before anything uses the time #
+        valid = [
+            e for e in events if 0 < e["time"] < SysMgr.EVENT_MAX_EPOCH
+        ]
+        if len(valid) != len(events):
+            if "SERVERTASK" not in SysMgr.environList:
+                SysMgr.printWarn(
+                    "ignored %s events of an invalid time"
+                    % (len(events) - len(valid)),
+                    True,
+                )
+            events = valid
+
+        # sort, drop the duplicates and then apply the filters #
+        events.sort(key=lambda e: (e["time"], e["kind"], str(e["pid"])))
+        events = SysMgr.dedupEvents(events)
+
+        if cutoff:
+            events = [e for e in events if e["time"] >= cutoff]
+        if SysMgr.filterGroup:
+            events = [
+                e
+                for e in events
+                if str(e["pid"]) in SysMgr.filterGroup
+                or UtilMgr.isValidStr(e["process"], inc=True)
+            ]
+
+        valid = []
+        for ev in events:
+            try:
+                ev["datetime"] = "%s %s" % (
+                    time.strftime("%Y-%m-%d", time.localtime(ev["time"])),
+                    UtilMgr.convEpoch2Clock(ev["time"])[:12],
+                )
+            except SystemExit:
+                sys.exit(0)
+            except (OverflowError, OSError, ValueError):
+                continue
+            valid.append(ev)
+        events = valid
+
+        # uptime fields (JSON) or column (table), the same clock as the #
+        # history timeline #
+        bootEpoch = None
+        showUptime = "UPTIME" in SysMgr.environList
+        if showUptime:
+            uptime = SysMgr.getUptime()
+            if uptime < 0:
+                # a warning must not enter the JSON stream of a server task #
+                if "SERVERTASK" not in SysMgr.environList:
+                    SysMgr.printWarn(
+                        "failed to get uptime, no uptime %s"
+                        % ("fields" if SysMgr.jsonEnable else "values")
+                    )
+            else:
+                bootEpoch = time.time() - uptime
+        SysMgr.convEventUptime(events, bootEpoch)
+
+        if SysMgr.jsonEnable:
+            SysMgr.printPipe(
+                UtilMgr.convDict2Str(events, gpretty=True),
+                trim=False,
+                extAscii=False,
+            )
+            return
+
+        # the control characters are replaced before the text is cut #
+        def _cut(s, size):
+            s = SysMgr.cleanEventText(s)
+            return s if len(s) <= size else s[: size - 2] + ".."
+
+        # PROCESS(PID): only the name is cut so that the PID is always shown #
+        def _procPid(ev, size=32):
+            name, pid = ev["process"], str(ev["pid"])
+            if pid in ("", "0", "None"):
+                return SysMgr.cleanEventText(name)
+            sfx = "(%s)" % SysMgr.cleanEventText(pid)
+            return "%s%s" % (_cut(name or "-", max(size - len(sfx), 4)), sfx)
+
+        # REASON [SRC]: only the reason is cut so that the path is full #
+        def _reasonSrc(ev):
+            reason = _cut(ev["reason"], 40)
+            src = SysMgr.cleanEventText(ev["src"] or "")
+            if not src:
+                return reason
+            return "%s [%s]" % (reason, src) if reason else "[%s]" % src
+
+        # UPTIME column after TIME, '-' if the event has no uptime #
+        if showUptime:
+            fmt = "{0:<23} {1:>12} {2:<12} {3:<32} {4:<8} {5:1}"
+            head = ("TIME", "UPTIME")
+        else:
+            fmt = "{0:<23} {1:<12} {2:<32} {3:<8} {4:1}"
+            head = ("TIME",)
+        SysMgr.printPipe(
+            "[Event Info] (Total: %s)\n%s\n%s\n%s"
+            % (
+                len(events),
+                twoLine,
+                fmt.format(
+                    *(head + ("KIND", "PROCESS(PID)", "SIGNAL", "REASON [SRC]"))
+                ),
+                oneLine,
+            ),
+            trim=False,
+        )
+        for ev in events:
+            cols = [ev["datetime"]]
+            if showUptime:
+                cols.append(
+                    "%.3f" % ev["uptime"] if "uptime" in ev else "-"
+                )
+            cols += [
+                ev["kind"],
+                _procPid(ev),
+                SysMgr.cleanEventText(ev["signal"]),
+                _reasonSrc(ev),
+            ]
+            SysMgr.printPipe(
+                fmt.format(*cols).rstrip(), trim=False, extAscii=False
+            )
+        if not events:
+            SysMgr.printPipe("\tNone")
+        SysMgr.printPipe(oneLine)
 
     @staticmethod
     def doSystat(isProcess=True):
@@ -208825,8 +210268,11 @@ class TaskAnalyzer(object):
                 return
 
         if classGroup:
+            # (jsonEnable is forced by CLASSIFYGROUP, but these are tables) #
             _printer = (
-                (lambda x: None) if localOrigJsonEnable else SysMgr.printPipe
+                (lambda x: None)
+                if localOrigJsonEnable
+                else (lambda x: SysMgr.printPipe(x, decorated=True))
             )
 
             sortFunc = _makeSortFunc("CLASSGROUPSORT", "taskTotal")
@@ -222677,6 +224123,20 @@ class TaskAnalyzer(object):
         "other": "Other",
     }
 
+    # dropbox entries that look like a Java crash but are not one #
+    BUG_RE_NOCRASH = re.compile(
+        r"^StrictMode policy violation|^(?:[\w.$]+\.)?android\.os\.strictmode\."
+        r"|^(?:[\w.$]+\.)?[\w$]*TerribleFailure\b|policy=\w+ violation=\w+",
+        re.M,
+    )
+
+    # first stack frame of a crash entry, the indent must not cross a line #
+    BUG_RE_FRAME = re.compile(r"^[ \t]+at \S+", re.M)
+
+    # end of the header block (the first blank line) and its subject line #
+    BUG_RE_HDREND = re.compile(r"\r?\n[ \t]*\r?\n")
+    BUG_RE_SUBJECT = re.compile(r"^Subject: ", re.M)
+
     @staticmethod
     def readBugEventText(data, maxSize):
         """
@@ -222707,6 +224167,15 @@ class TaskAnalyzer(object):
         """return the key of BUG_EVENT_KINDS for the text of a crash file"""
         head = text[:16384]
 
+        # a header with a subject line (watchdog, storage trim, ...) is not #
+        # a plain crash, so the Process: line alone does not make it java #
+        hasSubj = bool(
+            TaskAnalyzer.BUG_RE_SUBJECT.search(
+                TaskAnalyzer.BUG_RE_HDREND.split(head, 1)[0]
+            )
+        )
+        isProc = head.startswith("Process:") and not hasSubj
+
         if "DALVIK THREADS" in head or "----- pid " in head[:4096]:
             return "anr"
         elif re.search(
@@ -222717,12 +224186,18 @@ class TaskAnalyzer(object):
             return "native"
         elif re.search(r"^Subject: Low on memory", head, re.M):
             return "lowmem"
-        elif re.search(r"^\s+at \S+", text[:65536], re.M) and (
+        elif TaskAnalyzer.BUG_RE_NOCRASH.search(
+            TaskAnalyzer.BUG_RE_FRAME.split(text[:65536], 1)[0]
+        ):
+            # StrictMode violations and WTF entries are not crashes, they #
+            # are found in the subject lines before the first frame only #
+            return "other"
+        elif TaskAnalyzer.BUG_RE_FRAME.search(text[:65536]) and (
             re.search(r"^[\w.$]+(?:Exception|Error)\b", text[:65536], re.M)
-            or head.startswith("Process:")
+            or isProc
         ):
             return "java"
-        elif head.startswith("Process:"):
+        elif isProc:
             return "java"
 
         return "other"
