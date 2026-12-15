@@ -55848,6 +55848,7 @@ class SysMgr(object):
     cpuUsage = -1
     memAvail = -1
     memTotal = -1
+    memBalloon = 0
 
     procPath = "/proc"
     imagePath = None
@@ -71381,7 +71382,8 @@ Examples:
 
     - {2:1} except for specific memory plots
         # {0:1} {1:1} {4:1} -q NOMEMFREEPLOT, NOMEMANONPLOT, NOMEMKERNELPLOT,
-                               NOMEMCACHEPLOT, NOMEMPROCPLOT, NOMEMSWAPPLOT
+                               NOMEMBALLOONPLOT, NOMEMCACHEPLOT, NOMEMPROCPLOT,
+                               NOMEMSWAPPLOT
         # {0:1} {1:1} {4:1} -q MAXVSSCOND:1024
         # {0:1} {1:1} {4:1} -q MAXRSSCOND:1024
 
@@ -93921,7 +93923,10 @@ Key Value List:
         mem = jsonData.get("mem", {}) or {}
         if mem:
             v = float(mem.get("available", 0) or 0)
+            balloon = float(mem.get("balloon", 0) or 0)
             total = float(SysMgr.graphInfoCache.get("memTotal", 0) or v or 1)
+            if total > balloon > 0:
+                total -= balloon
             metrics.append(("MEM", v, total, _fmt(v, "MB")))
 
         swap = jsonData.get("swap", {}) or {}
@@ -102191,6 +102196,7 @@ Key Value List:
         SysMgr.cpuUsage = -1
         SysMgr.memAvail = -1
         SysMgr.memTotal = -1
+        SysMgr.memBalloon = 0
 
         # reinit network #
         if net and SysMgr.localServObj:
@@ -128885,13 +128891,23 @@ Key Value List:
                     " ",
                 )
             )
-        if long(b["Balloon"]) > 0 or long(a["Balloon"]) > 0:
+        bBalloon = long(b["Balloon"])
+        aBalloon = long(a["Balloon"])
+        if bBalloon > 0 or aBalloon > 0:
+            if bBalloon != aBalloon:
+                balloonDiff = "(%s -> %s, diff: %s)" % (
+                    convSize(bBalloon << 10),
+                    convSize(aBalloon << 10),
+                    convSize((aBalloon - bBalloon) << 10),
+                )
+            else:
+                balloonDiff = " "
             SysMgr.infoBufferPrint(
-                "[BALLOON] %9s %10s %122s|"
+                "[BALLOON] %9s %10s %-122s|"
                 % (
-                    convSize(long(a["Balloon"]) << 10),
+                    convSize(aBalloon << 10),
                     " ",
-                    " ",
+                    balloonDiff,
                 )
             )
         SysMgr.infoBufferPrint(oneLine[:lineLen])
@@ -128899,28 +128915,20 @@ Key Value List:
         # exclude balloon pages: reclaimed by the host, not guest usage #
         if "MemAvailable" in b:
             membUsage = (
-                long(b["MemTotal"])
-                - long(b["MemAvailable"])
-                - long(b["Balloon"])
+                long(b["MemTotal"]) - long(b["MemAvailable"]) - bBalloon
             )
         else:
-            membUsage = (
-                long(b["MemTotal"]) - long(b["MemFree"]) - long(b["Balloon"])
-            )
+            membUsage = long(b["MemTotal"]) - long(b["MemFree"]) - bBalloon
         if membUsage < 0:
             membUsage = 0
         swapbUsage = long(b["SwapTotal"]) - long(b["SwapFree"])
 
-        if "MemAvailable" in b:
+        if "MemAvailable" in a:
             memaUsage = (
-                long(a["MemTotal"])
-                - long(a["MemAvailable"])
-                - long(a["Balloon"])
+                long(a["MemTotal"]) - long(a["MemAvailable"]) - aBalloon
             )
         else:
-            memaUsage = (
-                long(a["MemTotal"]) - long(a["MemFree"]) - long(a["Balloon"])
-            )
+            memaUsage = long(a["MemTotal"]) - long(a["MemFree"]) - aBalloon
         if memaUsage < 0:
             memaUsage = 0
         swapaUsage = long(a["SwapTotal"]) - long(a["SwapFree"])
@@ -158497,13 +158505,16 @@ class BpfMgr(object):
         else:
             cpu_pct = 0.0
         md = SysMgr.getMemDict()
-        avail_mb = md.get("MemAvailable", md.get("MemFree", 0)) >> 10
+        avail_kb = md.get("MemAvailable", md.get("MemFree", 0))
+        avail_mb = avail_kb >> 10
         # exclude balloon pages reclaimed by the host from used memory #
         used_mb = (
-            (md.get("MemTotal", 0) - md.get("Balloon", 0)) >> 10
-        ) - avail_mb
-        if used_mb < 0:
-            used_mb = 0
+            max(
+                md.get("MemTotal", 0) - avail_kb - md.get("Balloon", 0),
+                0,
+            )
+            >> 10
+        )
         return (
             BpfMgr._checkSampCond(samp_cond, cpu_pct, used_mb, avail_mb),
             idle_curr,
@@ -210612,7 +210623,9 @@ class TaskAnalyzer(object):
         elif "MEMCACHE" in SysMgr.environList:
             memStat = "memCache"
         elif "MEMKERNEL" in SysMgr.environList:
-            memStat = "memkernel"
+            memStat = "memKernel"
+        elif "MEMBALLOON" in SysMgr.environList:
+            memStat = "memBalloon"
         else:
             memStat = "memFree"
 
@@ -210671,6 +210684,7 @@ class TaskAnalyzer(object):
                 "blkWrite",
                 "cpuUsage",
                 "memAnon",
+                "memBalloon",
                 "memCache",
                 "memFree",
                 "memKernel",
@@ -214413,6 +214427,7 @@ class TaskAnalyzer(object):
         memAnon = []
         memCache = []
         memKernel = []
+        memBalloon = []
         swapUsage = []
         reclaimBg = []
         reclaimDr = []
@@ -214527,6 +214542,7 @@ class TaskAnalyzer(object):
             SysMgr.printStat(r"start processing '%s'%s..." % (logFile, fsize))
 
         context = None
+        summaryMemCols = None
         totalRam = None
         totalSwap = None
         startTime = 0
@@ -214640,6 +214656,7 @@ class TaskAnalyzer(object):
 
                 contextList = line.split()
                 context = contextList[1]
+                summaryMemCols = None
 
                 if len(contextList) > 10 and context not in ("MemDump",):
                     strPos = line.find("[RAM")
@@ -214661,6 +214678,15 @@ class TaskAnalyzer(object):
                 nrStatistics = 15
 
                 if slen < nrStatistics:
+                    continue
+
+                if sline[0].strip() == "IDX":
+                    hdr = sline[3].strip()
+                    if ":" in hdr:
+                        summaryMemCols = [
+                            c.strip().lower()
+                            for c in hdr.split(":", 1)[1].split("/")
+                        ]
                     continue
 
                 try:
@@ -214686,18 +214712,34 @@ class TaskAnalyzer(object):
                     cpuUsage.append(0)
 
                 try:
-                    memStat = sline[3].split("/", 4)
+                    memStat = sline[3].split("/")
 
-                    if len(memStat) > 4:
-                        raise Exception()
+                    if summaryMemCols and len(memStat) == len(summaryMemCols):
+                        colMap = dict(zip(summaryMemCols, memStat))
+                        memFree.append(
+                            long(
+                                colMap.get("avl", colMap.get("free", 0))
+                            )
+                        )
+                        memAnon.append(long(colMap.get("user", 0)))
+                        memCache.append(long(colMap.get("cache", 0)))
+                        memKernel.append(long(colMap.get("kernel", 0)))
+                        memBalloon.append(long(colMap.get("balloon", 0)))
+                    else:
+                        if len(memStat) < 3 or len(memStat) > 5:
+                            raise Exception()
 
-                    memFree.append(long(memStat[0]))
-                    memAnon.append(long(memStat[1]))
-                    memCache.append(long(memStat[2]))
-                    try:
-                        memKernel.append(long(memStat[3]))
-                    except:
-                        memKernel.append(0)
+                        memFree.append(long(memStat[0]))
+                        memAnon.append(long(memStat[1]))
+                        memCache.append(long(memStat[2]))
+                        try:
+                            memKernel.append(long(memStat[3]))
+                        except:
+                            memKernel.append(0)
+                        try:
+                            memBalloon.append(long(memStat[4]))
+                        except:
+                            memBalloon.append(0)
                 except:
                     # for backward compatibility #
                     try:
@@ -214707,6 +214749,7 @@ class TaskAnalyzer(object):
                     memAnon.append(0)
                     memCache.append(0)
                     memKernel.append(0)
+                    memBalloon.append(0)
 
                 try:
                     blkWait.append(long(sline[5]))
@@ -215613,6 +215656,7 @@ class TaskAnalyzer(object):
             "gpuUsage": gpuUsage,
             "mdUsage": mdUsage,
             "memAnon": memAnon[imin:imax],
+            "memBalloon": memBalloon[imin:imax],
             "memCache": memCache[imin:imax],
             "memFree": memFree[imin:imax],
             "memKernel": memKernel[imin:imax],
@@ -217665,6 +217709,7 @@ class TaskAnalyzer(object):
                             "cpuUsage",
                             "eventList",
                             "memAnon",
+                            "memBalloon",
                             "memCache",
                             "memFree",
                             "memKernel",
@@ -217842,6 +217887,8 @@ class TaskAnalyzer(object):
             ("MEMFREEFILTER", "memFree"),
             ("MEMANONFILTER", "memAnon"),
             ("MEMCACHEFILTER", "memCache"),
+            ("MEMKERNELFILTER", "memKernel"),
+            ("MEMBALLOONFILTER", "memBalloon"),
             ("SWAPFILTER", "swapUsage"),
             ("NETRDFILTER", "netRead"),
             ("NETWRFILTER", "netWrite"),
@@ -218166,7 +218213,14 @@ class TaskAnalyzer(object):
         summary += availMem
         data["memProcUsage"]["[Available]"] = {"rss": availMem}
 
-        data["memProcUsage"]["[Other]"] = {"rss": total - summary}
+        balloonMem = (
+            data["memBalloon"][-1] if data.get("memBalloon") else 0
+        )
+        if balloonMem > 0:
+            summary += balloonMem
+            data["memProcUsage"]["[Balloon]"] = {"rss": balloonMem}
+
+        data["memProcUsage"]["[Other]"] = {"rss": max(0, total - summary)}
 
         incFilter = SysMgr.environList.get("INCFILTER")
         exFilter = SysMgr.environList.get("EXCFILTER")
@@ -218203,7 +218257,7 @@ class TaskAnalyzer(object):
             if incFilter or exFilter:
                 if labels[i]:
                     explode[i] = 0.2
-            elif labels[i].startswith(("[Available]", "[Other]")):
+            elif labels[i].startswith(("[Available]", "[Balloon]", "[Other]")):
                 continue
             else:
                 explode[i] = 0.2
@@ -218232,7 +218286,10 @@ class TaskAnalyzer(object):
             fontsize=self.xfsize if SysMgr.matplotlibVersion >= 1.2 else None,
         )
 
-        for text, color in zip(legends.get_texts(), legends.legendHandles):
+        legendHandles = getattr(
+            legends, "legend_handles", getattr(legends, "legendHandles", [])
+        )
+        for text, color in zip(legends.get_texts(), legendHandles):
             if text.get_text() == "":
                 text.set_visible(False)
                 color.set_visible(False)
@@ -221780,6 +221837,15 @@ class TaskAnalyzer(object):
                 except:
                     memKernel = [0]
 
+                try:
+                    if "NOMEMBALLOONPLOT" in SysMgr.environList:
+                        raise Exception()
+                    memBalloon = graphStats["%smemBalloon" % fname][:lent]
+                except:
+                    memBalloon = [0]
+
+                hasBalloon = any(memBalloon)
+
                 if "NOMEMPROCPLOT" in SysMgr.environList:
                     memProc = {}
                 else:
@@ -221793,29 +221859,46 @@ class TaskAnalyzer(object):
                 margin = self.getMargin()
 
                 def __drawMemPlots(ymax, stacked=False):
+                    def _isPlotEnabled(skipFlag, filterName):
+                        if skipFlag in SysMgr.environList:
+                            return False
+                        if memFilter and not UtilMgr.isValidStr(
+                            filterName, memFilter
+                        ):
+                            return False
+                        return True
+
+                    drawFree = _isPlotEnabled("NOMEMFREEPLOT", "Available")
+                    drawAnon = _isPlotEnabled("NOMEMANONPLOT", "User")
+                    drawCache = _isPlotEnabled("NOMEMCACHEPLOT", "Cache")
+                    drawKernel = _isPlotEnabled("NOMEMKERNELPLOT", "Kernel")
+                    drawBalloon = hasBalloon and _isPlotEnabled(
+                        "NOMEMBALLOONPLOT", "Balloon"
+                    )
+                    drawSwap = _isPlotEnabled("NOMEMSWAPPLOT", "Swap")
+
                     # set system memory drawing function #
                     if stacked:
-                        # add stats to stacked list #
-                        for skipFlag, mval in (
-                            ("NOMEMFREEPLOT", memFree),
-                            ("NOMEMANONPLOT", memAnon),
-                            ("NOMEMCACHEPLOT", memCache),
-                            ("NOMEMKERNELPLOT", memKernel),
-                            ("NOMEMSWAPPLOT", swapUsage),
+                        # add stats to stacked list in exact label order #
+                        for enabled, mval in (
+                            (drawFree, memFree),
+                            (drawAnon, memAnon),
+                            (drawCache, memCache),
+                            (drawKernel, memKernel),
+                            (drawBalloon, memBalloon),
+                            (drawSwap, swapUsage),
                         ):
-                            if skipFlag in SysMgr.environList:
-                                continue
-                            stackedStats.append(mval)
+                            if enabled:
+                                stackedStats.append(mval)
 
                         # get ymax of stack #
-                        stackYmax = max(
-                            [
-                                sum(x)
-                                for x in zip(
-                                    memFree, memAnon, memCache, memKernel
-                                )
-                            ],
-                            default=0,
+                        stackYmax = (
+                            max(
+                                [sum(x) for x in zip(*stackedStats)],
+                                default=0,
+                            )
+                            if stackedStats
+                            else 0
                         )
 
                         # define system memory drawer #
@@ -221827,9 +221910,7 @@ class TaskAnalyzer(object):
                         __drawSysMem = __drawSystemMem
 
                     # System Available(Free) Memory #
-                    if memFilter and not UtilMgr.isValidStr(
-                        "Available", memFilter
-                    ):
+                    if not drawFree:
                         lastsize = None
                     else:
                         lastsize, ymax = __drawSysMem(
@@ -221856,7 +221937,7 @@ class TaskAnalyzer(object):
                             )
 
                     # System User(Anon) Memory #
-                    if memFilter and not UtilMgr.isValidStr("User", memFilter):
+                    if not drawAnon:
                         lastsize = None
                     else:
                         lastsize, ymax = __drawSysMem(
@@ -221868,9 +221949,7 @@ class TaskAnalyzer(object):
                         )
 
                     # System Cache Memory #
-                    if memFilter and not UtilMgr.isValidStr(
-                        "Cache", memFilter
-                    ):
+                    if not drawCache:
                         lastsize = None
                     else:
                         lastsize, ymax = __drawSysMem(
@@ -221882,9 +221961,7 @@ class TaskAnalyzer(object):
                         )
 
                     # System Kernel Memory #
-                    if memFilter and not UtilMgr.isValidStr(
-                        "Kernel", memFilter
-                    ):
+                    if not drawKernel:
                         lastsize = None
                     else:
                         lastsize, ymax = __drawSysMem(
@@ -221895,8 +221972,20 @@ class TaskAnalyzer(object):
                             "%sRAM Kernel - %s" % (prefix, lastsize)
                         )
 
+                    # System Balloon Memory #
+                    if not drawBalloon:
+                        lastsize = None
+                    else:
+                        lastsize, ymax = __drawSysMem(
+                            memBalloon, "brown", ymax, "[RBL]"
+                        )
+                    if lastsize is not None:
+                        labelList.append(
+                            "%sRAM Balloon - %s" % (prefix, lastsize)
+                        )
+
                     # System Swap Memory #
-                    if memFilter and not UtilMgr.isValidStr("Swap", memFilter):
+                    if not drawSwap:
                         lastsize = None
                     else:
                         lastsize, ymax = __drawSysMem(
@@ -226918,7 +227007,9 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                     posInfo.append([(2, 2), (0, 0), 1, 1])
                     subNameList.append("Processor")
                     yname.append("%")
-                elif n.startswith(("memFree", "memAnon", "memCache")):
+                elif n.startswith(
+                    ("memFree", "memAnon", "memCache", "memKernel", "memBalloon")
+                ):
                     if sum(v) == 0:
                         continue
 
@@ -227663,6 +227754,8 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
             memFree = graphStats.get("memFree", [])
             memAnon = graphStats.get("memAnon", [])
             memCache = graphStats.get("memCache", [])
+            memKernel = graphStats.get("memKernel", [])
+            memBalloon = graphStats.get("memBalloon", [])
             memProc = graphStats.get("memProcUsage", {})
             totalSwap = graphStats.get("totalSwap", 0)
             swapUsage = graphStats.get("swapUsage", [])
@@ -227810,6 +227903,22 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                 lastsize, ymax = __drawSystemMem(memCache, "darkgray", ymax)
                 if lastsize is not None:
                     labelList.append("RAM Cache - %s" % lastsize)
+
+                # System Kernel Memory #
+                if any(memKernel):
+                    lastsize, ymax = __drawSystemMem(
+                        memKernel, "purple", ymax
+                    )
+                    if lastsize is not None:
+                        labelList.append("RAM Kernel - %s" % lastsize)
+
+                # System Balloon Memory #
+                if any(memBalloon):
+                    lastsize, ymax = __drawSystemMem(
+                        memBalloon, "brown", ymax
+                    )
+                    if lastsize is not None:
+                        labelList.append("RAM Balloon - %s" % lastsize)
 
                 # System Swap Memory #
                 lastsize, ymax = __drawSystemMem(swapUsage, "orange", ymax)
@@ -228136,7 +228245,12 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                     y_max = max(ydata_valid)
                     y_range = y_max - y_min
 
-                    if y_range < 0.01 and y_max > 200:
+                    if (
+                        y_range < 0.01
+                        and y_max > 200
+                        and "RAM " not in plot_name
+                        and "Swap " not in plot_name
+                    ):
                         continue
 
                     if plot_name in legend_colors:
@@ -239289,6 +239403,23 @@ function isAutoNamedPlot(name) {{
                     else:
                         procIntData[x] = var
 
+                mb = re.search(
+                    r"\[Balloon:\s*(?P<balloon>[0-9.]+[A-Za-z]*)\]", procLine
+                )
+                if mb:
+                    try:
+                        balloonBytes = convUnit2Size(
+                            mb.group("balloon"), False
+                        )
+                        shift = (
+                            10 if "KBUNIT" in SysMgr.environList else 20
+                        )
+                        procIntData["balloon"] = long(balloonBytes) >> shift
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        procIntData["balloon"] = 0
+
                 for evt in ("Crash", "ANR", "LMKill"):
                     nrEvt = "nr" + evt
                     totEvt = "nrTotal" + evt
@@ -239442,6 +239573,7 @@ function isAutoNamedPlot(name) {{
             procIntData["total"]["anonmem"] = anonMem
             procIntData["total"]["cachemem"] = cacheMem
             procIntData["total"]["kernelmem"] = kernelMem
+            procIntData["total"]["balloonmem"] = procIntData.get("balloon", 0)
 
             try:
                 procIntData["total"]["blk"] = tokens[5]
@@ -240181,17 +240313,23 @@ function isAutoNamedPlot(name) {{
             jsonData = {}
 
         printKerMem = "INCKERNELMEM" in SysMgr.environList
+        hasBalloon = any(
+            val and "total" in val and val["total"].get("balloonmem", 0) > 0
+            for val in TaskAnalyzer.procIntData
+        )
 
         _printer("\n[Top Summary Info]\n%s\n" % twoLine)
 
-        memTitle = "Mem:%s/User/Cache%s" % (
+        memTitle = "Mem:%s/User/Cache%s%s" % (
             "Free" if SysMgr.freeMemEnable else "Avl",
             "/Kernel" if printKerMem else "",
+            "/Balloon" if hasBalloon else "",
         )
+        memWidth = max(18, len(memTitle))
 
         _printer(
             (
-                "{0:^5} | {1:^27} | {2:^3} | {3:^18} | {4:^7} | {5:^3} | "
+                "{0:^5} | {1:^27} | {2:^3} | {3:^{mw}} | {4:^7} | {5:^3} | "
                 "{6:^4} | {7:^9} | {8:^5} | {9:^6} | {10:^6} | {11:^8} | "
                 "{12:^4} | {13:^8} |\n"
             ).format(
@@ -240209,6 +240347,7 @@ function isAutoNamedPlot(name) {{
                 "NrTask",
                 "Core",
                 "NetIO",
+                mw=memWidth,
             )
         )
         _printer("%s\n" % twoLine)
@@ -240243,6 +240382,7 @@ function isAutoNamedPlot(name) {{
                         "memAnon": ts["anonmem"],
                         "memCache": ts["cachemem"],
                         "memKernel": ts["kernelmem"],
+                        "memBalloon": ts.get("balloonmem", 0),
                         "blkRd": blkRd.strip(),
                         "blkWr": blkWr.strip(),
                         "blkWait": ts["blkwait"],
@@ -240275,9 +240415,14 @@ function isAutoNamedPlot(name) {{
             else:
                 kmemstat = ""
 
+            if hasBalloon:
+                bmemstat = "/%s" % ts.get("balloonmem", 0)
+            else:
+                bmemstat = ""
+
             _printer(
                 (
-                    "{0:>5} | {1:>12} - {2:>12} | {3:>3} | {4:^18} | "
+                    "{0:>5} | {1:>12} - {2:>12} | {3:>3} | {4:^{mw}} | "
                     "{5:^7} | {6:>3} | {7:>4} | {8:^9} | {9:>5} | {10:>6} | "
                     "{11:>6} | {12:>8} | {13:^4} | {14:^8} |\n"
                 ).format(
@@ -240285,8 +240430,14 @@ function isAutoNamedPlot(name) {{
                     before,
                     val["time"],
                     ts["cpu"],
-                    "%s/%s/%s%s"
-                    % (ts["mem"], ts["anonmem"], ts["cachemem"], kmemstat),
+                    "%s/%s/%s%s%s"
+                    % (
+                        ts["mem"],
+                        ts["anonmem"],
+                        ts["cachemem"],
+                        kmemstat,
+                        bmemstat,
+                    ),
                     ts["blk"],
                     ts["blkwait"],
                     ts["swap"],
@@ -240297,6 +240448,7 @@ function isAutoNamedPlot(name) {{
                     task,
                     val["nrCore"],
                     ts["netIO"],
+                    mw=memWidth,
                 )
             )
             pCnt += 1
@@ -250987,6 +251139,8 @@ function isAutoNamedPlot(name) {{
             freeMemPer = long(
                 ((effTotalMem - freeMem) / float(effTotalMem)) * 100
             )
+            if freeMemPer < 0:
+                freeMemPer = 0
         except SystemExit:
             sys.exit(0)
         except:
@@ -251017,6 +251171,8 @@ function isAutoNamedPlot(name) {{
             availMemPer = long(
                 ((effTotalMem - availMem) / float(effTotalMem)) * 100
             )
+            if availMemPer < 0:
+                availMemPer = 0
         except SystemExit:
             sys.exit(0)
         except:
@@ -252963,6 +253119,7 @@ function isAutoNamedPlot(name) {{
             "slab": totalSlabMem,
             "cache": totalCacheMem,
             "kernel": totalKernelMem,
+            "balloon": balloonMem,
             "freeDiff": freeMemDiff,
             "availableDiff": availMemDiff,
             "anonDiff": anonMemDiff,
@@ -253951,6 +254108,7 @@ function isAutoNamedPlot(name) {{
         # virtio-balloon reclaimed by the host (shown only when present) #
         try:
             balloonMem = self.memData.get("Balloon", 0)
+            SysMgr.memBalloon = balloonMem >> 10
             if balloonMem > 0:
                 balloonstr = " [Balloon: %s]" % convSize(balloonMem << 10)
             else:
@@ -253959,6 +254117,7 @@ function isAutoNamedPlot(name) {{
             sys.exit(0)
         except:
             balloonMem = 0
+            SysMgr.memBalloon = 0
             balloonstr = ""
 
         # battery #
@@ -263391,6 +263550,7 @@ function isAutoNamedPlot(name) {{
                 "slab",
                 "cache",
                 "kernel",
+                "balloon",
                 "pgRclmBg",
                 "pgRclmFg",
                 "oomKill",
@@ -264415,7 +264575,13 @@ function isAutoNamedPlot(name) {{
             if event in ("MEM", "GPUMEM"):
                 if thresholdVal.endswith("%"):
                     per = long(thresholdVal.rstrip("%")) / 100.0
-                    thresholdVal = long(SysMgr.memTotal * per)
+                    if event == "MEM" and item != "balloon":
+                        effTotal = SysMgr.memTotal - SysMgr.memBalloon
+                        if effTotal <= 0:
+                            effTotal = SysMgr.memTotal
+                        thresholdVal = long(effTotal * per)
+                    else:
+                        thresholdVal = long(SysMgr.memTotal * per)
         except SystemExit:
             sys.exit(0)
         except:
