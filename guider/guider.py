@@ -9454,42 +9454,45 @@ class UtilMgr(object):
 
             return "%s%s" % (num, upperUnit)
 
+        sign = "-" if size < 0 else ""
         if isInt:
             try:
+                sizeInt = long(sizeAbs)
                 if sizeAbs >= sizeEB:
-                    return "%dE" % (size >> 60)
+                    return "%s%dE" % (sign, sizeInt >> 60)
                 elif sizeAbs >= sizePB:
-                    return "%dP" % (size >> 50)
+                    return "%s%dP" % (sign, sizeInt >> 50)
                 elif sizeAbs >= sizeTB:
-                    return "%dT" % (size >> 40)
+                    return "%s%dT" % (sign, sizeInt >> 40)
                 elif sizeAbs >= sizeGB:
-                    return "%dG" % (size >> 30)
+                    return "%s%dG" % (sign, sizeInt >> 30)
                 elif sizeAbs >= sizeMB:
-                    return "%dM" % (size >> 20)
+                    return "%s%dM" % (sign, sizeInt >> 20)
                 elif sizeAbs >= sizeKB:
-                    return "%dK" % (size >> 10)
+                    return "%s%dK" % (sign, sizeInt >> 10)
                 else:
-                    return "%d" % size
+                    return "0" if sizeInt == 0 else "%s%d" % (sign, sizeInt)
             except SystemExit:
                 sys.exit(0)
             except:
                 return "?"
         else:
             try:
+                sizeInt = long(sizeAbs)
                 if sizeAbs >= sizeEB:
-                    return "%.1fE" % ((size >> 50) / 1024.0)
+                    return "%s%.1fE" % (sign, (sizeInt >> 50) / 1024.0)
                 elif sizeAbs >= sizePB:
-                    return "%.1fP" % ((size >> 40) / 1024.0)
+                    return "%s%.1fP" % (sign, (sizeInt >> 40) / 1024.0)
                 elif sizeAbs >= sizeTB:
-                    return "%.1fT" % ((size >> 30) / 1024.0)
+                    return "%s%.1fT" % (sign, (sizeInt >> 30) / 1024.0)
                 elif sizeAbs >= sizeGB:
-                    return "%.1fG" % ((size >> 20) / 1024.0)
+                    return "%s%.1fG" % (sign, (sizeInt >> 20) / 1024.0)
                 elif sizeAbs >= sizeMB:
-                    return "%.1fM" % ((size >> 10) / 1024.0)
+                    return "%s%.1fM" % (sign, (sizeInt >> 10) / 1024.0)
                 elif sizeAbs >= sizeKB:
-                    return "%.1fK" % (size / 1024.0)
+                    return "%s%.1fK" % (sign, sizeAbs / 1024.0)
                 else:
-                    return "%d" % (size)
+                    return "0" if sizeInt == 0 else "%s%d" % (sign, sizeInt)
             except SystemExit:
                 sys.exit(0)
             except:
@@ -120358,15 +120361,19 @@ Key Value List:
         path = "%s/%s/environ" % (SysMgr.procPath, pid)
 
         try:
-            with open(path, "r") as fd:
-                data = fd.readlines()
-                if not data:
+            with open(path, "rb") as fd:
+                raw = fd.read()
+                if not raw:
                     SysMgr.printWarn(
                         "failed to read environment variables for %s"
                         % SysMgr.getTaskStr(pid, cache=True)
                     )
-                    return
-                elist = data[0].split("\x00")[:-1]
+                    return {} if retdict else []
+                elist = [
+                    item.decode("utf-8", "replace")
+                    for item in raw.split(b"\x00")
+                    if item
+                ]
         except SystemExit:
             sys.exit(0)
         except:
@@ -121851,14 +121858,26 @@ Key Value List:
         if not sig:
             sig = ConfigMgr.SIGKILL
 
-        if children is None:
+        killAll = children is None
+        if killAll:
             SysMgr.updateChildList()
             children = list(SysMgr.childList)
+        else:
+            children = list(children)
 
         SysMgr.terminateTasks(children, sig, group, descendants=descendants)
 
         if clear:
-            SysMgr.clearChildList()
+            if killAll:
+                SysMgr.clearChildList()
+            else:
+                for pid in children:
+                    SysMgr.childList.pop(pid, None)
+                    try:
+                        SysMgr.childList.pop(int(pid), None)
+                    except (ValueError, TypeError):
+                        pass
+                    SysMgr.childList.pop(str(pid), None)
 
         if not wait:
             return
@@ -132555,7 +132574,7 @@ class BpfMgr(object):
         total = sum(buckets)
         if not total:
             return 0, 0
-        target = int(total * pct / 100.0)
+        target = max(1, min(total, int(-(-total * pct // 100))))
         cumsum = 0
         for i, cnt in enumerate(buckets):
             cumsum += cnt
@@ -148535,6 +148554,7 @@ class BpfMgr(object):
                     elif _snoop_mode == "hwbrk":
                         # Resolve address for HWBRK #
                         _hwbrk_addr = None
+                        _hwbrk_pid = -1
                         if _attach_target is None:
                             # kernel function: read address from kallsyms #
                             FuncPerfMgr._loadKallsyms()
@@ -148552,9 +148572,6 @@ class BpfMgr(object):
                                 )
                         else:
                             # user-space: need single PID from PIDFILTER #
-                            _hwbrk_pids = list(
-                                BpfMgr._tgid_filter_fd and [] or []
-                            )
                             _pf = SysMgr.environList.get("PIDFILTER")
                             _hwbrk_pid = int(_pf[0]) if _pf else -1
                             if _hwbrk_pid < 0:
@@ -148579,7 +148596,12 @@ class BpfMgr(object):
                         )
                         if prog_fd < 0:
                             raise Exception("loadProg failed")
-                        BpfMgr.attachHwbrk(prog_fd, _hwbrk_addr)
+                        if _hwbrk_pid >= 0:
+                            BpfMgr.attachHwBrkTask(
+                                prog_fd, _hwbrk_addr, _hwbrk_pid
+                            )
+                        else:
+                            BpfMgr.attachHwbrk(prog_fd, _hwbrk_addr)
                     _n_attached += 1
                 except SystemExit:
                     raise
@@ -156847,10 +156869,10 @@ class BpfMgr(object):
                             data_size,
                             debug_id,
                         ) = struct.unpack("<IIIIIIIII", raw[:36])
-                        # -g / PROCCOMMFILTER: match by from_proc comm #
+                        # -g / PROCCOMMFILTER: match by from_thread/from_proc/from_comm #
                         from_comm = _get_comm(from_proc)
                         if not BpfMgr._matchesFilter(
-                            from_proc, from_proc, from_comm
+                            from_thread, from_proc, from_comm
                         ):
                             continue
                         if _proccomm_pats and not BpfMgr._patOk(
@@ -160637,7 +160659,28 @@ class BpfMgr(object):
                     BpfMgr.mapDelete(_c_fd, raw_k)
                 return items
 
-            def _build_tables(tn, items):
+            def _drain_comm_map():
+                """Drain shared cs_comm BPF HASH map once per tick so exited
+                threads do not saturate the 65536-entry map across long runs."""
+                tid_comm = {}
+                if _comm_map_fd >= 0:
+                    keys = []
+                    for _rk, _rv in BpfMgr.iterMap(_comm_map_fd, 4, 16):
+                        _t = struct.unpack_from("<I", _rk, 0)[0]
+                        # split at first \x00: bpf_get_current_comm (strlcpy-based)
+                        # does NOT zero-fill bytes after null terminator #
+                        tid_comm[_t] = (
+                            _rv.split(b"\x00")[0].decode(
+                                "utf-8", errors="replace"
+                            )
+                            or "?"
+                        )
+                        keys.append(_rk)
+                    for _rk in keys:
+                        BpfMgr.mapDelete(_comm_map_fd, _rk)
+                return tid_comm
+
+            def _build_tables(tn, items, tid_comm=None):
                 """Build callTable/btTable from stack items for one event type.
                 Stack order: kernel probe point first → kernel callers → user callers →
                   [TYPE attr] → comm[tid] (root/outermost).
@@ -160694,19 +160737,10 @@ class BpfMgr(object):
                         _d[bt_str] = _d.get(bt_str, 0) + count
                 elif add_task_stack:
                     # task_key mode: items = {(kstack_id, tid): count}
-                    # Build tid→comm from BPF comm_map (captured at kprobe time) #
-                    _tid_comm = {}
-                    if _comm_map_fd >= 0:
-                        for _rk, _rv in BpfMgr.iterMap(_comm_map_fd, 4, 16):
-                            _t = struct.unpack_from("<I", _rk, 0)[0]
-                            # split at first \x00: bpf_get_current_comm (strlcpy-based)
-                            # does NOT zero-fill bytes after null terminator #
-                            _tid_comm[_t] = (
-                                _rv.split(b"\x00")[0].decode(
-                                    "utf-8", errors="replace"
-                                )
-                                or "?"
-                            )
+                    # Reuse tid→comm drained once per tick from BPF comm_map #
+                    _tid_comm = (
+                        tid_comm if tid_comm is not None else _drain_comm_map()
+                    )
                     for (kstack_id, tid), count in items.items():
                         kframes = BpfMgr.resolveKernelStack(
                             stk_fd, kstack_id, max_depth
@@ -160767,8 +160801,9 @@ class BpfMgr(object):
                     _cond_met = True
 
                 if stack_mode:
-                    # Read stack items per enabled type #
+                    # Read stack items per enabled type and drain cs_comm once #
                     _stk_data = {tn: _read_stk_items(tn) for tn in _stk}
+                    _tick_tid_comm = _drain_comm_map()
 
                     # Collect counts for all 3 types (stack sum or array counter) #
                     hits = (
@@ -160832,7 +160867,9 @@ class BpfMgr(object):
                                     else misses if _tn == "miss" else dirty
                                 )
                                 _total_stk += _tn_total
-                                _ct, _bt = _build_tables(_tn, _stk_data[_tn])
+                                _ct, _bt = _build_tables(
+                                    _tn, _stk_data[_tn], _tick_tid_comm
+                                )
                                 for _leaf, _info in _ct.items():
                                     if _leaf in _merged_call:
                                         _merged_call[_leaf]["cnt"] += _info[
@@ -167760,6 +167797,9 @@ class BpfMgr(object):
             start_ts = None
         return start_ts, hdr_sz
 
+    BLF_MAX_DEPTH = 8
+    BLF_MAX_CONTAINER_BYTES = 64 * 1024 * 1024
+
     @staticmethod
     def _canBlfRead(path):
         """Generator: yields (ts_ns, channel, can_id_raw, dlc, data) from BLF.
@@ -167783,7 +167823,7 @@ class BpfMgr(object):
         # LOG_CONTAINER payload: compress(H)+reserved(6s)+uncomp_sz(I)+reserved(4s)
         CTR_FLD = struct.Struct("<H6xI4x")  # 16B
 
-        def _iter_objs(buf):
+        def _iter_objs(buf, depth=0):
             end = len(buf)
             off = 0
             while off + 16 <= end:
@@ -167793,7 +167833,7 @@ class BpfMgr(object):
                 sig, hdr_sz, ver, obj_sz, obj_type = OBJ_HDR.unpack_from(
                     buf, p
                 )
-                if obj_sz < hdr_sz or p + obj_sz > end:
+                if hdr_sz < 16 or obj_sz < hdr_sz or p + obj_sz > end:
                     off = p + 4
                     continue
                 ts_ns = 0
@@ -167812,15 +167852,30 @@ class BpfMgr(object):
                     if pay + 16 > p + obj_sz:
                         off = p + obj_sz
                         continue
+                    if depth >= BpfMgr.BLF_MAX_DEPTH:
+                        SysMgr.printErr(
+                            "BLF: container nesting depth limit (%d) exceeded at offset %d"
+                            % (BpfMgr.BLF_MAX_DEPTH, p)
+                        )
+                        off = p + obj_sz
+                        continue
                     compress, uncomp_sz = CTR_FLD.unpack_from(buf, pay)
                     raw_comp = buf[pay + 16 : p + obj_sz]
                     try:
-                        inner = (
-                            zlib.decompress(raw_comp)
-                            if compress == ZLIB_METHOD
-                            else raw_comp
-                        )
-                        for _o in _iter_objs(inner):
+                        if compress == ZLIB_METHOD:
+                            limit = BpfMgr.BLF_MAX_CONTAINER_BYTES
+                            dobj = zlib.decompressobj()
+                            inner = dobj.decompress(raw_comp, limit + 1)
+                            if len(inner) > limit or dobj.unconsumed_tail:
+                                SysMgr.printErr(
+                                    "BLF: container decompressed size limit (%d) exceeded at offset %d"
+                                    % (limit, p)
+                                )
+                                off = p + obj_sz
+                                continue
+                        else:
+                            inner = raw_comp
+                        for _o in _iter_objs(inner, depth + 1):
                             yield _o
                     except Exception:
                         SysMgr.printErr(
@@ -170295,10 +170350,8 @@ class BpfMgr(object):
                         )
                     else:
                         fname_bpf = ""
-                    # -g filter
-                    if SysMgr.filterGroup and not UtilMgr.isValidStr(
-                        bpf_comm, SysMgr.filterGroup
-                    ):
+                    # -g filter (supports comm, numeric PID, and ^negation) #
+                    if not BpfMgr._matchesFilter(tgid, tgid, bpf_comm):
                         keys_seen.append(_kb)
                         continue
                     # CONDCNTBT/CONDCNTLT filter
@@ -170769,9 +170822,9 @@ class BpfMgr(object):
                         comm = comm_raw[: _cn if _cn >= 0 else 16].decode(
                             "utf-8", errors="replace"
                         )
-                        # -g filter #
-                        if SysMgr.filterGroup and not UtilMgr.isValidStr(
-                            comm, SysMgr.filterGroup
+                        # -g filter (supports comm, numeric PID/TID, and ^negation) #
+                        if not BpfMgr._matchesFilter(
+                            pid_tgid & 0xFFFFFFFF, tgid, comm
                         ):
                             continue
                         _fn = fname_raw.find(b"\x00")
@@ -173271,64 +173324,52 @@ class DbusMgr(object):
 
             euidOrig = _setEuid()
 
-        conn = dbusObj.dbus_bus_get_private(busType, DbusMgr.getErrP())
-        if conn:
-            conn = dbusObj.dbus_connection_ref(conn)
-        else:
-            if ADDRENV in os.environ:
-                addr = os.environ[ADDRENV]
-                addr = c_char_p(addr.encode())
-                conn = dbusObj.dbus_connection_open(addr, DbusMgr.getErrP())
-            elif tid:
-                os.seteuid(euidOrig)
-
-                envList = SysMgr.getEnv(tid)
-                for env in envList:
-                    if env.startswith(ADDRENV):
-                        saddr = UtilMgr.lstrip(env, ADDRENV)[1:]
-                        renv = saddr.encode()
-                        addr = c_char_p(renv)
-                        conn = dbusObj.dbus_connection_open(
-                            addr, DbusMgr.getErrP()
-                        )
-                        break
-
+        ret = None
+        try:
+            conn = dbusObj.dbus_bus_get_private(busType, DbusMgr.getErrP())
             if conn:
                 conn = dbusObj.dbus_connection_ref(conn)
-                ret = dbusObj.dbus_bus_set_unique_name(
-                    c_void_p(conn), c_char_p(name)
-                )
-                ret = dbusObj.dbus_bus_get_unique_name(c_void_p(conn))
-                ret = dbusObj.dbus_bus_register(
-                    c_void_p(conn), DbusMgr.getErrP()
-                )
-                if not ret:
+            else:
+                if ADDRENV in os.environ:
+                    addr = os.environ[ADDRENV]
+                    addr = c_char_p(addr.encode())
+                    conn = dbusObj.dbus_connection_open(addr, DbusMgr.getErrP())
+                elif tid:
+                    os.seteuid(euidOrig)
+
+                    envList = SysMgr.getEnv(tid)
+                    for env in envList:
+                        if env.startswith(ADDRENV):
+                            saddr = UtilMgr.lstrip(env, ADDRENV)[1:]
+                            renv = saddr.encode()
+                            addr = c_char_p(renv)
+                            conn = dbusObj.dbus_connection_open(
+                                addr, DbusMgr.getErrP()
+                            )
+                            break
+
+                if conn:
+                    conn = dbusObj.dbus_connection_ref(conn)
+                    dbusObj.dbus_bus_set_unique_name(
+                        c_void_p(conn), c_char_p(name)
+                    )
+                    dbusObj.dbus_bus_get_unique_name(c_void_p(conn))
+                    regRet = dbusObj.dbus_bus_register(
+                        c_void_p(conn), DbusMgr.getErrP()
+                    )
+                    if not regRet:
+                        SysMgr.printWarn(
+                            "failed to register D-Bus %s bus for %s because %s"
+                            % (bus, procInfo, DbusMgr.getErrInfo())
+                        )
+                        return None
+                else:
                     SysMgr.printWarn(
-                        "failed to register D-Bus %s bus for %s because %s"
+                        "failed to get D-Bus %s bus for %s because %s"
                         % (bus, procInfo, DbusMgr.getErrInfo())
                     )
                     return None
-            else:
-                SysMgr.printWarn(
-                    "failed to get D-Bus %s bus for %s because %s"
-                    % (bus, procInfo, DbusMgr.getErrInfo())
-                )
-                return None
 
-        """
-        # request name #
-        DBUS_NAME_FLAG_ALLOW_REPLACEMENT = c_uint(0x1)
-        DBUS_NAME_FLAG_REPLACE_EXISTING = c_uint(0x2)
-        ret = dbusObj.dbus_bus_request_name(
-            conn, c_char_p(name), DBUS_NAME_FLAG_REPLACE_EXISTING,
-            DbusMgr.getErrP())
-        if ret < 0:
-            SysMgr.printWarn(
-                "failed to request D-Bus bus name to %s for %s because %s" % \
-                    (name.decode(), procInfo, DbusMgr.getErrInfo()))
-        """
-
-        try:
             ret = conn
 
             if dbusObj.dbus_connection_get_is_connected(conn) == 0:
@@ -173356,8 +173397,8 @@ class DbusMgr(object):
             except:
                 pass
 
-            if ret:
-                DbusMgr.connCache[bus] = ret
+        if ret:
+            DbusMgr.connCache[bus] = ret
 
         return ret
 
@@ -186893,6 +186934,8 @@ typedef struct {
             elif self.mode == "break":
                 try:
                     prev, total, tmin, tmax = self.bpcallStat[sym]
+                    if tmin is None:
+                        tmin = 0
                     average = total / cnt
                 except:
                     prev = total = tmin = tmax = average = 0
@@ -189334,18 +189377,18 @@ typedef struct {
 
         return clist
 
-    def updateBpStat(self, sym, tdiff=0):
+    def updateBpStat(self, sym, tdiff=None):
         try:
             prev, ttotal, tmin, tmax = self.bpcallStat[sym]
 
-            if tdiff == 0:
+            if tdiff is None:
                 self.interDiff = tdiff = self.vdiff - prev
             ttotal += tdiff
 
             if tmax < tdiff:
                 tmax = tdiff
 
-            if tmin == 0 or tmin > tdiff:
+            if tmin is None or tmin > tdiff:
                 tmin = tdiff
 
             self.bpcallStat[sym] = [self.vdiff, ttotal, tmin, tmax]
@@ -189356,7 +189399,7 @@ typedef struct {
         except SystemExit:
             sys.exit(0)
         except:
-            self.bpcallStat[sym] = [self.vdiff, 0, 0, 0]
+            self.bpcallStat[sym] = [self.vdiff, 0, None, 0]
 
     def getTraceBtStr(
         self,
@@ -215322,17 +215365,18 @@ class TaskAnalyzer(object):
             SysMgr.printWarn("failed to parse sysinfo", True, True)
 
         if "TIMELINERANGE" in SysMgr.environList:
-            vals = SysMgr.environList["TIMELINERANGE"][0].split(":", 1)
+            rawVal = SysMgr.environList["TIMELINERANGE"][0]
+            vals = rawVal.split(":")
             try:
                 vals = list(map(long, vals))
                 if not (2 <= len(vals) <= 3):
                     raise Exception("wrong input number")
+                if len(vals) == 3 and vals[2] == 0:
+                    raise Exception("step cannot be 0")
             except SystemExit:
                 sys.exit(0)
             except:
-                SysMgr.printErr(
-                    "wrong TIMELINERANGE %s" % ":".join(vals), True
-                )
+                SysMgr.printErr("wrong TIMELINERANGE %s" % rawVal, True)
                 sys.exit(-1)
 
             start, end = vals[:2]
@@ -216457,7 +216501,7 @@ class TaskAnalyzer(object):
                     ax.set_ylim(top=long(ymaxval))
                     ymax = long(ymaxval)
                 else:
-                    ymax = long(min(ax.get_yticks().tolist()))
+                    ymax = long(max(ax.get_yticks().tolist()))
 
             if adjust:
                 ymin = long(ymin)
@@ -236825,7 +236869,7 @@ function isAutoNamedPlot(name) {{
                             "usage": 0,
                             "count": 0,
                             "err": 0,
-                            "min": 0,
+                            "min": None,
                             "max": 0,
                             "average": 0,
                         },
@@ -236836,7 +236880,7 @@ function isAutoNamedPlot(name) {{
                     totalInfo[sysId]["err"] += val["err"]
 
                     if (
-                        totalInfo[sysId]["min"] == 0
+                        totalInfo[sysId]["min"] is None
                         or totalInfo[sysId]["min"] > val["min"]
                     ):
                         totalInfo[sysId]["min"] = val["min"]
@@ -236889,7 +236933,7 @@ function isAutoNamedPlot(name) {{
                     "%.6f" % val["usage"],
                     convNum(val["count"]),
                     convNum(val["err"]),
-                    "%.6f" % val["min"],
+                    "%.6f" % (val["min"] if val["min"] is not None else 0),
                     "%.6f" % val["max"],
                     "%.6f" % val["average"],
                 )
@@ -237424,8 +237468,8 @@ function isAutoNamedPlot(name) {{
                             " ",
                             " ",
                             convSize(stats["size"]),
-                            convNum(op["count"]),
-                            convNum(op["time"], True, 3),
+                            convNum(stats["count"]),
+                            convNum(stats["time"], True, 3),
                             path,
                         )
                     )
@@ -247935,6 +247979,8 @@ function isAutoNamedPlot(name) {{
             if nrFd > SysMgr.fdHighThr:
                 nrFd = convColor(nrFd, "RED", 6)
             elif nrFd == 0:
+                if SysMgr.sort == "p":
+                    continue
                 break
 
             procInfo = "%s|%s\n" % (
@@ -250123,8 +250169,8 @@ function isAutoNamedPlot(name) {{
                     fd.seek(0)
 
                     for item in fd.readlines():
-                        attr, value = item[:-1].split("=")
-                        self.gpuData[target][attr] = value
+                        attr, val = item[:-1].split("=")
+                        self.gpuData[target][attr] = val
 
                     # save GPU load #
                     if "load" not in value:
@@ -250148,19 +250194,19 @@ function isAutoNamedPlot(name) {{
                     # save GPU load #
                     value = {}
                     try:
-                        fd = candList["load"] = open(
+                        with open(
                             "%s/gpu_busy_percentage" % realCand, "r"
-                        )
-                        self.gpuData[target]["CUR_LOAD"] = long(
-                            fd.readline()[:-3]
-                        )
+                        ) as fd:
+                            self.gpuData[target]["CUR_LOAD"] = long(
+                                fd.readline()[:-3]
+                            )
                     except SystemExit:
                         sys.exit(0)
                     except:
-                        fd = candList["load"] = open("%s/gpu_load" % cand, "r")
-                        self.gpuData[target]["CUR_LOAD"] = long(
-                            fd.readline()[:-1]
-                        )
+                        with open("%s/gpu_load" % cand, "r") as fd:
+                            self.gpuData[target]["CUR_LOAD"] = long(
+                                fd.readline()[:-1]
+                            )
 
                 # SAMSUNG #
                 elif gpuName.startswith("SAMSUNG"):
@@ -250172,10 +250218,10 @@ function isAutoNamedPlot(name) {{
                     # save GPU load for last 30ms #
                     value = {}
                     try:
-                        fd = candList["load"] = open(
-                            "%s/gpu_active_rate" % cand, "r"
-                        )
-                        self.gpuData[target]["CUR_LOAD"] = long(fd.readline())
+                        with open("%s/gpu_active_rate" % cand, "r") as fd:
+                            self.gpuData[target]["CUR_LOAD"] = long(
+                                fd.readline()
+                            )
                     except SystemExit:
                         sys.exit(0)
                     except:
@@ -250191,6 +250237,11 @@ function isAutoNamedPlot(name) {{
                         cpath = "%s/%s" % (nodePath, cf)
                         if not os.path.exists(cpath):
                             continue
+                        if cn in candList:
+                            try:
+                                candList[cn].close()
+                            except:
+                                pass
                         candList[cn] = open(cpath, "r")
                     fd = candList[cn]
                     fd.seek(0)
@@ -256188,22 +256239,34 @@ function isAutoNamedPlot(name) {{
                 "m": "rss",
                 "p": "mainID",
                 "N": "comm",
-                "f": "num_fds",
+                "f": "nrFds",
                 "r": "runtime",
                 "P": "nice",
-                "C": "num_ctx_switches",
+                "C": "yieldDiff",
             }[SysMgr.sort]
         except SystemExit:
             sys.exit(0)
         except:
             sortVal = "ttimeDiff"
 
+        def _sortKey(item):
+            val = item[1].get(sortVal, 0)
+            if sortVal == "nice":
+                if isinstance(val, (int, float)):
+                    return (1, val)
+                if val == " ":
+                    return (1, 0)
+                return (0, str(val))
+            if sortVal == "comm":
+                return str(val)
+            return val
+
         # print stats #
         printCnt = 0
         uptimeDiff = SysMgr.uptimeDiff
         for pid, value in sorted(
             self.procData.items(),
-            key=lambda e: e[1][sortVal],
+            key=_sortKey,
             reverse=True,
         ):
             # CPU #
@@ -264123,8 +264186,14 @@ function isAutoNamedPlot(name) {{
                         slope = (n * sxy - sx * sy) / denom
                         intercept = (sy - slope * sx) / n
 
-                        # only predict for rising trends #
-                        if slope <= 0:
+                        comp = cond.get("comp", "big")
+                        if comp == "big":
+                            if slope <= 0:
+                                continue
+                        elif comp == "less":
+                            if slope >= 0:
+                                continue
+                        else:
                             continue
 
                         # projected value at now + predictWin (using centered x) #
@@ -264139,11 +264208,14 @@ function isAutoNamedPlot(name) {{
                         except:
                             continue
 
-                        comp = cond.get("comp", "big")
                         if (
                             comp == "big"
                             and futureVal >= threshold
                             and val < threshold
+                        ) or (
+                            comp == "less"
+                            and futureVal <= threshold
+                            and val > threshold
                         ):
                             SysMgr.printWarn(
                                 "PREDICT: %s.%s will reach %.1f in ~%.0fs "
@@ -264812,24 +264884,24 @@ function isAutoNamedPlot(name) {{
 
                     elif attr == "size":
                         files = UtilMgr.convPath(path)
-                        if files:
-                            try:
-                                value[attr] = UtilMgr.convUnit2Size(
-                                    value[attr]
-                                )
-                            except:
-                                SysMgr.printWarn(
-                                    "wrong file threshold value '%s' for %s"
-                                    % (value[attr], attr),
-                                    True,
-                                )
-                                continue
+                        if not files:
+                            continue
 
-                            size = 0
-                            for item in files:
-                                size += UtilMgr.getFileSize(item, False)
+                        try:
+                            value[attr] = UtilMgr.convUnit2Size(value[attr])
+                        except:
+                            SysMgr.printWarn(
+                                "wrong file threshold value '%s' for %s"
+                                % (value[attr], attr),
+                                True,
+                            )
+                            continue
 
-                            # TODO: handle dir #
+                        size = 0
+                        for item in files:
+                            size += UtilMgr.getFileSize(item, False)
+
+                        # TODO: handle dir #
 
                         target = size
 
