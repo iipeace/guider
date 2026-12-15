@@ -37006,6 +37006,7 @@ class LLMMgr(object):
                         "SwapTotal",
                         "SwapFree",
                         "Slab",
+                        "Balloon",
                         "Committed_AS",
                         "AnonHugePages",
                     ]
@@ -40520,18 +40521,33 @@ class AndroidMgr(object):
 
             memData = SysMgr.getMemDict()
 
-            def _getStatStr(memData, totalStr, freeStr):
+            def _getStatStr(memData, totalStr, freeStr, balloonStr=None):
                 total = memData.get(totalStr, 0) << 10
                 free = memData.get(freeStr, 0) << 10
-                used = total - free
-                per = (used / float(total) * 100) if total else 0
-                return "%s/%s(%.1f%%)" % (
+                # balloon pages are reclaimed by the host, not guest usage #
+                balloon = (
+                    memData.get(balloonStr, 0) << 10 if balloonStr else 0
+                )
+                effTotal = total - balloon
+                if effTotal <= 0:
+                    effTotal = total
+                    balloon = 0
+                used = effTotal - free
+                if used < 0:
+                    used = 0
+                per = (used / float(effTotal) * 100) if effTotal else 0
+                stat = "%s/%s(%.1f%%)" % (
                     convSize(used),
-                    convSize(total),
+                    convSize(effTotal),
                     per,
                 )
+                if balloon > 0:
+                    stat += "+Balloon:%s" % convSize(balloon)
+                return stat
 
-            ramStat = _getStatStr(memData, "MemTotal", "MemAvailable")
+            ramStat = _getStatStr(
+                memData, "MemTotal", "MemAvailable", "Balloon"
+            )
             swapStat = _getStatStr(memData, "SwapTotal", "SwapFree")
         else:
             ramStat = swapStat = ""
@@ -62443,9 +62459,14 @@ Commands:
             ) or SysMgr.getMemDict()
             total_kb = mem.get("MemTotal", 0)
             avail_kb = mem.get("MemAvailable", mem.get("MemFree", 0))
+            # balloon pages are reclaimed by the host, not guest usage #
+            balloon_kb = mem.get("Balloon", 0)
             result["mem_total_mb"] = total_kb >> 10
-            result["mem_used_mb"] = (total_kb - avail_kb) >> 10
+            result["mem_used_mb"] = max(
+                total_kb - avail_kb - balloon_kb, 0
+            ) >> 10
             result["mem_avail_mb"] = avail_kb >> 10
+            result["mem_balloon_mb"] = balloon_kb >> 10
             result["swap_total_mb"] = mem.get("SwapTotal", 0) >> 10
             result["swap_free_mb"] = mem.get("SwapFree", 0) >> 10
         except SystemExit:
@@ -115224,7 +115245,13 @@ Key Value List:
 
             conv = UtilMgr.convSize2Unit
             memTotal = conv(memData["MemTotal"] << 10)
-            memTotalFloat = float(memData["MemTotal"])
+            # percentages use the effective total excluding balloon
+            # pages reclaimed by the host #
+            memTotalFloat = float(
+                memData["MemTotal"] - memData.get("Balloon", 0)
+            )
+            if memTotalFloat <= 0:
+                memTotalFloat = float(memData["MemTotal"])
             memFree = conv(memData["MemFree"] << 10)
             memFreePer = (memData["MemFree"] / memTotalFloat) * 100
 
@@ -115276,6 +115303,10 @@ Key Value List:
                 ("KernelStack", "KStack"),
             ]
             extParts = []
+            if memData.get("Balloon", 0) > 0:
+                extParts.append(
+                    "Balloon: %s" % conv(memData["Balloon"] << 10)
+                )
             for key, label in extFields:
                 try:
                     kb = memData[key]
@@ -128788,6 +128819,17 @@ Key Value List:
             b["Mlocked"] = "0"
             a["Mlocked"] = "0"
 
+        # virtio-balloon: pages reclaimed by the host, counted in
+        # MemTotal but not usable by the guest #
+        try:
+            b["Balloon"]
+        except:
+            b["Balloon"] = "0"
+        try:
+            a["Balloon"]
+        except:
+            a["Balloon"] = "0"
+
         convSize = UtilMgr.convSize2Unit
 
         lineLen = len(oneLine)
@@ -128843,18 +128885,44 @@ Key Value List:
                     " ",
                 )
             )
+        if long(b["Balloon"]) > 0 or long(a["Balloon"]) > 0:
+            SysMgr.infoBufferPrint(
+                "[BALLOON] %9s %10s %122s|"
+                % (
+                    convSize(long(a["Balloon"]) << 10),
+                    " ",
+                    " ",
+                )
+            )
         SysMgr.infoBufferPrint(oneLine[:lineLen])
 
+        # exclude balloon pages: reclaimed by the host, not guest usage #
         if "MemAvailable" in b:
-            membUsage = long(b["MemTotal"]) - long(b["MemAvailable"])
+            membUsage = (
+                long(b["MemTotal"])
+                - long(b["MemAvailable"])
+                - long(b["Balloon"])
+            )
         else:
-            membUsage = long(b["MemTotal"]) - long(b["MemFree"])
+            membUsage = (
+                long(b["MemTotal"]) - long(b["MemFree"]) - long(b["Balloon"])
+            )
+        if membUsage < 0:
+            membUsage = 0
         swapbUsage = long(b["SwapTotal"]) - long(b["SwapFree"])
 
         if "MemAvailable" in b:
-            memaUsage = long(a["MemTotal"]) - long(a["MemAvailable"])
+            memaUsage = (
+                long(a["MemTotal"])
+                - long(a["MemAvailable"])
+                - long(a["Balloon"])
+            )
         else:
-            memaUsage = long(a["MemTotal"]) - long(a["MemFree"])
+            memaUsage = (
+                long(a["MemTotal"]) - long(a["MemFree"]) - long(a["Balloon"])
+            )
+        if memaUsage < 0:
+            memaUsage = 0
         swapaUsage = long(a["SwapTotal"]) - long(a["SwapFree"])
 
         SysMgr.infoBufferPrint(
@@ -128948,6 +129016,7 @@ Key Value List:
                 "sreclaimable": convSize(long(a["SReclaimable"]) << 10),
                 "sunreclaimable": convSize(long(a["SUnreclaim"]) << 10),
                 "mlock": convSize(long(a["Mlocked"]) << 10),
+                "balloon": convSize(long(a["Balloon"]) << 10),
             }
 
             if "MemAvailable" in a:
@@ -158429,7 +158498,12 @@ class BpfMgr(object):
             cpu_pct = 0.0
         md = SysMgr.getMemDict()
         avail_mb = md.get("MemAvailable", md.get("MemFree", 0)) >> 10
-        used_mb = (md.get("MemTotal", 0) >> 10) - avail_mb
+        # exclude balloon pages reclaimed by the host from used memory #
+        used_mb = (
+            (md.get("MemTotal", 0) - md.get("Balloon", 0)) >> 10
+        ) - avail_mb
+        if used_mb < 0:
+            used_mb = 0
         return (
             BpfMgr._checkSampCond(samp_cond, cpu_pct, used_mb, avail_mb),
             idle_curr,
@@ -250893,11 +250967,26 @@ function isAutoNamedPlot(name) {{
             totalMem = 0
             failedStat.append("MemTotal")
 
+        # virtio-balloon: pages reclaimed by the host are counted in
+        # MemTotal but unusable, so base percentages on the effective
+        # total and keep balloon out of the kernel-memory residual #
+        try:
+            balloonMem = memData.get("Balloon", 0) >> kbshift
+        except SystemExit:
+            sys.exit(0)
+        except:
+            balloonMem = 0
+        effTotalMem = totalMem - balloonMem
+        if effTotalMem <= 0:
+            effTotalMem = totalMem
+
         # free memory #
         try:
             freeMem = memData["MemFree"] >> kbshift
             freeMemDiff = freeMem - (prevMemData["MemFree"] >> kbshift)
-            freeMemPer = long(((totalMem - freeMem) / float(totalMem)) * 100)
+            freeMemPer = long(
+                ((effTotalMem - freeMem) / float(effTotalMem)) * 100
+            )
         except SystemExit:
             sys.exit(0)
         except:
@@ -250925,7 +251014,9 @@ function isAutoNamedPlot(name) {{
             else:
                 availMemDiff = 0
 
-            availMemPer = long(((totalMem - availMem) / float(totalMem)) * 100)
+            availMemPer = long(
+                ((effTotalMem - availMem) / float(effTotalMem)) * 100
+            )
         except SystemExit:
             sys.exit(0)
         except:
@@ -251025,7 +251116,7 @@ function isAutoNamedPlot(name) {{
         # kernel memory #
         try:
             totalKernelMem = totalMem - (
-                totalAnonMem + totalCacheMem + freeMem
+                totalAnonMem + totalCacheMem + freeMem + balloonMem
             )
             if totalKernelMem < 0:
                 totalKernelMem = 0
@@ -251256,6 +251347,7 @@ function isAutoNamedPlot(name) {{
                 ("pgMlock", pgMlock),
                 ("cmaFree", cmaFreeMem),
                 ("cmaDev", cmaDevMem),
+                ("balloon", balloonMem),
             ):
                 self.addSysInterval("mem", mn, mv)
 
@@ -253856,6 +253948,19 @@ function isAutoNamedPlot(name) {{
         except:
             swapTotal = 0
 
+        # virtio-balloon reclaimed by the host (shown only when present) #
+        try:
+            balloonMem = self.memData.get("Balloon", 0)
+            if balloonMem > 0:
+                balloonstr = " [Balloon: %s]" % convSize(balloonMem << 10)
+            else:
+                balloonstr = ""
+        except SystemExit:
+            sys.exit(0)
+        except:
+            balloonMem = 0
+            balloonstr = ""
+
         # battery #
         try:
             if SysMgr.battery:
@@ -253897,7 +254002,7 @@ function isAutoNamedPlot(name) {{
                 (
                     "%s [Time: %7.3f] [Inter: %.1f]%s [Ctxt: %d] "
                     "[Life: +%d/-%d]%s%s[IRQ: %d] [Core: %d]%s [Task: %d/%d] "
-                    "[Load: %s] [Free: %s] [RAM: %s] [Swap: %s]%s%s%s\n"
+                    "[Load: %s] [Free: %s]%s [RAM: %s] [Swap: %s]%s%s%s\n"
                 )
                 % (
                     title,
@@ -253916,6 +254021,7 @@ function isAutoNamedPlot(name) {{
                     self.nrThread,
                     loadavg,
                     memFree,
+                    balloonstr,
                     memTotal,
                     swapTotal,
                     battery,
@@ -253947,6 +254053,7 @@ function isAutoNamedPlot(name) {{
             jsonData["nrANR"] = nrANR
             jsonData["nrBootANR"] = SysMgr.nrBootANR
             jsonData["nrTotalANR"] = SysMgr.nrTotalANR
+            jsonData["balloonKB"] = balloonMem
 
             if battery:
                 try:
