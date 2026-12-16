@@ -115251,6 +115251,10 @@ Key Value List:
 
             conv = UtilMgr.convSize2Unit
             memTotal = conv(memData["MemTotal"] << 10)
+            if memData.get("Balloon", 0) > 0:
+                memTotal += " (effective %s)" % conv(
+                    max(memData["MemTotal"] - memData["Balloon"], 0) << 10
+                )
             # percentages use the effective total excluding balloon
             # pages reclaimed by the host #
             memTotalFloat = float(
@@ -123748,6 +123752,10 @@ Key Value List:
             convSize = UtilMgr.convSize2Unit
             convNum = UtilMgr.convNum
 
+            # per-node meminfo has no Balloon field; the global value
+            # can only be attributed exactly on single-node systems #
+            balloonKb = SysMgr.getMemDict().get("Balloon", 0)
+
             lineLen = 88
             SysMgr.infoBufferPrint("\n[NUMA Info]\n%s" % twoLine[:lineLen])
             SysMgr.infoBufferPrint(
@@ -123788,6 +123796,8 @@ Key Value List:
                             memfree = val
 
                 memused = memtotal - memfree
+                if len(nodes) == 1 and balloonKb > 0:
+                    memused = max(memused - balloonKb, 0)
                 SysMgr.infoBufferPrint(
                     "{0:>6} | {1:>20} | {2:>16} | {3:>16} | {4:>16} |".format(
                         node,
@@ -123802,8 +123812,18 @@ Key Value List:
                         "cpulist": cpulist,
                         "mem_total_kb": memtotal,
                         "mem_free_kb": memfree,
+                        "mem_used_kb": memused,
                     }
 
+            if balloonKb > 0:
+                if len(nodes) > 1:
+                    SysMgr.infoBufferPrint(
+                        "MemUsed includes Balloon: %s "
+                        "(per-node breakdown not exposed)"
+                        % convSize(balloonKb << 10)
+                    )
+                if SysMgr.jsonEnable:
+                    jsonData["mem_balloon_kb"] = balloonKb
             SysMgr.infoBufferPrint(twoLine[:lineLen])
         except SystemExit:
             sys.exit(0)
