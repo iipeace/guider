@@ -7,7 +7,7 @@ __module__ = "guider"
 __credits__ = "Peace Lee"
 __license__ = "GPLv2"
 __version__ = "3.9.9"
-__revision__ = "261215"
+__revision__ = "261217"
 __maintainer__ = "Peace Lee"
 __email__ = "iipeace5@gmail.com"
 __repository__ = "https://github.com/iipeace/guider"
@@ -40525,9 +40525,7 @@ class AndroidMgr(object):
                 total = memData.get(totalStr, 0) << 10
                 free = memData.get(freeStr, 0) << 10
                 # balloon pages are reclaimed by the host, not guest usage #
-                balloon = (
-                    memData.get(balloonStr, 0) << 10 if balloonStr else 0
-                )
+                balloon = memData.get(balloonStr, 0) << 10 if balloonStr else 0
                 effTotal = total - balloon
                 if effTotal <= 0:
                     effTotal = total
@@ -48845,8 +48843,7 @@ class AndroidMgr(object):
         # process that never exits on its own and never gets SIGINT'd #
         isJavaDump = "JAVADUMP" in SysMgr.environList
         javaTarget = (
-            isJavaDump
-            and "JAVADUMPINTERVAL" not in SysMgr.environList
+            isJavaDump and "JAVADUMPINTERVAL" not in SysMgr.environList
         )
 
         # HEAPPROF and JAVADUMP combined used to silently drop heapConfig
@@ -62463,9 +62460,9 @@ Commands:
             # balloon pages are reclaimed by the host, not guest usage #
             balloon_kb = mem.get("Balloon", 0)
             result["mem_total_mb"] = total_kb >> 10
-            result["mem_used_mb"] = max(
-                total_kb - avail_kb - balloon_kb, 0
-            ) >> 10
+            result["mem_used_mb"] = (
+                max(total_kb - avail_kb - balloon_kb, 0) >> 10
+            )
             result["mem_avail_mb"] = avail_kb >> 10
             result["mem_balloon_mb"] = balloon_kb >> 10
             result["swap_total_mb"] = mem.get("SwapTotal", 0) >> 10
@@ -62976,7 +62973,9 @@ Commands:
             targetPid = int(pid)
             hasPrlimit = hasattr(SysMgr.libcObj, "prlimit")
             hasPrlimit64 = hasattr(SysMgr.libcObj, "prlimit64")
-            fieldType = c_uint64 if (not hasPrlimit and hasPrlimit64) else c_ulong
+            fieldType = (
+                c_uint64 if (not hasPrlimit and hasPrlimit64) else c_ulong
+            )
 
             class rlimit(Structure):
                 _fields_ = (("rlim_cur", fieldType), ("rlim_max", fieldType))
@@ -81810,6 +81809,7 @@ Examples:
         # {0:1} {1:1} "tc*.out" -q MEMANON
         # {0:1} {1:1} "tc*.out" -q MEMCACHE
         # {0:1} {1:1} "tc*.out" -q MEMKERNEL
+        # {0:1} {1:1} "tc*.out" -q MEMBALLOON
 
     - {2:1} using KB unit for system I/O stats
         # {0:1} {1:1} "tc*.out" -q KBUNIT
@@ -90354,9 +90354,8 @@ Key Value List:
                             else os.path.join(origOutPath, d)
                         )
                         candReal = os.path.realpath(cand)
-                        if (
-                            candReal != baseReal
-                            and not candReal.startswith(basePrefix)
+                        if candReal != baseReal and not candReal.startswith(
+                            basePrefix
                         ):
                             _printErr("'%s' is not in '%s'" % (d, origOutPath))
                             sys.exit(-1)
@@ -115314,9 +115313,7 @@ Key Value List:
             ]
             extParts = []
             if memData.get("Balloon", 0) > 0:
-                extParts.append(
-                    "Balloon: %s" % conv(memData["Balloon"] << 10)
-                )
+                extParts.append("Balloon: %s" % conv(memData["Balloon"] << 10))
             for key, label in extFields:
                 try:
                     kb = memData[key]
@@ -117509,7 +117506,9 @@ Key Value List:
     # control characters (C0, DEL and C1) are replaced in the table, so that #
     # a name can not inject a terminal sequence or a forged row #
     EVENT_RE_CTRL = re.compile(
-        r"[\x00-\x1f\x7f-\x9f]" if sys.version_info[0] >= 3 else r"[\x00-\x1f\x7f]"
+        r"[\x00-\x1f\x7f-\x9f]"
+        if sys.version_info[0] >= 3
+        else r"[\x00-\x1f\x7f]"
     )
 
     # dropbox tags of the crash, ANR and tombstone entries, and the stamp #
@@ -117518,7 +117517,9 @@ Key Value List:
     EVENT_RE_DROPBOX = re.compile(r"@\d{10,13}")
 
     # time prefixes of the kernel log lines other than '[sec.usec]' #
-    EVENT_RE_LOGCAT = re.compile(r"^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\.(\d+)\s+")
+    EVENT_RE_LOGCAT = re.compile(
+        r"^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\.(\d+)\s+"
+    )
     EVENT_RE_DMESGT = re.compile(
         r"^\[([A-Z][a-z]{2} [A-Z][a-z]{2}\s+\d{1,2} \d\d:\d\d:\d\d \d{4})\]\s*"
     )
@@ -117852,7 +117853,13 @@ Key Value List:
 
         isCg = m.group(1) == "CONSTRAINT_MEMCG"
         reason = "cgroup OOM" if isCg else "global OOM"
-        return ("OOM_KILL", msg[pos : pm.start()], pm.group(1), "SIGKILL", reason)
+        return (
+            "OOM_KILL",
+            msg[pos : pm.start()],
+            pm.group(1),
+            "SIGKILL",
+            reason,
+        )
 
     @staticmethod
     def getEventTrapWhat(tail):
@@ -117970,7 +117977,9 @@ Key Value List:
                     break
             SysMgr.eventLmkReg = re.compile(pattern or r"(?!)")
 
-        if SysMgr.eventLmkReg.search(msg) and SysMgr.EVENT_RE_LMKCTX.search(msg):
+        if SysMgr.eventLmkReg.search(msg) and SysMgr.EVENT_RE_LMKCTX.search(
+            msg
+        ):
             m = SysMgr.EVENT_RE_LMK.search(msg)
             if m:
                 reason = "low memory kill"
@@ -118657,9 +118666,7 @@ Key Value List:
 
         # drop the events of a time out of range (e.g. a broken stamp or a #
         # file name) before anything uses the time #
-        valid = [
-            e for e in events if 0 < e["time"] < SysMgr.EVENT_MAX_EPOCH
-        ]
+        valid = [e for e in events if 0 < e["time"] < SysMgr.EVENT_MAX_EPOCH]
         if len(valid) != len(events):
             if "SERVERTASK" not in SysMgr.environList:
                 SysMgr.printWarn(
@@ -118756,7 +118763,10 @@ Key Value List:
                 len(events),
                 twoLine,
                 fmt.format(
-                    *(head + ("KIND", "PROCESS(PID)", "SIGNAL", "REASON [SRC]"))
+                    *(
+                        head
+                        + ("KIND", "PROCESS(PID)", "SIGNAL", "REASON [SRC]")
+                    )
                 ),
                 oneLine,
             ),
@@ -118765,9 +118775,7 @@ Key Value List:
         for ev in events:
             cols = [ev["datetime"]]
             if showUptime:
-                cols.append(
-                    "%.3f" % ev["uptime"] if "uptime" in ev else "-"
-                )
+                cols.append("%.3f" % ev["uptime"] if "uptime" in ev else "-")
             cols += [
                 ev["kind"],
                 _procPid(ev),
@@ -134869,7 +134877,9 @@ class BpfMgr(object):
                         add_tgid_threads(tgid)
 
         fg_items = [
-            str(g).strip() for g in (SysMgr.filterGroup or []) if str(g).strip()
+            str(g).strip()
+            for g in (SysMgr.filterGroup or [])
+            if str(g).strip()
         ]
         if fg_items:
             has_filter = True
@@ -134899,7 +134909,11 @@ class BpfMgr(object):
                     if tgid in neg_pids:
                         continue
                     comm = SysMgr.getComm(tgid, default="")
-                    if neg_pats and comm and UtilMgr.isValidStr(comm, neg_pats):
+                    if (
+                        neg_pats
+                        and comm
+                        and UtilMgr.isValidStr(comm, neg_pats)
+                    ):
                         continue
                     if pos_pids or pos_pats:
                         if tgid not in pos_pids and not (
@@ -147938,13 +147952,9 @@ class BpfMgr(object):
         drawflame = "DRAWFLAME" in SysMgr.environList
         US = 8 if show_ustack else 0  # extra payload bytes for ustack_id
         show_entry = "SHOWRET" in SysMgr.environList
-        if show_entry and (
-            "TRACEPOINT" in SysMgr.environList or use_hwbrk
-        ):
+        if show_entry and ("TRACEPOINT" in SysMgr.environList or use_hwbrk):
             _mode_name = (
-                "TRACEPOINT"
-                if "TRACEPOINT" in SysMgr.environList
-                else "HWBRK"
+                "TRACEPOINT" if "TRACEPOINT" in SysMgr.environList else "HWBRK"
             )
             SysMgr.printWarn(
                 "bpfsnoop: SHOWRET is not supported with %s mode"
@@ -148866,6 +148876,7 @@ class BpfMgr(object):
                     proc_comm_cache[tgid] = comm
                     return comm
                 return proc_comm_cache.get(tgid, "?")
+
             kstack_sid_cache = (
                 {}
             )  # {kstack_id: [frame_str, ...]} avoids redundant BPF map lookups
@@ -160766,7 +160777,8 @@ class BpfMgr(object):
 
             def _drain_comm_map():
                 """Drain shared cs_comm BPF HASH map once per tick so exited
-                threads do not saturate the 65536-entry map across long runs."""
+                threads do not saturate the 65536-entry map across long runs.
+                """
                 tid_comm = {}
                 if _comm_map_fd >= 0:
                     keys = []
@@ -173438,7 +173450,9 @@ class DbusMgr(object):
                 if ADDRENV in os.environ:
                     addr = os.environ[ADDRENV]
                     addr = c_char_p(addr.encode())
-                    conn = dbusObj.dbus_connection_open(addr, DbusMgr.getErrP())
+                    conn = dbusObj.dbus_connection_open(
+                        addr, DbusMgr.getErrP()
+                    )
                 elif tid:
                     os.seteuid(euidOrig)
 
@@ -178587,10 +178601,14 @@ class DltAnalyzer(object):
                             size += DLT_ID_SIZE
 
                         if (
-                            dltObj.dlt_receiver_remove(byref(dltReceiver), size)
+                            dltObj.dlt_receiver_remove(
+                                byref(dltReceiver), size
+                            )
                             < 0
                         ):
-                            SysMgr.printErr("failed to remove data from buffer")
+                            SysMgr.printErr(
+                                "failed to remove data from buffer"
+                            )
                             sys.exit(-1)
 
                         if not read1stMsg:
@@ -206404,7 +206422,11 @@ Section header string table index: %d
                             break
 
                         augdict["personality"]["func"] = func
-                    elif char == "e" and idx + 1 < len(string) and string[idx + 1] == "h":
+                    elif (
+                        char == "e"
+                        and idx + 1 < len(string)
+                        and string[idx + 1] == "h"
+                    ):
                         pass
                     elif char == "h" and idx > 0 and string[idx - 1] == "e":
                         augpos += 1
@@ -211214,6 +211236,18 @@ class TaskAnalyzer(object):
 
             sdUnitList["BOOT"] = bootStat
 
+        # drop the all-zero Balloon rows when no input has a positive Balloon
+        # value, so that reports without Balloon keep the same rows and NrTask
+        # as before #
+        if not any(
+            any(gs.get("memBalloon", [])) for gs in statFileList.values()
+        ):
+            for gs in statFileList.values():
+                for key in ("memBalloon", "memBalloonL"):
+                    gs.get("sysUsage", {}).pop(key, None)
+            for key in ("memBalloon", "memBalloonL"):
+                unionSysList.pop(key, None)
+
         convNum = UtilMgr.convNum
         convColor = UtilMgr.convColor
         convSize = UtilMgr.convSize2Unit
@@ -214737,9 +214771,7 @@ class TaskAnalyzer(object):
                     if summaryMemCols and len(memStat) == len(summaryMemCols):
                         colMap = dict(zip(summaryMemCols, memStat))
                         memFree.append(
-                            long(
-                                colMap.get("avl", colMap.get("free", 0))
-                            )
+                            long(colMap.get("avl", colMap.get("free", 0)))
                         )
                         memAnon.append(long(colMap.get("user", 0)))
                         memCache.append(long(colMap.get("cache", 0)))
@@ -218233,9 +218265,7 @@ class TaskAnalyzer(object):
         summary += availMem
         data["memProcUsage"]["[Available]"] = {"rss": availMem}
 
-        balloonMem = (
-            data["memBalloon"][-1] if data.get("memBalloon") else 0
-        )
+        balloonMem = data["memBalloon"][-1] if data.get("memBalloon") else 0
         if balloonMem > 0:
             summary += balloonMem
             data["memProcUsage"]["[Balloon]"] = {"rss": balloonMem}
@@ -227028,7 +227058,13 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                     subNameList.append("Processor")
                     yname.append("%")
                 elif n.startswith(
-                    ("memFree", "memAnon", "memCache", "memKernel", "memBalloon")
+                    (
+                        "memFree",
+                        "memAnon",
+                        "memCache",
+                        "memKernel",
+                        "memBalloon",
+                    )
                 ):
                     if sum(v) == 0:
                         continue
@@ -227926,17 +227962,13 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
 
                 # System Kernel Memory #
                 if any(memKernel):
-                    lastsize, ymax = __drawSystemMem(
-                        memKernel, "purple", ymax
-                    )
+                    lastsize, ymax = __drawSystemMem(memKernel, "purple", ymax)
                     if lastsize is not None:
                         labelList.append("RAM Kernel - %s" % lastsize)
 
                 # System Balloon Memory #
                 if any(memBalloon):
-                    lastsize, ymax = __drawSystemMem(
-                        memBalloon, "brown", ymax
-                    )
+                    lastsize, ymax = __drawSystemMem(memBalloon, "brown", ymax)
                     if lastsize is not None:
                         labelList.append("RAM Balloon - %s" % lastsize)
 
@@ -239431,9 +239463,7 @@ function isAutoNamedPlot(name) {{
                         balloonBytes = convUnit2Size(
                             mb.group("balloon"), False
                         )
-                        shift = (
-                            10 if "KBUNIT" in SysMgr.environList else 20
-                        )
+                        shift = 10 if "KBUNIT" in SysMgr.environList else 20
                         procIntData["balloon"] = long(balloonBytes) >> shift
                     except SystemExit:
                         sys.exit(0)
@@ -240338,14 +240368,20 @@ function isAutoNamedPlot(name) {{
             for val in TaskAnalyzer.procIntData
         )
 
-        _printer("\n[Top Summary Info]\n%s\n" % twoLine)
-
         memTitle = "Mem:%s/User/Cache%s%s" % (
             "Free" if SysMgr.freeMemEnable else "Avl",
             "/Kernel" if printKerMem else "",
             "/Balloon" if hasBalloon else "",
         )
         memWidth = max(18, len(memTitle))
+
+        # widen the separators only for Balloon so that other layouts
+        # (INCKERNELMEM, -a) keep their exact current output #
+        sepExtra = memWidth - 18 if hasBalloon else 0
+        twoSep = twoLine + "=" * sepExtra
+        oneSep = oneLine + "-" * sepExtra
+
+        _printer("\n[Top Summary Info]\n%s\n" % twoSep)
 
         _printer(
             (
@@ -240370,7 +240406,7 @@ function isAutoNamedPlot(name) {{
                 mw=memWidth,
             )
         )
-        _printer("%s\n" % twoLine)
+        _printer("%s\n" % twoSep)
 
         pCnt = 0
         for idx, val in list(enumerate(TaskAnalyzer.procIntData)):
@@ -240476,7 +240512,7 @@ function isAutoNamedPlot(name) {{
         if not TaskAnalyzer.procIntData or pCnt == 0:
             _printer(UtilMgr.NONE_STR + "\n")
 
-        _printer("%s\n" % oneLine)
+        _printer("%s\n" % oneSep)
 
     @staticmethod
     def checkSummaryFilter(res):
@@ -249143,7 +249179,10 @@ function isAutoNamedPlot(name) {{
                         continue
 
             TaskAnalyzer.fileIntData[path][SysMgr.uptime] = curData
-            if maxEntries > 0 and len(TaskAnalyzer.fileIntData[path]) > maxEntries:
+            if (
+                maxEntries > 0
+                and len(TaskAnalyzer.fileIntData[path]) > maxEntries
+            ):
                 TaskAnalyzer.fileIntData[path].pop(
                     min(
                         TaskAnalyzer.fileIntData[path],
@@ -266914,6 +266953,12 @@ function isAutoNamedPlot(name) {{
                 }
             }
         }
+
+        # add Balloon only when present to keep the schema unchanged #
+        if memData.get("balloon", 0) > 0:
+            systemMemoryFields["system"]["memory"]["balloon"] = memData[
+                "balloon"
+            ]
 
         reportMemoryData = metricsetFields.copy()
         reportMemoryData.update(beatFields)
