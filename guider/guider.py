@@ -124085,6 +124085,32 @@ Key Value List:
                 if SysMgr.jsonEnable:
                     jsonData[item] = value
 
+            # sched_ext: which scheduler actually runs tasks changes
+            # how runqueue latency must be read #
+            scxState = SysMgr.readFile(
+                "/sys/kernel/sched_ext/state", verb=False
+            )
+            if scxState:
+                SysMgr.infoBufferPrint(
+                    "{0:<{maxLen}} | {1:>18} |".format(
+                        "sched_ext_state", scxState, maxLen=maxLen
+                    )
+                )
+                if SysMgr.jsonEnable:
+                    jsonData["sched_ext_state"] = scxState
+                if scxState == "enabled":
+                    scxOps = SysMgr.readFile(
+                        "/sys/kernel/sched_ext/root/ops", verb=False
+                    )
+                    if scxOps:
+                        SysMgr.infoBufferPrint(
+                            "{0:<{maxLen}} | {1:>18} |".format(
+                                "sched_ext_ops", scxOps, maxLen=maxLen
+                            )
+                        )
+                        if SysMgr.jsonEnable:
+                            jsonData["sched_ext_ops"] = scxOps
+
             SysMgr.infoBufferPrint(twoLine[:lineLen])
         except SystemExit:
             sys.exit(0)
@@ -128864,6 +128890,14 @@ Key Value List:
         except:
             a["Balloon"] = "0"
 
+        # zswap: compressed swap pool held in RAM (Zswap) and the
+        # original swapped-out size it holds (Zswapped) #
+        for _k in ("Zswap", "Zswapped"):
+            if _k not in b:
+                b[_k] = "0"
+            if _k not in a:
+                a[_k] = "0"
+
         convSize = UtilMgr.convSize2Unit
 
         lineLen = len(oneLine)
@@ -128936,6 +128970,23 @@ Key Value List:
                     convSize(aBalloon << 10),
                     " ",
                     balloonDiff,
+                )
+            )
+        aZswap = long(a["Zswap"])
+        aZswapped = long(a["Zswapped"])
+        if aZswapped > 0 or long(b["Zswapped"]) > 0:
+            if aZswap > 0:
+                zswapNote = "(compressed pool in RAM, ratio: %.2fx)" % (
+                    float(aZswapped) / aZswap
+                )
+            else:
+                zswapNote = "(compressed pool in RAM)"
+            SysMgr.infoBufferPrint(
+                "[ ZSWAP] %10s %10s %-122s|"
+                % (
+                    convSize(aZswap << 10),
+                    convSize(aZswapped << 10),
+                    zswapNote,
                 )
             )
         SysMgr.infoBufferPrint(oneLine[:lineLen])
@@ -129058,6 +129109,14 @@ Key Value List:
             if "MemAvailable" in a:
                 SysMgr.jsonData["general"]["mem"]["memAvailable"] = convSize(
                     long(a["MemAvailable"]) << 10
+                )
+
+            if long(a["Zswapped"]) > 0 or long(b["Zswapped"]) > 0:
+                SysMgr.jsonData["general"]["mem"]["zswap"] = convSize(
+                    long(a["Zswap"]) << 10
+                )
+                SysMgr.jsonData["general"]["mem"]["zswapped"] = convSize(
+                    long(a["Zswapped"]) << 10
                 )
 
 
@@ -214768,30 +214827,37 @@ class TaskAnalyzer(object):
                 try:
                     memStat = sline[3].split("/")
 
+                    # parse into locals first so a failed conversion
+                    # cannot leave the five series out of sync #
                     if summaryMemCols and len(memStat) == len(summaryMemCols):
                         colMap = dict(zip(summaryMemCols, memStat))
-                        memFree.append(
-                            long(colMap.get("avl", colMap.get("free", 0)))
+                        memVals = (
+                            long(colMap.get("avl", colMap.get("free", 0))),
+                            long(colMap.get("user", 0)),
+                            long(colMap.get("cache", 0)),
+                            long(colMap.get("kernel", 0)),
+                            long(colMap.get("balloon", 0)),
                         )
-                        memAnon.append(long(colMap.get("user", 0)))
-                        memCache.append(long(colMap.get("cache", 0)))
-                        memKernel.append(long(colMap.get("kernel", 0)))
-                        memBalloon.append(long(colMap.get("balloon", 0)))
                     else:
                         if len(memStat) < 3 or len(memStat) > 5:
                             raise Exception()
 
-                        memFree.append(long(memStat[0]))
-                        memAnon.append(long(memStat[1]))
-                        memCache.append(long(memStat[2]))
-                        try:
-                            memKernel.append(long(memStat[3]))
-                        except:
-                            memKernel.append(0)
-                        try:
-                            memBalloon.append(long(memStat[4]))
-                        except:
-                            memBalloon.append(0)
+                        # absent trailing fields are 0, but a present
+                        # field that does not parse fails like the
+                        # summaryMemCols branch above #
+                        memVals = [
+                            long(memStat[0]),
+                            long(memStat[1]),
+                            long(memStat[2]),
+                            long(memStat[3]) if len(memStat) > 3 else 0,
+                            long(memStat[4]) if len(memStat) > 4 else 0,
+                        ]
+
+                    memFree.append(memVals[0])
+                    memAnon.append(memVals[1])
+                    memCache.append(memVals[2])
+                    memKernel.append(memVals[3])
+                    memBalloon.append(memVals[4])
                 except:
                     # for backward compatibility #
                     try:
@@ -221854,6 +221920,9 @@ class TaskAnalyzer(object):
             ) or "STACKEDDIFFPLOT" in SysMgr.environList
             stackedStats = []
             stackedTexts = []
+            # labels matching stackedStats, built per file so boundary
+            # and process labels in labelList cannot shift them #
+            stackedLabels = []
 
             for key, val in graphStats.items():
                 if not key.endswith("timeline"):
@@ -221909,6 +221978,8 @@ class TaskAnalyzer(object):
                 margin = self.getMargin()
 
                 def __drawMemPlots(ymax, stacked=False):
+                    labelStart = len(labelList)
+
                     def _isPlotEnabled(skipFlag, filterName):
                         if skipFlag in SysMgr.environList:
                             return False
@@ -222059,10 +222130,11 @@ class TaskAnalyzer(object):
                             )
 
                     if stacked:
+                        stackedLabels.extend(labelList[labelStart:])
                         _drawStack(
                             timeline,
                             stackedStats,
-                            labelList,
+                            stackedLabels,
                             self,
                             ax,
                             acc=False,

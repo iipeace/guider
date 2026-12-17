@@ -7,6 +7,10 @@ guider \- Comprehensive Performance Analyzer
 .SH FEATURES
 Guider provides you with everything you need to measure, analyze, and verify your system's performance with features like monitoring, profiling, tracing, visualization, control, logging, networking, testing, and utilities,
 .PP
+On virtio-balloon guests, host-reclaimed balloon pages are reported separately
+and excluded from memory usage and percentages, which use the effective total
+(MemTotal - Balloon).
+.PP
 .SH EXAMPLES
 .TP
 guider help
