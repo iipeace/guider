@@ -160237,6 +160237,55 @@ class BpfMgr(object):
                 )
             BpfMgr.detachAll()
 
+    # size of the data that follows struct btf_type, by BTF kind #
+    _BTF_KIND_EXTRA = {
+        1: lambda vlen: 4,  # INT
+        3: lambda vlen: 12,  # ARRAY
+        4: lambda vlen: vlen * 12,  # STRUCT
+        5: lambda vlen: vlen * 12,  # UNION
+        6: lambda vlen: vlen * 8,  # ENUM
+        13: lambda vlen: vlen * 8,  # FUNC_PROTO
+        14: lambda vlen: 4,  # VAR
+        15: lambda vlen: vlen * 12,  # DATASEC
+        17: lambda vlen: 4,  # DECL_TAG
+        19: lambda vlen: vlen * 12,  # ENUM64
+    }
+
+    @staticmethod
+    def _getBtfTypeName(data, type_id):
+        """Return the name of the BTF_KIND_FUNC with type_id (1-indexed) in a raw BTF blob, or ''"""
+        try:
+            if not data or len(data) < 24 or type_id < 1:
+                return ""
+            magic, _, _, hdr_len, type_off, type_len, str_off, str_len = (
+                struct.unpack_from("<HBBIIIII", data, 0)
+            )
+            if magic != 0xEB9F:
+                return ""
+            type_start = hdr_len + type_off
+            type_end = type_start + type_len
+            str_start = hdr_len + str_off
+            pos = type_start
+            cur_id = 0
+            while pos + 12 <= type_end:
+                name_off, info = struct.unpack_from("<II", data, pos)
+                cur_id += 1
+                kind = (info >> 24) & 0x1F
+                if cur_id == type_id:
+                    if kind != 12 or name_off >= str_len:  # BTF_KIND_FUNC
+                        return ""
+                    n_start = str_start + name_off
+                    n_end = data.find(b"\x00", n_start)
+                    if n_end < n_start:
+                        return ""
+                    return data[n_start:n_end].decode("utf-8", "replace")
+                pos += 12 + BpfMgr._BTF_KIND_EXTRA.get(kind, lambda v: 0)(
+                    info & 0xFFFF
+                )
+        except Exception:
+            pass
+        return ""
+
     @staticmethod
     def _getBtfId(func_name, btf_path="/sys/kernel/btf/vmlinux"):
         """Parse BTF blob and return the type_id (1-indexed) for a BTF_KIND_FUNC entry.
@@ -160246,18 +160295,7 @@ class BpfMgr(object):
         Each btf_type: name_off(u32) + info(u32) [+ optional extra data]
         BTF_KIND_FUNC = 12 (no extra data after the 8-byte header)
         """
-        _BTF_KIND_EXTRA = {
-            1: lambda vlen: 4,  # INT
-            3: lambda vlen: 12,  # ARRAY
-            4: lambda vlen: vlen * 12,  # STRUCT
-            5: lambda vlen: vlen * 12,  # UNION
-            6: lambda vlen: vlen * 8,  # ENUM
-            13: lambda vlen: vlen * 8,  # FUNC_PROTO
-            14: lambda vlen: 4,  # VAR
-            15: lambda vlen: vlen * 12,  # DATASEC
-            17: lambda vlen: 4,  # DECL_TAG
-            19: lambda vlen: vlen * 12,  # ENUM64
-        }
+        _BTF_KIND_EXTRA = BpfMgr._BTF_KIND_EXTRA
         try:
             data = SysMgr.readFile(btf_path, byte=True)
             if not data or len(data) < 24:
@@ -161544,6 +161582,8 @@ class BpfMgr(object):
             run_cnt = struct.unpack_from("<Q", info_bytes, 200)[0]
             recursion_misses = struct.unpack_from("<Q", info_bytes, 208)[0]
             verified_insns = struct.unpack_from("<I", info_bytes, 216)[0]
+            btf_id = struct.unpack_from("<I", info_bytes, 128)[0]
+            nr_func_info = struct.unpack_from("<I", info_bytes, 144)[0]
             map_ids = []
             if get_maps and map_ids_raw is not None and nr_map_ids > 0:
                 for i in range(min(nr_map_ids, map_ids_cap)):
@@ -161562,12 +161602,89 @@ class BpfMgr(object):
                 "run_cnt": run_cnt,
                 "recursion_misses": recursion_misses,
                 "verified_insns": verified_insns,
+                "btf_id": btf_id,
+                "nr_func_info": nr_func_info,
                 "map_ids": map_ids,
             }
         except SystemExit:
             sys.exit(0)
         except Exception:
             return None
+
+    @staticmethod
+    def _getBpfBtfBlob(btf_id):
+        """Fetch the raw BTF blob of btf_id via BPF_BTF_GET_FD_BY_ID (cmd 19) + BPF_OBJ_GET_INFO_BY_FD"""
+        btf_fd = -1
+        try:
+            attr = (c_uint8 * 4)()
+            struct.pack_into("<I", attr, 0, btf_id)
+            btf_fd = BpfMgr.bpfSyscall(19, attr)
+            if btf_fd < 0:
+                return None
+
+            # struct bpf_btf_info: btf(u64) btf_size(u32) id(u32) name(u64) name_len(u32) kernel_btf(u32) #
+            cap = 1 << 16
+            for _ in range(2):
+                blob = (c_uint8 * cap)()
+                info = (c_uint8 * 32)()
+                struct.pack_into("<Q", info, 0, addressof(blob))
+                struct.pack_into("<I", info, 8, cap)
+                attr = (c_uint8 * 16)()
+                struct.pack_into("<I", attr, 0, btf_fd)
+                struct.pack_into("<I", attr, 4, len(info))
+                struct.pack_into("<Q", attr, 8, addressof(info))
+                if BpfMgr.bpfSyscall(15, attr) < 0:
+                    return None
+                size = struct.unpack_from("<I", bytes(info), 8)[0]
+                if size <= cap:
+                    return bytes(blob)[:size]
+                if size > (1 << 24):
+                    return None
+                cap = size  # blob was too small, retry with the exact size
+        except SystemExit:
+            sys.exit(0)
+        except Exception:
+            pass
+        finally:
+            if btf_fd >= 0:
+                try:
+                    os.close(btf_fd)
+                except Exception:
+                    pass
+        return None
+
+    @staticmethod
+    def _getBpfProgBtfName(prog_fd, info):
+        """Resolve a program name from its BTF func_info; fallback for programs loaded without prog_name"""
+        try:
+            btf_id = info.get("btf_id", 0)
+            if not btf_id or not info.get("nr_func_info", 0):
+                return ""
+
+            # fetch the first func_info record, which is the main function: struct bpf_func_info { insn_off(u32) type_id(u32) } #
+            rec = (c_uint8 * 8)()
+            info_size = 256
+            info_buf = (c_uint8 * info_size)()
+            struct.pack_into("<I", info_buf, 132, 8)  # func_info_rec_size
+            struct.pack_into("<Q", info_buf, 136, addressof(rec))  # func_info
+            struct.pack_into("<I", info_buf, 144, 1)  # nr_func_info
+            attr = (c_uint8 * 16)()
+            struct.pack_into("<I", attr, 0, prog_fd)
+            struct.pack_into("<I", attr, 4, info_size)
+            struct.pack_into("<Q", attr, 8, addressof(info_buf))
+            if BpfMgr.bpfSyscall(15, attr) < 0:
+                return ""
+            type_id = struct.unpack_from("<I", bytes(rec), 4)[0]
+            if not type_id:
+                return ""
+
+            return BpfMgr._getBtfTypeName(
+                BpfMgr._getBpfBtfBlob(btf_id), type_id
+            )
+        except SystemExit:
+            sys.exit(0)
+        except Exception:
+            return ""
 
     @staticmethod
     def _getBpfMapInfo(map_id, cache):
@@ -161814,6 +161931,7 @@ class BpfMgr(object):
 
             _holders = {}
             _holders_ts = 0.0
+            _btfNames = {}  # prog id -> name resolved from BTF ('' if none) #
 
             while True:
                 time.sleep(interval)
@@ -161843,12 +161961,26 @@ class BpfMgr(object):
                             prog_fd, get_maps=show_map
                         )
                         if info:
+                            # fall back to the BTF func name for programs loaded without prog_name #
+                            if not info["name"]:
+                                _id = info["id"]
+                                if _id not in _btfNames:
+                                    _btfNames[_id] = BpfMgr._getBpfProgBtfName(
+                                        prog_fd, info
+                                    )
+                                info["name"] = _btfNames[_id]
                             prog_list.append(info)
                     finally:
                         try:
                             os.close(prog_fd)
                         except Exception:
                             pass
+
+                # drop cached names of unloaded programs #
+                if len(_btfNames) > len(prog_list):
+                    _alive = set(p["id"] for p in prog_list)
+                    for _id in [k for k in _btfNames if k not in _alive]:
+                        _btfNames.pop(_id, None)
 
                 if name_filter:
                     prog_list = [
@@ -162105,7 +162237,7 @@ class BpfMgr(object):
                             args = (
                                 row["id"],
                                 row["type_name"][:20],
-                                row["name"][:20],
+                                (row["name"] or "-")[:20],
                                 row["tag"][:16],
                                 run_s_str,
                                 cpu_str,
@@ -162119,7 +162251,7 @@ class BpfMgr(object):
                             args = (
                                 row["id"],
                                 row["type_name"][:20],
-                                row["name"][:20],
+                                (row["name"] or "-")[:20],
                                 run_s_str,
                                 cpu_str,
                                 avg_str,
