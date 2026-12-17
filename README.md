@@ -103,6 +103,11 @@ Guider provides a wide range of features that are categorized into the following
     Guider simultaneously monitors multiple resource domains:
     - CPU performance metrics, memory usage trends, storage I/O behavior, network traffic analysis, and more.
     - Cross-domain correlation analysis for identifying complex system bottlenecks.
+    - Virtualized memory: on virtio-balloon guests, host-reclaimed balloon pages are
+      reported separately (e.g. `[BALLOON]`, `mem_balloon_mb`) and excluded from memory
+      usage and percentages, which use the effective total (`MemTotal - Balloon`).
+      The same applies to `MEMMIN`/`MEMMAX` sampling conditions and memory thresholds,
+      so a ballooned guest is not misdiagnosed as being under memory pressure.
 
 5. Large-Scale Data Visualization  
     Guider provides comprehensive visualization of vast amounts of:
