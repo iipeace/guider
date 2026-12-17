@@ -129111,7 +129111,7 @@ Key Value List:
                     long(a["MemAvailable"]) << 10
                 )
 
-            if long(a["Zswapped"]) > 0:
+            if long(a["Zswapped"]) > 0 or long(b["Zswapped"]) > 0:
                 SysMgr.jsonData["general"]["mem"]["zswap"] = convSize(
                     long(a["Zswap"]) << 10
                 )
@@ -214842,18 +214842,16 @@ class TaskAnalyzer(object):
                         if len(memStat) < 3 or len(memStat) > 5:
                             raise Exception()
 
+                        # absent trailing fields are 0, but a present
+                        # field that does not parse fails like the
+                        # summaryMemCols branch above #
                         memVals = [
                             long(memStat[0]),
                             long(memStat[1]),
                             long(memStat[2]),
-                            0,
-                            0,
+                            long(memStat[3]) if len(memStat) > 3 else 0,
+                            long(memStat[4]) if len(memStat) > 4 else 0,
                         ]
-                        for i in (3, 4):
-                            try:
-                                memVals[i] = long(memStat[i])
-                            except:
-                                pass
 
                     memFree.append(memVals[0])
                     memAnon.append(memVals[1])
@@ -221911,9 +221909,6 @@ class TaskAnalyzer(object):
             lent = len(timeline)
 
             self.drawBoundary("mem", labelList)
-            # boundary labels precede the stacked series labels in
-            # labelList, so remember where the series labels start #
-            memLabelOffset = len(labelList)
 
             self.drawUserEvent("mem")
 
@@ -221925,6 +221920,9 @@ class TaskAnalyzer(object):
             ) or "STACKEDDIFFPLOT" in SysMgr.environList
             stackedStats = []
             stackedTexts = []
+            # labels matching stackedStats, built per file so boundary
+            # and process labels in labelList cannot shift them #
+            stackedLabels = []
 
             for key, val in graphStats.items():
                 if not key.endswith("timeline"):
@@ -221980,6 +221978,8 @@ class TaskAnalyzer(object):
                 margin = self.getMargin()
 
                 def __drawMemPlots(ymax, stacked=False):
+                    labelStart = len(labelList)
+
                     def _isPlotEnabled(skipFlag, filterName):
                         if skipFlag in SysMgr.environList:
                             return False
@@ -222130,10 +222130,11 @@ class TaskAnalyzer(object):
                             )
 
                     if stacked:
+                        stackedLabels.extend(labelList[labelStart:])
                         _drawStack(
                             timeline,
                             stackedStats,
-                            labelList[memLabelOffset:],
+                            stackedLabels,
                             self,
                             ax,
                             acc=False,
