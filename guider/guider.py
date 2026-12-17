@@ -264706,13 +264706,20 @@ function isAutoNamedPlot(name) {{
             if event in ("MEM", "GPUMEM"):
                 if thresholdVal.endswith("%"):
                     per = long(thresholdVal.rstrip("%")) / 100.0
+                    # SysMgr.memTotal/memBalloon are MB, but MEM values
+                    # are KB under KBUNIT, so scale the threshold too #
+                    scale = (
+                        1024
+                        if event == "MEM" and "KBUNIT" in SysMgr.environList
+                        else 1
+                    )
                     if event == "MEM" and item != "balloon":
                         effTotal = SysMgr.memTotal - SysMgr.memBalloon
                         if effTotal <= 0:
                             effTotal = SysMgr.memTotal
-                        thresholdVal = long(effTotal * per)
+                        thresholdVal = long(effTotal * per) * scale
                     else:
-                        thresholdVal = long(SysMgr.memTotal * per)
+                        thresholdVal = long(SysMgr.memTotal * per) * scale
         except SystemExit:
             sys.exit(0)
         except:
