@@ -146083,7 +146083,6 @@ class BpfMgr(object):
 
         if not rows:
             SysMgr.addPrint(UtilMgr.NONE_STR + "\n")
-            SysMgr.addPrint(twoLine + "\n")
             return
 
         for r in rows:
@@ -146141,8 +146140,6 @@ class BpfMgr(object):
                 )
             if not SysMgr.addPrint(row):
                 break
-
-        SysMgr.addPrint(twoLine + "\n")
 
     @staticmethod
     def _printResourceSummaryTable(
@@ -170918,7 +170915,6 @@ class BpfMgr(object):
                                 break
                     else:
                         SysMgr.addPrint(UtilMgr.NONE_STR + "\n")
-                    SysMgr.addPrint(twoLine + "\n")
                 else:
                     _jevts = []
                     for (
@@ -171574,7 +171570,6 @@ class BpfMgr(object):
                                 break
                     else:
                         SysMgr.addPrint(UtilMgr.NONE_STR + "\n")
-                    SysMgr.addPrint(twoLine + "\n")
                 else:
                     _jevts = [
                         {
@@ -172162,7 +172157,6 @@ class BpfMgr(object):
                                 break
                     else:
                         SysMgr.addPrint(UtilMgr.NONE_STR + "\n")
-                    SysMgr.addPrint(twoLine + "\n")
                 else:
                     _jevts = []
                     for (
@@ -172745,7 +172739,6 @@ class BpfMgr(object):
                             SysMgr.addPrint(UtilMgr.NONE_STR + "\n")
                     else:
                         SysMgr.addPrint(UtilMgr.NONE_STR + "\n")
-                    SysMgr.addPrint(twoLine + "\n")
                 else:
                     _jevts = []
                     for (
@@ -172882,7 +172875,6 @@ class BpfMgr(object):
                                 SysMgr.addPrint(UtilMgr.NONE_STR + "\n")
                         else:
                             SysMgr.addPrint(UtilMgr.NONE_STR + "\n")
-                        SysMgr.addPrint(twoLine + "\n")
                     else:
                         _iou_jevts = []
                         for (
@@ -173242,7 +173234,6 @@ class BpfMgr(object):
                                 )
                     else:
                         SysMgr.addPrint(UtilMgr.NONE_STR + "\n")
-                    SysMgr.addPrint(twoLine + "\n")
                 else:
                     _shown_j = _filterUdptopEntries(entries)
                     # JSON has no default row cap: only an explicit TOPN limits it #
