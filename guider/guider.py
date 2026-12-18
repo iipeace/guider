@@ -56547,6 +56547,7 @@ Commands:
         self.cpuData = None
         self.gpuData = {}
         self.memData = {}
+        self.vmstatData = {}
         self.diskData = {}
         self.blockData = {}
         self.storageData = {}
@@ -121448,6 +121449,32 @@ Key Value List:
         except:
             SysMgr.printWarn("failed to update memory", reason=True)
 
+        # workingset refault / reclaim counters, sampled with meminfo
+        # so printMemInfo() can report interval deltas #
+        try:
+            vmstat = {}
+            for line in SysMgr.procReadlines("vmstat"):
+                parts = line.split()
+                if len(parts) == 2 and parts[0] in (
+                    "workingset_refault_anon",
+                    "workingset_refault_file",
+                    "workingset_refault",
+                    "pgsteal_anon",
+                    "pgsteal_file",
+                    "pgsteal_kswapd",
+                    "pgsteal_direct",
+                ):
+                    vmstat[parts[0]] = long(parts[1])
+
+            if "prev" not in self.vmstatData:
+                self.vmstatData["prev"] = vmstat
+            else:
+                self.vmstatData["next"] = vmstat
+        except SystemExit:
+            sys.exit(0)
+        except:
+            pass
+
     @staticmethod
     def getDevStats(path, fs=None):
         # FAT-based filesystems: fat_count_free_clusters() holds a mutex while
@@ -128989,6 +129016,63 @@ Key Value List:
                     zswapNote,
                 )
             )
+
+        # workingset refault: pages evicted by reclaim and faulted
+        # back in during the interval. A high refault/steal ratio
+        # means reclaim is evicting pages the workload still needs #
+        refaultAnon = refaultFile = stealPages = 0
+        if len(getattr(self, "vmstatData", {})) == 2:
+            _vp = self.vmstatData["prev"]
+            _vn = self.vmstatData["next"]
+
+            def _vmDelta(key):
+                return max(_vn.get(key, 0) - _vp.get(key, 0), 0)
+
+            refaultAnon = _vmDelta("workingset_refault_anon")
+            refaultFile = _vmDelta("workingset_refault_file")
+            if (
+                "workingset_refault_anon" not in _vn
+                and "workingset_refault_file" not in _vn
+            ):
+                # pre-5.9 kernels expose a single refault counter
+                # without the anon/file split #
+                refaultFile = _vmDelta("workingset_refault")
+            if "pgsteal_anon" in _vn or "pgsteal_file" in _vn:
+                stealPages = _vmDelta("pgsteal_anon") + _vmDelta(
+                    "pgsteal_file"
+                )
+            else:
+                stealPages = _vmDelta("pgsteal_kswapd") + _vmDelta(
+                    "pgsteal_direct"
+                )
+
+        refaultPages = refaultAnon + refaultFile
+        if refaultPages > 0 or stealPages > 0:
+            if stealPages > 0:
+                refaultNote = (
+                    "(anon: %s, file: %s, steal: %s, "
+                    "refault/steal: %.1f%%)"
+                    % (
+                        convSize(refaultAnon * SysMgr.PAGESIZE),
+                        convSize(refaultFile * SysMgr.PAGESIZE),
+                        convSize(stealPages * SysMgr.PAGESIZE),
+                        refaultPages * 100.0 / stealPages,
+                    )
+                )
+            else:
+                refaultNote = "(anon: %s, file: %s, steal: %s)" % (
+                    convSize(refaultAnon * SysMgr.PAGESIZE),
+                    convSize(refaultFile * SysMgr.PAGESIZE),
+                    convSize(stealPages * SysMgr.PAGESIZE),
+                )
+            SysMgr.infoBufferPrint(
+                "[REFAULT] %9s %10s %-122s|"
+                % (
+                    convSize(refaultPages * SysMgr.PAGESIZE),
+                    " ",
+                    refaultNote,
+                )
+            )
         SysMgr.infoBufferPrint(oneLine[:lineLen])
 
         # exclude balloon pages: reclaimed by the host, not guest usage #
@@ -129117,6 +129201,20 @@ Key Value List:
                 )
                 SysMgr.jsonData["general"]["mem"]["zswapped"] = convSize(
                     long(a["Zswapped"]) << 10
+                )
+
+            if refaultPages > 0 or stealPages > 0:
+                SysMgr.jsonData["general"]["mem"]["refault"] = convSize(
+                    refaultPages * SysMgr.PAGESIZE
+                )
+                SysMgr.jsonData["general"]["mem"][
+                    "refaultAnon"
+                ] = convSize(refaultAnon * SysMgr.PAGESIZE)
+                SysMgr.jsonData["general"]["mem"][
+                    "refaultFile"
+                ] = convSize(refaultFile * SysMgr.PAGESIZE)
+                SysMgr.jsonData["general"]["mem"]["steal"] = convSize(
+                    stealPages * SysMgr.PAGESIZE
                 )
 
 
@@ -212573,6 +212671,7 @@ class TaskAnalyzer(object):
             self.dmabufData = {}
             self.vmallocData = {}
             self.memData = {}
+            self.vmstatData = {}
             self.prevMemData = {}
             self.gpuMemData = {}
             self.vmData = {}
