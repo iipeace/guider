@@ -5929,6 +5929,7 @@ class ConfigMgr(object):
         "N",  # 4: NONE #
         "I",  # 5: IDLE #
         "D",  # 6: DEADLINE #
+        "E",  # 7: SCHED_EXT #
     ]
 
     SCHED_POLICY_WINDOWS = {
@@ -59792,7 +59793,7 @@ Commands:
                 prio = long(pri[1:])
 
                 # convert priority to number(-101 ~ 40) #
-                if policy in ("C", "B"):
+                if policy in ("C", "B", "E"):
                     prio += 20
                 elif policy in ("R", "F"):
                     prio = (-1) - prio
@@ -85130,6 +85131,7 @@ Policy(CPU):
     b: BATCH
     i: IDLE
     d: DEADLINE
+    e: SCHED_EXT
 
 Class(I/O):
     rt:   IOPRIO_CLASS_RT
@@ -120588,7 +120590,7 @@ Key Value List:
                 return None
 
             schedStr = SysMgr.getSchedPolicy(sched)
-            if schedStr in ("C", "I", "B"):
+            if schedStr in ("C", "I", "B", "E"):
                 param = os.getpriority(os.PRIO_PROCESS, pid)
             else:
                 ret = getparam(pid, byref(param))
@@ -120628,7 +120630,7 @@ Key Value List:
             if not SysMgr.guiderObj:
                 argPolicy = c_int(argPolicy)
 
-            if upolicy in ("C", "I", "B"):
+            if upolicy in ("C", "I", "B", "E"):
                 argPriority = 0
             else:
                 argPriority = pri
@@ -120651,7 +120653,7 @@ Key Value List:
                 emsg = SysMgr.getErrReason()
                 raise Exception(emsg)
 
-            if upolicy in ("C", "B"):
+            if upolicy in ("C", "B", "E"):
                 if not hasattr(funcObj, "setpriority"):
                     raise Exception("no setpriority")
 
@@ -248344,7 +248346,7 @@ function isAutoNamedPlot(name) {{
         except (IndexError, ValueError):
             schedPolicy = "?"
         nrPrio = long(stat[self.prioIdx])
-        if schedPolicy in ("C", "I", "B"):
+        if schedPolicy in ("C", "I", "B", "E"):
             schedValue = "%3d" % (nrPrio - 20)
         else:
             schedValue = "%3d" % (abs(nrPrio + 1))
