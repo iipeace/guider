@@ -85830,7 +85830,7 @@ Commands:
     CMD_DUMPLOG:FILE:<PATH>[:<BYTES>] save the last N bytes of a file at the event time to output directory
                                       (saved like the SAVE report, ..._DUMPLOG-FILE_<TIME>.txt[.gz])
     CMD_CORR:<GROUP>:<WINDOW_TICKS>   set event correlation window for a group (runtime)
-    CMD_AUTOSCHED:<POLICY>:<PRI>       change CPU sched policy of top process (governor, e.g. I:0 B:0 F:1)
+    CMD_AUTOSCHED:<POLICY>:<PRI>       change CPU sched policy of top process (governor, e.g. I:0 B:0 F:1 E:0)
     CMD_AUTOIONICE:<CLASS>:<PRI>      change I/O sched class of top process (governor, e.g. idle:0 be:4 rt:2)
     CMD_AUTOOMADJ:<SCORE>             change OOM score adj of top process -1000~1000 (governor)
     CMD_AUTOSIGNAL:<SIGNAL>           send signal to top process (governor, e.g. SIGSTOP SIGTERM)
@@ -262086,7 +262086,7 @@ function isAutoNamedPlot(name) {{
                 sys.exit(0)
             except:
                 SysMgr.printErr(
-                    "wrong AUTOSCHED format %s (use POLICY:PRI e.g. I:0 B:0 F:1 R:5)"
+                    "wrong AUTOSCHED format %s (use POLICY:PRI e.g. I:0 B:0 F:1 R:5 E:0)"
                     % ctxstr
                 )
                 return None
