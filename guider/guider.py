@@ -145214,7 +145214,7 @@ class BpfMgr(object):
             return
 
         if not disp_counts or total == 0:
-            SysMgr.addPrint("%s\n%s\n" % (UtilMgr.NONE_STR, twoLine), 2)
+            SysMgr.addPrint(UtilMgr.NONE_STR + "\n", 1)
             return
 
         col_label = (
@@ -152371,7 +152371,6 @@ class BpfMgr(object):
                             )
                         SysMgr.addPrint(line, 1)
 
-                    SysMgr.addPrint(twoLine + "\n", 1)
                 BpfMgr._flushBuf()
                 if BpfMgr._checkLoopExit(total_time, elapsed):
                     break
@@ -152470,7 +152469,6 @@ class BpfMgr(object):
                                 )
                             )
                         SysMgr.addPrint(_line, 1)
-                    SysMgr.addPrint(_twoLine + "\n", 1)
                     SysMgr.doPrint(pager=False)
                     SysMgr.clearPrint()
                 SysMgr.printProcBuffer()
@@ -153025,9 +153023,7 @@ class BpfMgr(object):
 
                 if not raw_groups:
                     if printOut:
-                        SysMgr.addPrint(
-                            "%s\n%s\n" % (UtilMgr.NONE_STR, twoLine), 2
-                        )
+                        SysMgr.addPrint(UtilMgr.NONE_STR + "\n", 1)
                     return
 
                 if printOut:
@@ -155835,7 +155831,6 @@ class BpfMgr(object):
                         )
                         SysMgr.addPrint(row, 1)
 
-                    SysMgr.addPrint(twoLine + "\n", 1)
                 BpfMgr._flushBuf()
                 if BpfMgr._checkLoopExit(total_time, elapsed):
                     break
@@ -157804,8 +157799,6 @@ class BpfMgr(object):
                     for _entry in sorted(rows, reverse=True):
                         SysMgr.addPrint(_entry[1], 1)
 
-                    SysMgr.addPrint(twoLine + "\n", 1)
-
                 # ASKAI / AIPERIODIC trigger #
                 if (_ask_active or _ai_periodic_sec > 0) and rows:
                     _bpf_data = {
@@ -157912,7 +157905,7 @@ class BpfMgr(object):
         if not SysMgr.addPrint(hdr, hdr.count("\n")):
             return
         if not callTable:
-            SysMgr.addPrint("%s\n%s\n" % (UtilMgr.NONE_STR, twoLine), 2)
+            SysMgr.addPrint(UtilMgr.NONE_STR + "\n", 1)
             return
         col_hdr = "{0:<9}| {1}\n{2}\n".format(
             "Usage  ", "Function [PATH] <Sample>", oneLine
@@ -158427,7 +158420,7 @@ class BpfMgr(object):
         if not SysMgr.addPrint(hdr, hdr.count("\n")):
             return
         if not lockTable:
-            SysMgr.addPrint("%s\n%s\n" % (UtilMgr.NONE_STR, twoLine), 2)
+            SysMgr.addPrint(UtilMgr.NONE_STR + "\n", 1)
             return
         col_hdr = "{0:<9}| {1}\n{2}\n".format(
             "Usage  ",
@@ -158584,7 +158577,7 @@ class BpfMgr(object):
         if not SysMgr.addPrint(hdr, hdr.count("\n")):
             return
         if not callTable:
-            SysMgr.addPrint("%s\n%s\n" % (UtilMgr.NONE_STR, twoLine), 2)
+            SysMgr.addPrint(UtilMgr.NONE_STR + "\n", 1)
             return
         col_hdr = "{0:<9}| {1}\n{2}\n".format(
             "Usage  ", col_label + " <Sample>", oneLine
@@ -162452,7 +162445,6 @@ class BpfMgr(object):
                                 1,
                             )
 
-                    SysMgr.addPrint(twoLine + "\n", 1)
                 BpfMgr._flushBuf()
                 first = False
                 if BpfMgr._checkLoopExit(total_time, elapsed):
@@ -166080,8 +166072,6 @@ class BpfMgr(object):
                 ):
                     break
 
-        SysMgr.addPrint("%s\n" % twoLine)
-
     @staticmethod
     def _printSyscalltopStacked(
         cmd,
@@ -166439,8 +166429,6 @@ class BpfMgr(object):
                 drawflame_data[chain] = (
                     drawflame_data.get(chain, 0) + elapsed_ms
                 )
-
-        SysMgr.addPrint("%s\n" % twoLine)
 
     @staticmethod
     def doBpfsyscalltopCmd():
@@ -166879,7 +166867,6 @@ class BpfMgr(object):
                                     )
                                 )
                             _shown += 1
-                        SysMgr.addPrint("%s\n" % twoLine)
                         BpfMgr._flushBuf()
                         _topfile_flushed = True
 
@@ -166946,7 +166933,6 @@ class BpfMgr(object):
                             _fmt_time(avg_ns),
                         )
                         SysMgr.addPrint("%s\n" % row)
-                    SysMgr.addPrint("%s\n" % twoLine)
                     SysMgr.doPrint(pager=False)
                     SysMgr.clearPrint()
                 if (
@@ -169165,7 +169151,6 @@ class BpfMgr(object):
 
                     if not rows:
                         SysMgr.addPrint(UtilMgr.NONE_STR + "\n", 1)
-                    SysMgr.addPrint(twoLine + "\n", 1)
                 BpfMgr._flushBuf()
 
                 # BLF replay: stop after all frames processed
@@ -172823,7 +172808,7 @@ class BpfMgr(object):
                             "[bpfiotop] IOURING %s %s\n"
                             % (BpfMgr._bpfTopHdrTime(_actual), _sysStatStr)
                         )
-                        SysMgr.addPrint(oneLine + "\n")
+                        SysMgr.addPrint(twoLine + "\n")
                         if iou_entries:
                             SysMgr.addPrint(
                                 "%s  %10s  %12s  %12s  %13s\n"
