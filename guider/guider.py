@@ -161257,13 +161257,12 @@ class BpfMgr(object):
                                 )
                             )
                             SysMgr.addPrint(
-                                "%10s %8s %8s %9.1f%%\n%s\n"
+                                "%10s %8s %8s %9.1f%%\n"
                                 % (
                                     UtilMgr.convNum(hits),
                                     UtilMgr.convNum(misses),
                                     UtilMgr.convNum(dirty),
                                     hit_ratio,
-                                    twoLine,
                                 )
                             )
 
@@ -161338,7 +161337,7 @@ class BpfMgr(object):
                     twoLine = "=" * SysMgr.lineLength
                     oneLine = "-" * SysMgr.lineLength
                     SysMgr.addPrint(
-                        "[ Page Cache Summary ]%s\n%s\n%10s %8s %8s %10s\n%s\n%10s %8s %8s %9.1f%%\n%s\n"
+                        "[ Page Cache Summary ]%s\n%s\n%10s %8s %8s %10s\n%s\n%10s %8s %8s %9.1f%%\n"
                         % (
                             _shdr,
                             twoLine,
@@ -161351,7 +161350,6 @@ class BpfMgr(object):
                             UtilMgr.convNum(misses),
                             UtilMgr.convNum(dirty),
                             hit_ratio,
-                            twoLine,
                         )
                     )
                 SysMgr.doPrint(pager=False)
