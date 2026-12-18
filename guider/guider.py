@@ -121458,6 +121458,7 @@ Key Value List:
                 if len(parts) == 2 and parts[0] in (
                     "workingset_refault_anon",
                     "workingset_refault_file",
+                    "workingset_refault",
                     "pgsteal_anon",
                     "pgsteal_file",
                     "pgsteal_kswapd",
@@ -129029,6 +129030,13 @@ Key Value List:
 
             refaultAnon = _vmDelta("workingset_refault_anon")
             refaultFile = _vmDelta("workingset_refault_file")
+            if (
+                "workingset_refault_anon" not in _vn
+                and "workingset_refault_file" not in _vn
+            ):
+                # pre-5.9 kernels expose a single refault counter
+                # without the anon/file split #
+                refaultFile = _vmDelta("workingset_refault")
             if "pgsteal_anon" in _vn or "pgsteal_file" in _vn:
                 stealPages = _vmDelta("pgsteal_anon") + _vmDelta(
                     "pgsteal_file"
@@ -212663,6 +212671,7 @@ class TaskAnalyzer(object):
             self.dmabufData = {}
             self.vmallocData = {}
             self.memData = {}
+            self.vmstatData = {}
             self.prevMemData = {}
             self.gpuMemData = {}
             self.vmData = {}
