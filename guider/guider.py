@@ -27652,11 +27652,16 @@ class FileAnalyzer(object):
         except:
             return {}
 
+        optKey = (bool(onlyExec), bool(saveAll))
+
         # skip re-parsing if the raw maps content is unchanged #
-        if cache and FileAnalyzer.procMapStrCache.get(pid) == mapBuf:
-            return FileAnalyzer.procMapCache.get(pid)
-        else:
+        if FileAnalyzer.procMapStrCache.get(pid) != mapBuf:
             FileAnalyzer.procMapStrCache[pid] = mapBuf
+            FileAnalyzer.procMapCache.pop(pid, None)
+        elif cache:
+            cachedMap = FileAnalyzer.procMapCache.get(pid, {}).get(optKey)
+            if cachedMap is not None:
+                return cachedMap
 
         fileMap = {}
 
@@ -27681,7 +27686,7 @@ class FileAnalyzer(object):
                     fileMap.pop(fname, None)
 
         if cache:
-            FileAnalyzer.procMapCache[pid] = fileMap
+            FileAnalyzer.procMapCache.setdefault(pid, {})[optKey] = fileMap
 
         return fileMap
 
@@ -35670,6 +35675,18 @@ class LLMMgr(object):
                 "x-goog-api-key": self.apiKey,
             }
 
+        @staticmethod
+        def _extractPartsText(contentParts):
+            """Extract and join text across all Gemini response parts,
+            skipping internal thinking parts when answer parts exist."""
+            parts = [p for p in contentParts if isinstance(p, dict)]
+            text = "".join(
+                p.get("text", "") for p in parts if not p.get("thought")
+            )
+            if not text:
+                text = "".join(p.get("text", "") for p in parts)
+            return text
+
         def _parseGeminiStreamBuffer(self, response):
             """Collect iter_content chunks, parse Gemini JSON array, stream to stdout.
             Returns (text, usageMeta) tuple."""
@@ -35694,6 +35711,8 @@ class LLMMgr(object):
                         continue
                     parts = candidates[0].get("content", {}).get("parts", [])
                     for part in parts:
+                        if not isinstance(part, dict) or part.get("thought"):
+                            continue
                         text = part.get("text", "")
                         if text:
                             sys.stdout.write(text)
@@ -35874,7 +35893,7 @@ class LLMMgr(object):
                 )
                 if not contentParts:
                     raise ValueError("Gemini API returned no content parts")
-                contentText = contentParts[0].get("text", "")
+                contentText = self._extractPartsText(contentParts)
                 usage = result.get("usageMetadata", {})
 
                 cacheStats = self._extractGeminiCacheStats(result)
@@ -36033,7 +36052,7 @@ class LLMMgr(object):
                 )
                 if not contentParts:
                     raise ValueError("Gemini API returned no content parts")
-                contentText = contentParts[0].get("text", "")
+                contentText = self._extractPartsText(contentParts)
                 self.history.append(userMsg)
                 self.history.append(
                     {"role": "model", "parts": [{"text": contentText}]}
@@ -67669,6 +67688,8 @@ Commands:
 
             taskStr = SysMgr.getTaskStr(pid)
 
+            effMask = ((1 << nrCore) - 1) & mask
+
             try:
                 SysMgr.libcObj.sched_setaffinity.argtypes = [
                     c_int,
@@ -67676,10 +67697,15 @@ Commands:
                     POINTER(c_ulong),
                 ]
 
-                cmask = c_ulong(((0x1 << nrCore) - 1) & mask)
+                ncpubits = sizeof(c_ulong) * 8
+                wordMask = (1 << ncpubits) - 1
+                nwords = max(1, (nrCore + ncpubits - 1) // ncpubits)
+                cmask = (c_ulong * nwords)()
+                for i in xrange(nwords):
+                    cmask[i] = (effMask >> (i * ncpubits)) & wordMask
 
                 ret = SysMgr.libcObj.sched_setaffinity(
-                    c_int(long(pid)), c_ulong(nrCore), byref(cmask)
+                    c_int(long(pid)), c_ulong(sizeof(cmask)), cmask
                 )
             except SystemExit:
                 sys.exit(0)
@@ -67687,19 +67713,19 @@ Commands:
                 ret = -1
                 SysMgr.printWarn(
                     "failed to set CPU affinity for %s to 0x%X"
-                    % (taskStr, cmask.value),
+                    % (taskStr, effMask),
                     reason=True,
                 )
 
             if ret >= 0:
                 SysMgr.printInfo(
                     "CPU affinity of %s is changed to 0x%X"
-                    % (taskStr, cmask.value)
+                    % (taskStr, effMask)
                 )
             else:
                 SysMgr.printErr(
                     "failed to set CPU affinity for %s to 0x%X"
-                    % (taskStr, cmask.value)
+                    % (taskStr, effMask)
                 )
 
     @staticmethod
@@ -67727,7 +67753,8 @@ Commands:
 
             __CPU_SETSIZE = 1024
             __NCPUBITS = sizeof(c_ulong) * 8
-            mask = (c_ulong * long(__CPU_SETSIZE / __NCPUBITS))()
+            nwords = long(__CPU_SETSIZE / __NCPUBITS)
+            mask = (c_ulong * nwords)()
             size = sizeof(mask)
 
             ret = SysMgr.libcObj.sched_getaffinity(
@@ -67736,7 +67763,11 @@ Commands:
             if ret < 0:
                 raise Exception("wrong affinity")
 
-            return hex(mask[0]).rstrip("L")
+            val = 0
+            for i in xrange(nwords):
+                val |= long(mask[i]) << (i * __NCPUBITS)
+
+            return hex(val).rstrip("L")
         except SystemExit:
             sys.exit(0)
         except:
@@ -107155,7 +107186,7 @@ Key Value List:
         targetList = targetList.replace(",", "|")
 
         if "JUSTPID" in SysMgr.environList:
-            ret = targetList
+            ret = [p.strip() for p in targetList.split("|") if p.strip()]
         else:
             ret = UtilMgr.sort(
                 SysMgr.getTids(
@@ -113654,14 +113685,13 @@ Key Value List:
 
         workload = []
 
-        writeData = b"0" * 4096
-
-        def _getChunk():
+        def _getChunk(chunkSize=4096, defaultData=None):
             if "RAND" in SysMgr.environList:
-                random = SysMgr.getPkg("random")
-                return bytes([random.randint(0, 255) for _ in range(10)])
+                return os.urandom(chunkSize)
+            elif defaultData is not None and len(defaultData) == chunkSize:
+                return defaultData
             else:
-                return writeData
+                return b"0" * chunkSize
 
         def _flushCache(val, verb=False):
             SysMgr.checkRootPerm(verb=False)
@@ -113687,8 +113717,13 @@ Key Value List:
                     yield ret
 
             def _writeChunk(fobj, chunk=4096, sync=False, elapsed=False):
+                defaultData = (
+                    None
+                    if "RAND" in SysMgr.environList
+                    else (b"0" * chunk)
+                )
                 while 1:
-                    chunkData = _getChunk()
+                    chunkData = _getChunk(chunk, defaultData)
 
                     if elapsed != -1:
                         prev = time.time()
@@ -159972,7 +160007,10 @@ class BpfMgr(object):
     def genBinderRecvProg(pool_map_fd, tx_flag_map_fd):
         """BPF tracepoint for binder/binder_transaction_received (dequeue side).
 
-        Looks up tx_flag_map[debug_id] to distinguish sync vs async.
+        Looks up tx_flag_map[debug_id] to distinguish sync vs async requests.
+        If debug_id is absent (e.g. REPLY received by a client or untracked
+        pre-attach tx), exit immediately so dual client+server processes do not
+        corrupt pending/inflight counts.
         Sync: pending-- AND inflight++ simultaneously.
         Async: async_pending-- only (async transactions never enter inflight tracking).
 
@@ -160010,7 +160048,7 @@ class BpfMgr(object):
         insns += bi(0xBF, R8, R0, 0, 0)  # R8 = ptr or NULL
 
         tx_null_jmp_pos = len(insns) // 8
-        insns += bi(0x15, R8, 0, 0, 0)  # JEQ NULL → SET_SYNC [patch]
+        insns += bi(0x15, R8, 0, 0, 0)  # JEQ NULL → EXIT [patch]
 
         # not NULL: load is_async and delete from tx_flag_map #
         insns += bi(BPF_LDX_MEM_W, R9, R8, 0, 0)  # R9 = is_async
@@ -160019,28 +160057,7 @@ class BpfMgr(object):
         insns += bi(0x07, R2, 0, 0, -8)
         insns += bi(0x85, 0, 0, 0, FID["map_delete_elem"])
 
-        after_tx_jmp_pos = len(insns) // 8
-        insns += bi(0x05, 0, 0, 0, 0)  # JMP → POOL_LOOKUP [patch]
-
-        # SET_SYNC: pre-attach tx or unknown → treat as sync #
-        set_sync_start = len(insns) // 8
-        _off = set_sync_start - (tx_null_jmp_pos + 1)
-        insns = (
-            insns[: tx_null_jmp_pos * 8]
-            + bi(0x15, R8, 0, _off, 0)
-            + insns[(tx_null_jmp_pos + 1) * 8 :]
-        )
-        insns += bi(0xB7, R9, 0, 0, 0)  # R9 = 0 (sync)
-
         # POOL_LOOKUP #
-        pool_lkp_start = len(insns) // 8
-        _off = pool_lkp_start - (after_tx_jmp_pos + 1)
-        insns = (
-            insns[: after_tx_jmp_pos * 8]
-            + bi(0x05, 0, 0, _off, 0)
-            + insns[(after_tx_jmp_pos + 1) * 8 :]
-        )
-
         insns += LM(R1, pool_map_fd)
         insns += bi(0xBF, R2, R10, 0, 0)
         insns += bi(0x07, R2, 0, 0, -4)  # R2 = fp-4
@@ -160084,6 +160101,12 @@ class BpfMgr(object):
         insns += bi(0xB7, R0, 0, 0, 0)
         insns += bi(0x95, 0, 0, 0, 0)
 
+        _off = exit_pos - (tx_null_jmp_pos + 1)
+        insns = (
+            insns[: tx_null_jmp_pos * 8]
+            + bi(0x15, R8, 0, _off, 0)
+            + insns[(tx_null_jmp_pos + 1) * 8 :]
+        )
         _off = exit_pos - (pool_null_jmp_pos + 1)
         insns = (
             insns[: pool_null_jmp_pos * 8]
@@ -169184,6 +169207,23 @@ class BpfMgr(object):
                         and nr_if in SysMgr.syscallExceptList
                     ):
                         continue
+                    if SysMgr.filterGroup:
+                        _comm_if = comm_of.get(tid_if)
+                        if _comm_if is None:
+                            _comm_if = SysMgr.getComm(tid_if, default="") or "?"
+                        if not BpfMgr._matchesFilter(
+                            tid_if, tgid_if, _comm_if
+                        ):
+                            continue
+                    if _proccomm_pats:
+                        if tgid_if not in _proc_comm_cache:
+                            _proc_comm_cache[tgid_if] = SysMgr.getComm(
+                                tgid_if, default=""
+                            )
+                        if not BpfMgr._patOk(
+                            _proc_comm_cache[tgid_if], _proccomm_pats
+                        ):
+                            continue
                     in_flight_by_tid.setdefault(tid_if, {})[nr_if] = el
                     tgid_map = in_flight_by_tgid.setdefault(tgid_if, {})
                     tgid_map[nr_if] = tgid_map.get(nr_if, 0) + el
@@ -182228,6 +182268,7 @@ class DltAnalyzer(object):
         SysMgr.updateTimer()
 
         tryCnt = 0
+        msgCnt = 0
         read1stMsg = False
 
         ret = dltObj.dlt_message_init(byref(msg), verb)
@@ -186244,6 +186285,7 @@ typedef struct {
 
         targetFile, exceptFile = SysMgr.getTargetFileList()
         if targetFile:
+            binlist = list(binlist) if binlist else []
             for p in self.pmap:
                 p = UtilMgr.getRealFileName(p)
                 if SysMgr.isExceptFile(p, targetFile, exceptFile):
@@ -186468,6 +186510,7 @@ typedef struct {
             if UtilMgr.isNumber(addr):
                 addr = UtilMgr.convInt(addr)
 
+            rawVal = str(val)
             # convert 2nd value to number #
             if UtilMgr.isNumber(val):
                 val = UtilMgr.convInt(val, checkHex=True)
@@ -186498,11 +186541,11 @@ typedef struct {
             if cop in ("EQ", "DF"):
                 if ref:
                     if cop == "EQ":
-                        if ret[:size] != val:
+                        if ret[:size] != rawVal:
                             result = False
                             continue
                     else:
-                        if ret[:size] == val:
+                        if ret[:size] == rawVal:
                             result = False
                             continue
                 else:
@@ -186520,7 +186563,8 @@ typedef struct {
 
             # in #
             elif cop == "INC":
-                if val not in str(ret)[:size]:
+                cmpVal = rawVal if ref else str(val)
+                if cmpVal not in str(ret)[:size]:
                     result = False
                     continue
 
@@ -192124,6 +192168,9 @@ typedef struct {
                 pos += len(newStr)
 
             parts.append(newStr)
+
+        if cnt > 0:
+            parts.append(" * %s" % (cnt + 1))
 
         if not parts:
             self.btStr = "??"
@@ -238694,6 +238741,10 @@ function isAutoNamedPlot(name) {{
 
         start = time.time()
 
+        for item in self.stackTable.values():
+            item["stack"].clear()
+            item["total"] = 0
+
         while 1:
             for idx in list(self.stackTable):
                 item = self.stackTable[idx]
@@ -238704,6 +238755,10 @@ function isAutoNamedPlot(name) {{
                 except SystemExit:
                     sys.exit(0)
                 except:
+                    try:
+                        item["fd"].close()
+                    except:
+                        pass
                     self.stackTable.pop(idx, None)
                     continue
 
@@ -261072,6 +261127,10 @@ function isAutoNamedPlot(name) {{
         def _printStackSamples(idx):
             # set indent size including arrow #
             initIndent = 42
+            newLine = 1
+            total = self.stackTable[idx]["total"]
+            if not total:
+                return newLine
 
             for stack, cnt in sorted(
                 self.stackTable[idx]["stack"].items(),
@@ -261081,8 +261140,7 @@ function isAutoNamedPlot(name) {{
                 line = ""
                 newLine = 1
                 fullstack = ""
-                per = long((cnt / float(self.stackTable[idx]["total"])) * 100)
-                self.stackTable[idx]["stack"][stack] = 0
+                per = long((cnt / float(total)) * 100)
 
                 if per == 0:
                     continue
@@ -262388,13 +262446,10 @@ function isAutoNamedPlot(name) {{
                     sys.exit(0)
                 except:
                     pass
-
-                try:
-                    self.stackTable[idx]["total"] = 0
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    pass
+                finally:
+                    if idx in self.stackTable:
+                        self.stackTable[idx]["stack"].clear()
+                        self.stackTable[idx]["total"] = 0
 
             # print dmabuf usage #
             if self.dmabufData and idx in self.fdinfoData:
@@ -268966,6 +269021,21 @@ function isAutoNamedPlot(name) {{
             self.checkMultiCond(False, item, comval, event, attr)
             return
 
+        def _checkResource(item):
+            if isinstance(item, dict) and item.get("apply") == "true":
+                return True
+
+            if isinstance(item, list):
+                for value in item:
+                    if _checkResource(value):
+                        return True
+            elif isinstance(item, dict):
+                for key, value in item.items():
+                    if _checkResource(value):
+                        return True
+
+            return False
+
         if goneshot:
             if SysMgr.thrData:
                 SysMgr.prevThrData = SysMgr.thrData
@@ -268979,22 +269049,6 @@ function isAutoNamedPlot(name) {{
             )
             eventList.append("EVENT_GONESHOT_%s" % event)
         elif oneshot:
-
-            def _checkResource(item):
-                if isinstance(item, dict) and item.get("apply") == "true":
-                    return True
-
-                if isinstance(item, list):
-                    for value in item:
-                        if _checkResource(value):
-                            return True
-                elif isinstance(item, dict):
-                    for key, value in item.items():
-                        if _checkResource(value):
-                            return True
-
-                return False
-
             # update apply flag on original comval so the condition is disabled #
             if "apply" in orig_comval:
                 orig_comval["apply"] = "false"
@@ -269028,9 +269082,12 @@ function isAutoNamedPlot(name) {{
             )
 
             maxcnt -= 1
+            orig_comval["max"] = maxcnt
             comval["max"] = maxcnt
 
             if maxcnt < 0:
+                if "apply" in orig_comval:
+                    orig_comval["apply"] = "false"
                 if "apply" in comval:
                     comval["apply"] = "false"
 
