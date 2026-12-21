@@ -382,12 +382,10 @@ components:
                 - vtop
                 - wtop
                 - ftop
-                - ntop
                 - disktop
                 - irqtop
                 - swaptop
                 - slabtop
-                - kstop
                 - stacktop
                 - ctop
                 - cgtop
@@ -395,8 +393,6 @@ components:
                 - oomtop
                 - pytop
                 - rtop
-                - sigtop
-                - dbustop
 
     BpfTraceRequest:
       allOf:

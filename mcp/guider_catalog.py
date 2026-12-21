@@ -2824,6 +2824,12 @@ BLOCKED_COMMANDS: set = {
     # kernel's CAP_SYS_ADMIN check protects it). Filesystem-mutating and
     # unbounded; no legitimate MCP use case.
     "mount", "umount",
+    # Not yet classified for MCP exposure. helptest prints every command's
+    # help in sequence (same meta-command family as cmdtest); bgtop shares
+    # the input_file process-spawn path (see guider_adapter.py) but is not
+    # in _INPUT_FILE_SPAWNS_PROCESS_COMMANDS, so it stays blocked until
+    # that guard covers it and catalog exposure is decided explicitly.
+    "bgtop", "helptest",
 }
 
 # ---------------------------------------------------------------------------
