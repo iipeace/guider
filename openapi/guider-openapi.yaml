@@ -35,9 +35,9 @@ paths:
       description: |
         Monitor CPU, memory, IO, threads, containers, and other system resources.
 
-        Available commands: top, ttop, atop, mtop, vtop, wtop, ftop, ntop,
-        disktop, irqtop, swaptop, slabtop, kstop, stacktop, ctop, cgtop,
-        contop, oomtop, pytop, rtop, sigtop, dbustop
+        Available commands: top, ttop, atop, mtop, vtop, wtop, ftop,
+        disktop, irqtop, swaptop, slabtop, stacktop, ctop, cgtop,
+        contop, oomtop, pytop, rtop
       requestBody:
         required: true
         content:
@@ -382,12 +382,10 @@ components:
                 - vtop
                 - wtop
                 - ftop
-                - ntop
                 - disktop
                 - irqtop
                 - swaptop
                 - slabtop
-                - kstop
                 - stacktop
                 - ctop
                 - cgtop
@@ -395,8 +393,6 @@ components:
                 - oomtop
                 - pytop
                 - rtop
-                - sigtop
-                - dbustop
 
     BpfTraceRequest:
       allOf:
