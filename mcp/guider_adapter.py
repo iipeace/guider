@@ -156,10 +156,12 @@ _TARGET_PID_COLON_EXTRACTOR_COMMANDS = {"iotest", "fadvise"}
 
 # For these, input_file (-I) is not read: SysMgr.createWatchList() (via the shared runTaskTop() loop) splits
 # it on commas and execs each item. A path denylist cannot make an exec target safe, so input_file is
-# rejected outright; normal monitoring does not use it. (bgtop shares the bug but is not cataloged.)
+# rejected outright; normal monitoring does not use it. bgtop is blocked from
+# catalog exposure, but is listed here too so the guard stays correct if that
+# classification ever changes.
 _INPUT_FILE_SPAWNS_PROCESS_COMMANDS = {
     "top", "ttop", "atop", "wtop", "ctop", "ntop", "rtop", "ptop",
-    "mtop", "disktop", "stacktop", "contop", "ftop", "trtop",
+    "mtop", "disktop", "stacktop", "contop", "ftop", "trtop", "bgtop",
 }
 
 # SysMgr.doTrace() (these 12 commands) treats main_arg as a command to launch and trace

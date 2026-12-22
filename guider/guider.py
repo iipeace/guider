@@ -214505,7 +214505,12 @@ class TaskAnalyzer(object):
 
         SysMgr.initSystemPerfEvents()
 
-        if SysMgr.inputParam:
+        # andtop/dlttop/dbustop consume -I as a log/data file in their own
+        # branch above and then fall through to here; spawning it again as a
+        # watch process would exec the file the caller asked to read.
+        if SysMgr.inputParam and not (
+            SysMgr.andTopEnable or SysMgr.dltTopEnable or SysMgr.dbusTopEnable
+        ):
             watchList = SysMgr.createWatchList()
 
             SysMgr.filterGroup = watchList
