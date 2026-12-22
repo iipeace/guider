@@ -212816,6 +212816,7 @@ class TaskAnalyzer(object):
                 except:
                     SysMgr.printErr("failed to monitor files", reason=True)
                     sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.dltTopEnable:
                 try:
                     DltAnalyzer.runDltReceiver(mode="top")
@@ -212853,6 +212854,7 @@ class TaskAnalyzer(object):
                 except:
                     SysMgr.printErr("failed to monitor irqs", reason=True)
                     sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.checkMode("slabtop"):
                 try:
                     self.runSlabTop()
@@ -212861,6 +212863,7 @@ class TaskAnalyzer(object):
                 except:
                     SysMgr.printErr("failed to monitor slab", reason=True)
                     sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.checkMode("vtop"):
                 try:
                     self.runVmallocTop()
@@ -212869,6 +212872,7 @@ class TaskAnalyzer(object):
                 except:
                     SysMgr.printErr("failed to monitor vmalloc", reason=True)
                     sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.checkMode("cgtop"):
                 try:
                     self.runCgTop()
@@ -212877,6 +212881,7 @@ class TaskAnalyzer(object):
                 except:
                     SysMgr.printErr("failed to monitor cgroup", reason=True)
                     sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.checkMode("gfxtop"):
                 try:
                     self.runGfxTop()
@@ -212885,6 +212890,7 @@ class TaskAnalyzer(object):
                 except:
                     SysMgr.printErr("failed to monitor gfx", reason=True)
                     sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.checkMode("oomtop"):
                 try:
                     self.runOomTop()
@@ -212893,6 +212899,7 @@ class TaskAnalyzer(object):
                 except:
                     SysMgr.printErr("failed to monitor OOM", reason=True)
                     sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.checkMode("swaptop"):
                 try:
                     self.runSwapTop()
@@ -212901,6 +212908,7 @@ class TaskAnalyzer(object):
                 except:
                     SysMgr.printErr("failed to monitor swap", reason=True)
                     sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.checkMode("leaktop"):
                 try:
                     self.runLeakTop()
@@ -212909,6 +212917,7 @@ class TaskAnalyzer(object):
                 except:
                     SysMgr.printErr("failed to monitor leaks", reason=True)
                     sys.exit(-1)
+                sys.exit(0)
             else:
                 if not SysMgr.findOption("x"):
                     NetworkMgr.setServerNetwork(
@@ -214529,8 +214538,8 @@ class TaskAnalyzer(object):
         SysMgr.initSystemPerfEvents()
 
         # andtop/dlttop/dbustop consume -I as a log/data file in the caller
-        # branch and then fall through to here; spawning it again as a watch
-        # process would exec the file the caller asked to read.
+        # branch, which exits before reaching here; keep the guard so a
+        # future dispatch change cannot spawn that file as a watch process.
         if SysMgr.inputParam and not (
             SysMgr.andTopEnable or SysMgr.dltTopEnable or SysMgr.dbusTopEnable
         ):
