@@ -212817,11 +212817,34 @@ class TaskAnalyzer(object):
                     SysMgr.printErr("failed to monitor files", reason=True)
                     sys.exit(-1)
             elif SysMgr.dltTopEnable:
-                DltAnalyzer.runDltReceiver(mode="top")
+                try:
+                    DltAnalyzer.runDltReceiver(mode="top")
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    SysMgr.printErr("failed to monitor DLT", reason=True)
+                    sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.andTopEnable:
-                LogMgr.printAndLog(SysMgr.findOption("Q"))
+                try:
+                    LogMgr.printAndLog(SysMgr.findOption("Q"))
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    SysMgr.printErr(
+                        "failed to monitor Android log", reason=True
+                    )
+                    sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.dbusTopEnable:
-                DbusMgr.runDbusSnooper(mode="top")
+                try:
+                    DbusMgr.runDbusSnooper(mode="top")
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    SysMgr.printErr("failed to monitor D-Bus", reason=True)
+                    sys.exit(-1)
+                sys.exit(0)
             elif SysMgr.checkMode("irqtop"):
                 try:
                     self.runIrqTop()
@@ -214505,7 +214528,12 @@ class TaskAnalyzer(object):
 
         SysMgr.initSystemPerfEvents()
 
-        if SysMgr.inputParam:
+        # andtop/dlttop/dbustop consume -I as a log/data file in the caller
+        # branch and then fall through to here; spawning it again as a watch
+        # process would exec the file the caller asked to read.
+        if SysMgr.inputParam and not (
+            SysMgr.andTopEnable or SysMgr.dltTopEnable or SysMgr.dbusTopEnable
+        ):
             watchList = SysMgr.createWatchList()
 
             SysMgr.filterGroup = watchList
