@@ -85,14 +85,14 @@
     "type": "function",
     "function": {
       "name": "ftraceProfile",
-      "description": "ftrace and perf-based kernel function profiling (requires root, kernel >=4.4). Only 1 concurrent ftrace command allowed. Commands: trtop (tracepoint events), tptop, btop/ktop (function top), utop (user-space), ptop (perf), funcrec/btrace/utrace (recording), iorec/filerec/sysrec (IO/file/syscall recording), stat (snapshot).",
+      "description": "ftrace and perf-based kernel function profiling (requires root, kernel >=4.4). Only 1 concurrent ftrace command allowed. Commands: trtop (tracepoint events), tptop, btop/ktop (function top), utop (user-space), pmutop (perf), funcrec/btrace/utrace (recording), iorec/filerec/sysrec (IO/file/syscall recording), stat (snapshot).",
       "parameters": {
         "type": "object",
         "properties": {
           "command": {
             "type": "string",
             "description": "guider ftrace sub-command",
-            "enum": ["kstop","trtop","tptop","bpfmarktop","funcrec","btop","utop","ktop","ptop","fperf","utrace","strace","pytrace","btrace","iorec","filerec","genrec","rec","report","sysrec","stat","sigtrace","logtrace","systop"]
+            "enum": ["kstop","trtop","tptop","bpfmarktop","funcrec","btop","utop","ktop","pmutop","fperf","utrace","strace","pytrace","btrace","iorec","filerec","genrec","rec","report","sysrec","stat","sigtrace","logtrace","systop"]
           },
           "duration": {
             "type": "integer",
@@ -122,14 +122,14 @@
     "type": "function",
     "function": {
       "name": "networkTrace",
-      "description": "Network performance tracing including TCP retransmits, packet drops, RTT latency, XDP packet flows, and D-Bus messages.",
+      "description": "Network performance tracing including TCP retransmits, packet drops, RTT latency, XDP packet flows, D-Bus messages, and pcaptop (top network flows of a live capture, or of a pcap/pcapng file via input_file). pcaptop output may contain packet payloads (passwords, tokens, personal data) that enter the AI conversation as is; use extra_opts PAYLOADSIZE:0 to hide them. -q PCAPSAVE is not available through MCP.",
       "parameters": {
         "type": "object",
         "properties": {
           "command": {
             "type": "string",
             "description": "guider network sub-command",
-            "enum": ["ntop","bpftcpretrans","bpftcplife","bpfdroptop","bpftcplat","bpfudptop","bpfudpsnoop","bpfpkttop","bpfpktsnoop","bpfnetlat","dbustop"]
+            "enum": ["ntop","bpftcpretrans","bpftcplife","bpfdroptop","bpftcplat","bpfudptop","bpfudpsnoop","bpfpkttop","bpfpktsnoop","bpfnetlat","dbustop","pcaptop"]
           },
           "duration": {
             "type": "integer",
@@ -139,6 +139,10 @@
           },
           "interval": {"type": "integer", "default": 1},
           "target": {"type": "string"},
+          "input_file": {
+            "type": "string",
+            "description": "pcap/pcapng file (optionally gzip/xz) for offline analysis (pcaptop -I); only pcaptop accepts it"
+          },
           "extra_opts": {
             "type": "array",
             "items": {"type": "string"}

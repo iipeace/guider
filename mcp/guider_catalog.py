@@ -655,6 +655,40 @@ CATALOG: dict = {
         "description": "XDP→socket receive latency histogram",
         "examples": ["guider bpfnetlat"],
     },
+    "pcaptop": {
+        # Offline (input_file) needs no privilege; only the live capture needs root/CAP_NET_RAW. requires_root stays
+        # False because the adapter's pre-flight check would otherwise refuse the offline use for a non-root server.
+        # A live run without the privilege fails with guider's own clear error.
+        "requires_root": False,
+        "output_type": "json",
+        "streaming": True,
+        "default_duration": "10s",
+        "min_kernel": "",
+        "mcp_tool": "networkTrace",
+        "semaphore": False,
+        "android_only": False,
+        "description": (
+            "Top network flows (per direction 5-tuple: pkts/bytes per window, IPv4/IPv6, TCP/UDP/ICMP) from a live "
+            "AF_PACKET capture (needs root or CAP_NET_RAW) or, with input_file, from a pcap/pcapng file "
+            "(optionally gzip/xz compressed; no privilege needed; with a file, duration is how many seconds of the "
+            "file's packet time are analysed from its first packet, so raise duration (max 300) and interval for a "
+            "longer capture). Shows the last packet with payload of each flow: a one-line L7 summary (DNS, HTTP/1.x, "
+            "TLS SNI) if decoded, then a 'tcpdump -X' style hex+ASCII dump that starts at the IP header (a flow without "
+            "payload, e.g. pure ACKs, shows the headers of its last packet). "
+            "-q options: IFACE:<name> (live, default all interfaces), PAYLOADSIZE:<N> (L4 payload bytes dumped after "
+            "the TCP/UDP header, per flow, default 64, max 1500, 0 hides the dump; a packet without payload dumps its whole headers), SNOOP (one record per packet instead of per-flow "
+            "statistics), TOPN:<N> (rows per window, default 20), PROTO:<name|num>, PORT:<num>, HOST:<prefix>, "
+            "NOPROCMAP (live: skip the port to process lookup). WARNING: payloads can contain passwords, tokens and "
+            "other private data, and the whole result enters the AI conversation as is; use PAYLOADSIZE:0 when "
+            "payloads are not needed. -q PCAPSAVE/PCAPMAXMB (writing a pcap file) are not available through MCP"
+        ),
+        "examples": [
+            "guider pcaptop",
+            "guider pcaptop -I capture.pcap",
+            "guider pcaptop -q IFACE:eth0,PAYLOADSIZE:0",
+            "guider pcaptop -q SNOOP,PORT:53",
+        ],
+    },
     "bpfwatch": {
         "requires_root": True,
         "output_type": "json",
@@ -853,7 +887,7 @@ CATALOG: dict = {
         "description": "Kernel function top via ftrace",
         "examples": ["guider ktop"],
     },
-    "ptop": {
+    "pmutop": {
         "requires_root": True,
         "output_type": "json",
         "streaming": True,
@@ -863,7 +897,7 @@ CATALOG: dict = {
         "semaphore": False,
         "android_only": False,
         "description": "Perf event sampling top",
-        "examples": ["guider ptop"],
+        "examples": ["guider pmutop"],
     },
     "fperf": {
         "requires_root": False,
@@ -3053,6 +3087,12 @@ BLOCKED_OPTS: set = {
     # drawFlame() pickle.loads()s the .sample file given here, ungated (deserialization RCE). The name
     # evades the path heuristic.
     "LOADSAMPLE",
+    # pcaptop's pcap writer: PCAPSAVE is an arbitrary-path file-creation primitive (the name has no FILE/PATH/DIR
+    # substring, so _filter_opts()'s path check never sees it) and a bare PCAPSAVE writes ./pcaptop.pcap. Writing
+    # captured traffic to disk is not an MCP use case. PCAPMAXMB only sizes that file and makes pcaptop fail
+    # without PCAPSAVE ("needs -q PCAPSAVE"), so it is stripped too, to leave a clear "blocked option" warning
+    # instead of a run that errors out.
+    "PCAPSAVE", "PCAPMAXMB",
 }
 
 

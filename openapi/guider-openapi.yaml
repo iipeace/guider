@@ -90,7 +90,7 @@ paths:
         Only 1 ftrace command can run concurrently (tracefs semaphore).
 
         Available commands: trtop, tptop, bpfmarktop, funcrec, btop, utop,
-        ktop, ptop, fperf, utrace, btrace, iorec, filerec, sysrec, stat
+        ktop, pmutop, fperf, utrace, btrace, iorec, filerec, sysrec, stat
       requestBody:
         required: true
         content:
@@ -113,7 +113,13 @@ paths:
         Trace network events including TCP retransmits, packet drops, and latency.
 
         Available commands: ntop, bpftcpretrans, bpftcplife, bpfdroptop,
-        bpftcplat, bpfpkttop, bpfpktsnoop, bpfnetlat, dbustop
+        bpftcplat, bpfpkttop, bpfpktsnoop, bpfnetlat, dbustop, pcaptop
+
+        pcaptop shows top network flows of a live capture (root or CAP_NET_RAW)
+        or, with input_file, of a pcap/pcapng file (no privilege needed). Its
+        output can contain packet payloads (passwords, tokens, personal data)
+        that enter the AI conversation as is; use extra_opts PAYLOADSIZE:0 to
+        hide them. -q PCAPSAVE is not available through MCP.
       requestBody:
         required: true
         content:
@@ -432,6 +438,9 @@ components:
             duration:
               type: integer
               default: 10
+            input_file:
+              type: string
+              description: pcap/pcapng file for offline analysis (pcaptop only)
 
     AndroidPerfRequest:
       type: object

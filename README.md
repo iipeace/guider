@@ -438,7 +438,7 @@ Output
 
 >>>
            
-    # python3 guider/guider.py ptop -g yes
+    # python3 guider/guider.py pmutop -g yes
 
     [Top Info] [Time: 7181955.420] [Interval: 1.0] [Ctxt: 121] [Life: +0/-0] [IRQ: 1947] [Core: 24] [Task: 317/424] [RAM: 63876] [Swap: 65491] (Unit: %/MB/NR)
     ==========================================================================================================================================================
@@ -513,6 +513,72 @@ Output
           virbr0-nic |                       |        0 |        0 |        0 |        0 |         0 |        0 |        0 |        0 |        0 |         0 |
            [ TOTAL ] |                       |   666.0K |      476 |        0 |        0 |         1 |    12.0K |      168 |        0 |        0 |         0 |
     ==========================================================================================================================================================
+
+>>>
+           
+    # python3 guider/guider.py pcaptop -I capture.pcap -q PAYLOADSIZE:0,TOPN:4
+
+    [pcaptop] [Time: 0.000] [Inter: 1.0] [Date: 20231114-221320 UTC] | file=mixed_eth.pcap [SYS: 0%/52.2G] [IO: 0%] [guider(3451421): 0%(U0%+S0%)/86M]
+     [File: 1.7K] [Link: Ethernet] [Start: 20231114-221320 UTC] [Read: 10 pkts]
+     Total: 10 pkts/s, 789 bytes/s | TCP: 5  UDP: 3  ICMP: 2  Other: 0 | Unparsed: 0  Filtered: 0 | Flows: 9
+    ==========================================================================================================================================================
+     Proto   Src IP:Port            -> Dst IP:Port               Pkts/s     Bytes/s  SrcProc  DstProc
+    ==========================================================================================================================================================
+     TCP     10.0.0.1:40001         -> 10.0.0.2:8080                  1         158  -        -
+     TCP     10.0.0.1:40000         -> 10.0.0.2:80                    2         151  -        -
+     UDP     [2001:db8:0:1::2]:53   -> [2001:db8::1]:5353             1         107  -        -
+     TCP     [2001:db8::1]:41000    -> [2001:db8:0:1::2]:443          1          84  -        -
+    ==========================================================================================================================================================
+
+    # python3 guider/guider.py pcaptop -I capture.pcap -q "PAYLOADSIZE:16, PORT:53"
+
+    [pcaptop] [Time: 0.000] [Inter: 1.0] [Date: 20231114-221320 UTC] | file=mixed_eth.pcap [SYS: 0%/52.2G] [IO: 0%] [guider(3451421): 0%(U0%+S0%)/86M]
+     [File: 1.7K] [Link: Ethernet] [Start: 20231114-221320 UTC] [Read: 10 pkts]
+     Total: 2 pkts/s, 178 bytes/s | TCP: 0  UDP: 2  ICMP: 0  Other: 0 | Unparsed: 0  Filtered: 8 | Flows: 2
+    ==========================================================================================================================================================
+     Proto   Src IP:Port            -> Dst IP:Port               Pkts/s     Bytes/s  SrcProc  DstProc
+    ==========================================================================================================================================================
+     UDP     [2001:db8:0:1::2]:53   -> [2001:db8::1]:5353             1         107  -        -
+        DNS R A example.com NOERROR an=1 A=1.2.3.4
+    	0x0000:  6000 0000 0035 1140 2001 0db8 0000 0001  `....5.@........
+    	0x0010:  0000 0000 0000 0002 2001 0db8 0000 0000  ................
+    	0x0020:  0000 0000 0000 0001 0035 14e9 0035 0000  .........5...5..
+    	0x0030:  1234 8180 0001 0001 0000 0000 0765 7861  .4...........exa
+     UDP     10.0.0.1:5000          -> 192.168.7.9:53                 1          71  -        -
+        DNS Q A example.com
+    	0x0000:  4500 0039 0001 0000 4011 0000 0a00 0001  E..9....@.......
+    	0x0010:  c0a8 0709 1388 0035 0025 0000 1234 0100  .......5.%...4..
+    	0x0020:  0001 0000 0000 0000 0765 7861            .........exa
+    ==========================================================================================================================================================
+
+    (live capture of all interfaces or one interface, needs root or CAP_NET_RAW:
+     # python3 guider/guider.py pcaptop -q IFACE:eth0)
+    Note: pcaptop shows the last packet with payload of each flow as a 'tcpdump -X' style dump, which starts at the IP
+    header and ends -q PAYLOADSIZE bytes (default 64, 0 hides the dump, max 1500) after the TCP/UDP header, below the
+    DNS/HTTP/TLS summary line if one is decoded; a flow without payload (e.g. pure ACKs) shows the headers of its
+    last packet; a payload can contain passwords, tokens and other private data.
+    -q PCAPSAVE (write the capture to a pcap file) is not available through MCP.
+    The [SYS: ...] [IO: ...] [guider(pid): ...] values of the header are the load of the host now and of guider itself
+    (with -I: while it replays the file, not the machine which made the capture), so they vary from run to run.
+    On a terminal a table taller than the screen is cut with '---more--- (<what was cut>; use -Q to show all)'
+    like the other top commands; -Q, -J, -o, -q SNOOP and a pipe print everything.
+
+    Notes / Limitations:
+    - Live capture can lose packets when guider is too slow to read them (the kernel drops them); the count is shown as
+      'Drops:' (JSON: summary.drops) when the kernel reports it
+    - Live capture of all interfaces (no IFACE) builds a 16 byte Linux SLL header for each packet, so every packet
+      is 16 bytes longer in Len/bytes than on the wire; the loopback is counted once (its outgoing copy is skipped)
+    - Filters (PROTO/PORT/HOST) apply to the output only: -q PCAPSAVE writes every packet seen by the socket
+    - TCP streams are not reassembled: only the L7 header inside a single packet is decoded (DNS, HTTP/1.x, TLS ClientHello SNI)
+    - A packet which is not IPv4/IPv6 (e.g. ARP) or has a broken IP header is only counted as 'unparsed' (no flow, no dump,
+      not printed by SNOOP); a non-first IP fragment is a flow with the flag 'frag' and a dump of its IP headers
+    - For a packet cut inside its ICMP/L4 header the dump starts at the IP header; tcpdump 4.9.3 does the same, tcpdump
+      4.99.x starts at the link header
+    - With -I, [SYS: ...] [IO: ...] [guider(pid): ...] are the load of the host which replays the file, not of the capture host
+    - With -I on a terminal each window clears the screen, so only the last window stays (use -Q to scroll all windows);
+      SNOOP is never cut; JSON has no header values; all times are UTC
+    - SrcProc/DstProc come from a /proc scan every 2 seconds: a short-lived connection may show '(remote)'
+    - -q PCAPSAVE is refused through MCP and in a remote run
 
 >>>
            
@@ -1317,6 +1383,34 @@ Output
 <img alt="flamegraph" src="https://github.com/iipeace/iipeace.github.io/blob/master/samples/guider_flamegraph.png" width="100%" height="100%">
 
 >>>
+
+##### Flame graph SVG: zoom and stack filter
+
+The SVG made by drawflame is interactive when it is opened in a browser.
+
+Zoom (horizontal only, 1x - 500x, the click zoom on a frame and ESC / Ctrl+Z work as before):
+
+    - Mouse wheel (or Ctrl+wheel / trackpad pinch): zoom in/out around the cursor
+    - Two-finger pinch: zoom around the midpoint
+    - Drag (mouse or one finger), Shift+wheel or a horizontal swipe: pan sideways while zoomed in
+    - Left / Right arrow keys: pan while zoomed in (Shift: a 5x larger step)
+    - Menu items [+] [-] [Reset] (top-right), keys + and - (zoom around the center) and 0 (reset all zoom)
+
+Stack filter (F3): show or hide frames by name, one string with terms separated by ';' (regular expressions):
+
+    - A term matches the frame name only, not the trailing "(N samples, P%)" of its label
+    - Plain terms: only the stacks through a matching frame stay
+    - A term starting with '!' hides the matching frames and their callees, e.g. '!DEL', '!cx', '!fn_5;!fn_7'
+    - Mixed: the stacks through the plain terms stay, minus the subtrees of the '!' terms, e.g. 'DEL;!x1'
+    - Legacy form: when the string starts with '!' and no other term does, every term is a '!' term ('!fn_0;fn_3' hides fn_0 and fn_3)
+    - The case-sensitive toggle [Aa]/[aa] applies to the filter too (default: case-sensitive)
+
+Limitations:
+
+    - The zoom state of the wheel/pinch/pan zoom is not saved in the URL (only the click zoom is)
+    - The sample counts and percentages in the labels are the values before filtering; the filter only rescales the widths
+
+>>>
        
     $ python3 guider/guider.py top -o test1.out
     $ python3 guider/guider.py top -o test2.out
@@ -1463,7 +1557,12 @@ Help
 Usage:
     $ ./guider COMMAND [OPTIONS] [--help]
                 
-COMMAND(182):
+COMMAND(249):
+    [AI]            ask               <LLM>           (Linux/Android/MacOS/Windows)
+                    chat              <LLM>           (Linux/Android/MacOS/Windows)
+                    embed             <RAG>           (Linux/Android/MacOS/Windows)
+                    rag               <RAG>           (Linux/Android/MacOS/Windows)
+
     [CONTROL]       cgroup            <Cgroup>        (Linux/Android)
                     freeze            <Thread>        (Linux/Android)
                     hook              <Function>      (Linux/Android)
@@ -1482,6 +1581,7 @@ COMMAND(182):
                     setafnt           <Affinity>      (Linux/Android)
                     setcpu            <Core>          (Linux/Android)
                     setsched          <Priority>      (Linux/Android)
+                    swapout           <SwapOut>       (Linux/Android)
 
     [LOG]           logand            <System>        (Android)
                     logdlt            <DLT>           (Linux)
@@ -1501,7 +1601,45 @@ COMMAND(182):
                     attop             <Atrace>        (Android)
                     bdtop             <Binder>        (Android)
                     bgtop             <Background>    (Linux/Android/MacOS/Windows)
+                    bpfbinderlat      <Binder>        (Android)
+                    bpfbinderpool     <Binder>        (Android)
+                    bpfbindersnoop    <Binder>        (Android)
+                    bpfblktop         <Kernel>        (Linux/Android)
+                    bpfcachetop       <Memory>        (Linux/Android)
+                    bpfdroptop        <Network>       (Linux/Android)
+                    bpfexecsnoop      <Process>       (Linux/Android)
+                    bpfexectop        <Process>       (Linux/Android)
+                    bpfheaptop        <Memory>        (Linux/Android)
+                    bpfiotop          <Storage>       (Linux/Android)
+                    bpfkleaktop       <Kernel>        (Linux/Android)
+                    bpflocktop        <Kernel>        (Linux/Android)
+                    bpflsmopen        <Kernel>        (Linux)
+                    bpfmarktop        <Atrace>        (Linux/Android)
+                    bpfmmaptop        <Memory>        (Linux/Android)
+                    bpfnetlat         <Network>       (Linux/Android)
+                    bpfpktsnoop       <Network>       (Linux/Android)
+                    bpfpkttop         <Network>       (Linux/Android)
+                    bpfprogtop        <Kernel>        (Linux/Android)
+                    bpfreclaimtop     <Kernel>        (Linux/Android)
+                    bpfrestop         <Kernel>        (Linux/Android)
+                    bpfrunqtop        <Kernel>        (Linux/Android)
+                    bpfsigtop         <Signal>        (Linux/Android)
+                    bpfstacktop       <Kernel>        (Linux/Android)
+                    bpfsyscallsnoop   <Kernel>        (Linux/Android)
+                    bpfsyscalltop     <Kernel>        (Linux/Android)
+                    bpftcplat         <Network>       (Linux/Android)
+                    bpftcplife        <Network>       (Linux/Android)
+                    bpftcpretrans     <Network>       (Linux/Android)
+                    bpftop            <Kernel>        (Linux/Android)
+                    bpfudpsnoop       <Network>       (Linux/Android)
+                    bpfudptop         <Network>       (Linux/Android)
+                    bpfwaittop        <Kernel>        (Linux/Android)
+                    bpfwatch          <Kernel>        (Linux/Android)
+                    bpfwatchtop       <Kernel>        (Linux/Android)
+                    bpfwqtop          <Kernel>        (Linux/Android)
                     btop              <Function>      (Linux/Android)
+                    cansnoop          <CAN>           (Linux/Android)
+                    cantop            <CAN>           (Linux/Android)
                     cgtop             <Cgroup>        (Linux/Android)
                     contop            <Container>     (Linux/Android)
                     ctop              <Threshold>     (Linux/Android/MacOS/Windows)
@@ -1511,17 +1649,23 @@ COMMAND(182):
                     fetop             <File>          (Linux/Android)
                     ftop              <File>          (Linux/Android/MacOS)
                     gfxtop            <GFX>           (Android)
+                    irqlattop         <IRQ>           (Linux/Android)
                     irqtop            <IRQ>           (Linux/Android)
                     kstop             <Stack>         (Linux/Android)
                     ktop              <Function>      (Linux/Android)
+                    leaktop           <Leak>          (Linux/Android)
+                    lmksnoop          <LMK>           (Android)
                     mdtop             <Memory>        (Android)
                     mtop              <Memory>        (Linux/Android)
                     ntop              <Network>       (Linux/Android/MacOS/Windows)
-                    ptop              <PMU>           (Linux/Android)
+                    oomtop            <OOM>           (Linux/Android)
+                    pcaptop           <Network>       (Linux/Android)
+                    pmutop            <PMU>           (Linux/Android)
                     pytop             <Python>        (Linux/Android)
                     rtop              <JSON>          (Linux/Android/MacOS/Windows)
                     slabtop           <Slab>          (Linux/Android)
                     stacktop          <Stack>         (Linux/Android)
+                    swaptop           <Swap>          (Linux/Android)
                     systop            <Syscall>       (Linux/Android)
                     top               <Process>       (Linux/Android/MacOS/Windows)
                     tptop             <Ftrace>        (Linux/Android)
@@ -1539,25 +1683,30 @@ COMMAND(182):
                     send              <UDP>           (Linux/Android/MacOS/Windows)
                     server            <Server>        (Linux/Android/MacOS)
                     start             <Signal>        (Linux/Android)
+                    stop              <Signal>        (Linux/Android)
 
     [PROFILE]       filerec           <File>          (Linux/Android)
+                    fperf             <Function>      (Linux/Android)
                     funcrec           <Function>      (Linux/Android)
                     genrec            <System>        (Linux/Android)
                     hprof             <Memory>        (Android)
                     iorec             <I/O>           (Linux/Android)
                     mem               <Page>          (Linux/Android)
+                    perfetto          <All>           (Linux/Android)
                     rec               <Thread>        (Linux/Android)
                     report            <Report>        (Linux/Android/MacOS/Windows)
                     sperf             <Function>      (Android)
                     sysrec            <Syscall>       (Linux/Android)
 
-    [TEST]          cputest           <CPU>           (Linux/Android/MacOS/Windows)
+    [TEST]          cmdtest           <Test>          (Linux/Android/MacOS/Windows)
+                    cputest           <CPU>           (Linux/Android/MacOS/Windows)
                     helptest          <HELP>          (ALL)
                     iotest            <Storage>       (Linux/Android/MacOS/Windows)
                     memtest           <Memory>        (Linux/Android/MacOS/Windows)
                     nettest           <Network>       (Linux/Android)
 
-    [TRACE]         btrace            <Function>      (Linux/Android)
+    [TRACE]         bpfsnoop          <Kernel>        (Linux/Android)
+                    btrace            <Function>      (Linux/Android)
                     leaktrace         <Leak>          (Linux/Android)
                     mtrace            <Memory>        (Linux/Android)
                     pytrace           <Python>        (Linux/Android)
@@ -1577,6 +1726,7 @@ COMMAND(182):
                     demangle          <Demangling>    (Linux/Android/MacOS/Windows)
                     dirdiff           <Dir>           (Linux/Android/MacOS/Windows)
                     dump              <Memory>        (Linux/Android)
+                    dumpstack         <Stack>         (Linux/Android)
                     elftree           <ELF>           (Linux/Android/MacOS/Windows)
                     exec              <Command>       (Linux/Android/MacOS/Windows)
                     fadvise           <File>          (Linux/Android)
@@ -1592,8 +1742,9 @@ COMMAND(182):
                     ping              <ICMP>          (Linux/Android/MacOS/Windows)
                     print             <File>          (Linux/Android/MacOS/Windows)
                     printbind         <Function>      (Linux/Android)
-                    printboot         <Boot>          (Android)
+                    printboot         <Boot>          (Linux/Android/MacOS/Windows)
                     printcg           <Cgroup>        (Linux/Android)
+                    printconn         <IPC Conn>      (Linux/Android)
                     printdbus         <D-Bus>         (Linux)
                     printdbusintro    <D-Bus>         (Linux)
                     printdbusstat     <D-Bus>         (Linux)
@@ -1614,8 +1765,11 @@ COMMAND(182):
                     ps                <Process>       (Linux/Android/MacOS/Windows)
                     pstree            <Process>       (Linux/Android/MacOS/Windows)
                     readahead         <File>          (Linux/Android)
+                    readapk           <File>          (Android)
+                    readdex           <File>          (Linux/Android)
                     readelf           <File>          (Linux/Android/MacOS/Windows)
                     req               <URL>           (Linux/Android/MacOS/Windows)
+                    retrace           <Proguard>      (Linux/Android/MacOS/Windows)
                     scrcap            <Capture>       (Android)
                     scrrec            <Record>        (Android)
                     setprop           <Property>      (Android)
@@ -1635,21 +1789,28 @@ COMMAND(182):
                     draw              <System>        (Linux/MacOS/Windows)
                     drawavg           <Average>       (Linux/MacOS/Windows)
                     drawbitmap        <Bitmap>        (Linux/MacOS/Windows)
+                    drawbug           <Bugrec>        (Linux/MacOS/Windows)
+                    drawconn          <IPC Conn>      (Linux/Android)
                     drawcpu           <CPU>           (Linux/MacOS/Windows)
                     drawcpuavg        <CPU>           (Linux/MacOS/Windows)
                     drawdelay         <Delay>         (Linux/MacOS/Windows)
                     drawdiff          <Diff>          (Linux/MacOS/Windows)
+                    drawdisk          <Disk>          (Linux/MacOS/Windows)
                     drawflame         <Function>      (Linux/MacOS/Windows)
                     drawflamediff     <Function>      (Linux/MacOS/Windows)
                     drawhist          <Histogram>     (Linux/MacOS/Windows)
                     drawio            <I/O>           (Linux/MacOS/Windows)
+                    drawlat           <Latency>       (Linux/MacOS/Windows)
                     drawleak          <Leak>          (Linux/MacOS/Windows)
                     drawmem           <Memory>        (Linux/MacOS/Windows)
                     drawmemavg        <Memory>        (Linux/MacOS/Windows)
+                    drawnet           <Network>       (Linux/MacOS/Windows)
                     drawpri           <Prio>          (Linux/MacOS/Windows)
+                    drawpsi           <PSI>           (Linux/MacOS/Windows)
                     drawreq           <URL>           (Linux/MacOS/Windows)
                     drawrss           <RSS>           (Linux/MacOS/Windows)
                     drawrssavg        <RSS>           (Linux/MacOS/Windows)
+                    drawscatter       <Scatter>       (Linux/MacOS/Windows)
                     drawstack         <System>        (Linux/MacOS/Windows)
                     drawtime          <Timeline>      (Linux/MacOS/Windows)
                     drawviolin        <Data>          (Linux/MacOS/Windows)
@@ -1661,6 +1822,11 @@ FILE:
     Report  file (e.g. guider.out)
 
 Options:
-    Check COMMAND with --help (e.g. ./guider top --help)
+    Check COMMAND with --help (e.g. guider/guider.py top --help)
+    -s, --search <QUERY>        search commands by name, category, or tag
+    -C  <PATH>                  set config file (guider.conf)
+        threshold : alert rules for CPU/MEM/IO/NET/BPF with commands
+        llm       : provider, model, apiKey, baseUrl for AI analysis
+        context   : system prompt customization for LLM
 
 ```

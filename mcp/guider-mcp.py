@@ -260,7 +260,7 @@ def ftraceProfile(
     ftrace / perf / ptrace-based function profiling and tracing.
     Genuine ftrace commands require root and kernel ≥4.4 and are serialized to
     1 concurrent run (tracefs semaphore); ptrace-based commands (utrace, btrace,
-    strace, pytrace, sigtrace) and perf-based commands (utop, ptop, fperf, stat)
+    strace, pytrace, sigtrace) and perf-based commands (utop, pmutop, fperf, stat)
     need neither. filerec/genrec are not ftrace-based either (no root/kernel
     requirement for genrec; filerec still needs root for /proc access).
 
@@ -297,6 +297,7 @@ def networkTrace(
     duration: int = 10,
     interval: int = 1,
     target: str = "",
+    input_file: str = "",
     extra_opts: list[str] | None = None,
 ) -> GuiderResult:
     """
@@ -304,20 +305,32 @@ def networkTrace(
 
     Commands: <<COMMANDS>>
 
+    pcaptop shows top network flows of a live capture (root or CAP_NET_RAW) or,
+    with input_file, of a pcap/pcapng file (no privilege). Its output can carry
+    packet payloads (passwords, tokens, personal data) straight into this
+    conversation; pass extra_opts=["PAYLOADSIZE:0"] to hide them. -q PCAPSAVE
+    (writing a pcap file) is not available through MCP.
+
     Args:
         command:    guider sub-command name (e.g. "bpftcpretrans")
-        duration:   tracing duration in seconds (default 10)
+        duration:   tracing duration in seconds (default 10); for pcaptop with
+                    input_file, seconds of the file's packet time to analyse
         interval:   display interval in seconds (default 1)
         target:     optional process name or PID to filter (-g)
+        input_file: pcap/pcapng file (optionally gzip/xz) for offline analysis
+                    (-I); only pcaptop accepts it
         extra_opts: list of -q KEY[:VALUE] option strings
     """
     if command not in _ALLOWED["networkTrace"]:
         return _wrong_tool_error(command, "networkTrace")
+    if input_file and command != "pcaptop":
+        return _err(f"'{command}' does not accept input_file (only pcaptop reads a capture file)")
     result = adapter.run(
         command,
         duration=duration,
         interval=interval,
         target_pid=target or None,
+        input_file=input_file or None,
         extra_opts=list(extra_opts or []),
     )
     return _wrap(result)

@@ -96,6 +96,7 @@ class NetworkTraceRequest(BaseModel):
     duration: int = Field(10, ge=1, le=300)
     interval: int = Field(1, ge=1)
     target: str = Field("")
+    input_file: str = Field("", description="pcap/pcapng file for offline analysis (pcaptop only)")
     extra_opts: list[str] = Field(default_factory=list)
 
 
@@ -201,11 +202,14 @@ def ftrace_profile(req: FtraceProfileRequest) -> dict:
 @app.post("/networkTrace")
 def network_trace(req: NetworkTraceRequest) -> dict:
     _check_command(req.command, get_tool_commands("networkTrace"))
+    if req.input_file and req.command != "pcaptop":
+        raise HTTPException(status_code=400, detail=f"'{req.command}' does not accept input_file (only pcaptop)")
     return adapter.run(
         req.command,
         duration=req.duration,
         interval=req.interval,
         target_pid=req.target or None,
+        input_file=req.input_file or None,
         extra_opts=req.extra_opts,
     )
 

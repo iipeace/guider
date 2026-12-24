@@ -7,7 +7,7 @@ __module__ = "guider"
 __credits__ = "Peace Lee"
 __license__ = "GPLv2"
 __version__ = "3.9.9"
-__revision__ = "261217"
+__revision__ = "261224"
 __maintainer__ = "Peace Lee"
 __email__ = "iipeace5@gmail.com"
 __repository__ = "https://github.com/iipeace/guider"
@@ -10132,6 +10132,15 @@ class UtilMgr(object):
             .dark-mode text { fill:rgb(230,230,230); }
             .dark-mode #background-rect { fill:#1a1a1a; }
             .dark-mode #frames > *:hover { stroke:white; }
+
+            /* Wheel / pinch / drag zoom: let the browser keep vertical scroll only */
+            svg { touch-action:pan-y; }
+            #frames text, #zoom-ui text { -webkit-user-select:none; user-select:none; }
+            #zoom-ui .zb { opacity:0.1; cursor:pointer; }
+            #zoom-ui .zb:hover, #zoom-ui .zb.show { opacity:1; }
+            #zoom-ui .zb rect { fill:transparent; stroke:none; pointer-events:all; }
+            #zoom-ui .zb text { font-size:10px; }
+            .zv-dragging, .zv-dragging * { cursor:grabbing !important; }
         </style>
         <script type="text/ecmascript">
                 <![CDATA[var nametype = 'Function:';
@@ -10153,6 +10162,18 @@ var searchColors = [
 var fluiddrawing = true;
 var truncate_text_right = true;]]>
                 <![CDATA["use strict";
+var zv = {
+    s: 1, tx: 0,        // requested scale and x offset (px, <= 0) of the frame area
+    cs: 1, ctx: 0,      // committed scale/offset: what frames x/width currently show
+    W: 0,               // width of the visible frame area (px)
+    vlo: 0, vhi: 100,   // visible range in frame % coordinates (valid while cs > 1)
+    clip: null, layer: null, ui: null,
+    raf: 0, timer: 0,
+    ptr: {}, nptr: 0, pinch: null, pan: null,
+    dragging: false, moved: false, suppress: false,
+    touched: []         // frames whose text was fitted while zoomed
+};
+var ZV_MAX = 500;
 var details, searchbtn, unzoombtn, infobtn, matchedtxt, svg, searching,
     frames, svgElement, showing, caseSensitiveBtn, caseSensitive, themeToggleBtn, isDarkMode,
     filterBtn, filterThreshold, isFiltering, helpBtn, showingHelp,
@@ -10183,6 +10204,9 @@ function init(evt) {
     svg = document.getElementsByTagName("svg")[0];
     svgElement = svg;
     frames = document.getElementById("frames");
+
+    // Build the wheel / pinch / drag zoom layer and the +/-/Reset buttons
+    zv_setup();
 
     // Initialize state
     searching = 0;
@@ -10220,12 +10244,17 @@ function init(evt) {
             }
 
             // Keep consistent padding on left and right of frames container.
-            frames.attributes.width.value = svg.width.baseVal.value - xpad * 2;
+            // (the wheel / pinch zoom factor is applied on top of this width)
+            zv_resize();
 
             // Text truncation needs to be adjusted for the current width.
-            var el = frames.children;
-            for(var i = 0; i < el.length; i++) {
-                update_text(el[i]);
+            if (zv.s > 1) {
+                zv_fit_visible();
+            } else {
+                var el = frames.children;
+                for(var i = 0; i < el.length; i++) {
+                    update_text(el[i]);
+                }
             }
 
             // Keep buttons at a fixed distance from right edge (vertical layout)
@@ -10261,6 +10290,9 @@ function init(evt) {
             }
 
             matchedtxt.attributes.x.value = rightX;
+
+            // zoom controls share the [Aa] row, right of the theme toggle
+            zv.ui.setAttribute("transform", "translate(" + (rightX + 58) + ",108)");
         };
         window.addEventListener("resize", function() {
             update_for_width_change();
@@ -10281,6 +10313,8 @@ function init(evt) {
 // ============================================================================
 // Event Listeners
 // ============================================================================
+window.addEventListener("click", zv_onClickCapture, true);
+
 window.addEventListener("click", function(e) {
     var target = find_group(e.target);
     if (target) {
@@ -10346,6 +10380,20 @@ window.addEventListener("keydown", function(e) {
     else if (e.keyCode === 27 || (e.ctrlKey && e.keyCode === 90)) {  // ESC or Ctrl+Z
         e.preventDefault();
         unzoom();
+    }
+    else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        // + / - / 0 : zoom in / out / reset (also resets the click zoom)
+        if (e.key === "+" || e.key === "=") { e.preventDefault(); zv_step(1.6); }
+        else if (e.key === "-" || e.key === "_") { e.preventDefault(); zv_step(1 / 1.6); }
+        else if (e.key === "0") { e.preventDefault(); zv_full_reset(); }
+        else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && zv_arrow_ok(e)) {
+            // pan the zoomed view: 10% of the visible width (Shift: 50%); held keys repeat
+            e.preventDefault();
+            var step = zv.W * (e.shiftKey ? 0.5 : 0.1);
+            zv_view(zv.s, zv.tx + (e.key === "ArrowLeft" ? step : -step));
+            zv_later();
+        }
+        // ArrowUp / ArrowDown are left alone: zoom is horizontal only, so the page scrolls as usual
     }
 }, false);
 
@@ -10420,12 +10468,27 @@ function orig_load(e, attr) {
 function update_text(e) {
     var r = find_child(e, "rect");
     var t = find_child(e, "text");
-    var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+    var rx = parseFloat(r.attributes.x.value);
+    var rw = parseFloat(r.attributes.width.value);
+    var w = rw * frames.attributes.width.value / 100 - 3;
     var tt = find_child(e, "title")
     var txt = tt.textContent.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');
     tt.textContent = txt
+    if (zv.cs > 1) {
+        // wheel/pinch zoomed: keep the label inside the visible part of the frame
+        if (rx + rw < zv.vlo || rx > zv.vhi) {
+            t.textContent = "";
+            return;
+        }
+        if (rx < zv.vlo) {
+            w = (Math.min(rx + rw, zv.vhi) - zv.vlo) * frames.attributes.width.value / 100 - 3;
+            rx = zv.vlo;
+        } else if (rx + rw > zv.vhi) {
+            w = (zv.vhi - rx) * frames.attributes.width.value / 100 - 3;
+        }
+    }
     t.attributes.x.value = format_percent(
-        (parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+        (rx + (100 * 3 / frames.attributes.width.value)));
     // Smaller than this size won't fit anything
     if (w < 2 * fontsize * fontwidth) {
         t.textContent = "";
@@ -10436,12 +10499,21 @@ function update_text(e) {
     if (/^ *\$/.test(txt) || t.getComputedTextLength() < w)
         return;
     if (truncate_text_right) {
-        // Truncate the right side of the text.
-        for (var x = txt.length - 2; x > 0; x--) {
-            if (t.getSubStringLength(0, x + 2) <= w) {
-                t.textContent = txt.substring(0, x) + "..";
-                return;
+        // Truncate the right side of the text: the prefix width grows with the
+        // length, so bisect for the longest x whose prefix (x + 2 chars) fits.
+        var lo = 1, hi = txt.length - 2, found = 0;
+        while (lo <= hi) {
+            var mid = (lo + hi) >> 1;
+            if (t.getSubStringLength(0, mid + 2) <= w) {
+                found = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
             }
+        }
+        if (found > 0) {
+            t.textContent = txt.substring(0, found) + "..";
+            return;
         }
     } else {
         // Truncate the left side of the text.
@@ -10510,6 +10582,8 @@ function zoom_parent(e) {
     }
 }
 function zoom(node) {
+    // a click zoom is computed against the unscaled layout (wheel / pinch zoom is dropped)
+    zv_reset_view(false);
     var attr = find_child(node, "rect").attributes;
     var width = parseFloat(attr.width.value);
     var xmin = parseFloat(attr.x.value);
@@ -10550,6 +10624,7 @@ function zoom(node) {
 }
 
 function unzoom() {
+    zv_reset_view(false);
     unzoombtn.classList.add("hide");
     var el = frames.children;
     for(var i = 0; i < el.length; i++) {
@@ -10558,6 +10633,443 @@ function unzoom() {
         zoom_reset(el[i]);
         update_text(el[i]);
     }
+}
+
+// ============================================================================
+// Wheel / Pinch / Drag Zoom (horizontal only)
+//
+// The frame area is a nested <svg id="frames"> whose children use % geometry,
+// so scaling it means changing only its x and width: every frame follows in
+// O(1) JS work. While a gesture is running the wrapper <g id="zv-layer"> gets
+// a transform (cheap, no relayout); when the gesture stops the transform is
+// folded into frames x/width ("commit") and only the frames inside the
+// viewport get their labels refitted. Click zoom (zoom(node)) always drops
+// the wheel/pinch zoom first, so both work on the unscaled % layout.
+// ============================================================================
+function zv_setup() {
+    var ns = "http://www.w3.org/2000/svg";
+    var clip = document.createElementNS(ns, "svg");
+    clip.setAttribute("id", "zv-clip");
+    clip.setAttribute("x", xpad);
+    clip.setAttribute("y", frames.getAttribute("y"));
+    clip.setAttribute("width", frames.getAttribute("width"));
+    clip.setAttribute("height", "100%");
+    var layer = document.createElementNS(ns, "g");
+    layer.setAttribute("id", "zv-layer");
+    frames.parentNode.insertBefore(clip, frames);
+    clip.appendChild(layer);
+    layer.appendChild(frames);
+    frames.setAttribute("x", "0");
+    frames.setAttribute("y", "0");
+    zv.clip = clip;
+    zv.layer = layer;
+
+    // text menu items [+] [-] [Reset] in the top-right menu column (same row as [Aa]);
+    // the transparent rects only enlarge the hit areas, inside the 18px menu row
+    var ui = document.createElementNS(ns, "g");
+    ui.setAttribute("id", "zoom-ui");
+    var defs = [["zv-in", "[+]", 0, 24, "Zoom in (+, wheel, pinch)"],
+                ["zv-out", "[-]", 24, 24, "Zoom out (-)"],
+                ["zv-reset", "[Reset]", 48, 42, "Reset all zoom (0)"]];
+    for (var i = 0; i < defs.length; i++) {
+        var d = defs[i];
+        var g = document.createElementNS(ns, "g");
+        g.setAttribute("id", d[0]);
+        g.setAttribute("class", "zb");
+        var tip = document.createElementNS(ns, "title");
+        tip.textContent = d[4];
+        var r = document.createElementNS(ns, "rect");
+        r.setAttribute("x", d[2]);
+        r.setAttribute("y", -13);
+        r.setAttribute("width", d[3]);
+        r.setAttribute("height", 18);
+        var t = document.createElementNS(ns, "text");
+        t.setAttribute("x", d[2] + 2);
+        t.setAttribute("y", 0);
+        t.textContent = d[1];
+        g.appendChild(tip);
+        g.appendChild(r);
+        g.appendChild(t);
+        ui.appendChild(g);
+    }
+    svg.appendChild(ui);
+    zv.ui = ui;
+
+    var passive = {passive: false};
+    window.addEventListener("wheel", zv_onWheel, passive);
+    window.addEventListener("pointerdown", zv_onDown, false);
+    window.addEventListener("pointermove", zv_onMove, false);
+    window.addEventListener("pointerup", zv_onUp, false);
+    window.addEventListener("pointercancel", zv_onUp, false);
+}
+
+function zv_resize() {
+    var oldW = zv.W;
+    zv.W = svg.width.baseVal.value - xpad * 2;
+    zv.clip.setAttribute("width", zv.W);
+    if (zv.timer) { clearTimeout(zv.timer); zv.timer = 0; }
+    if (zv.raf) { cancelAnimationFrame(zv.raf); zv.raf = 0; }
+    zv.layer.removeAttribute("transform");
+    zv.s = zv.cs;
+    if (zv.cs > 1 && oldW > 0) zv.ctx = zv_clamp_tx(zv.cs, zv.ctx * zv.W / oldW);
+    else zv.ctx = 0;
+    zv.tx = zv.ctx;
+    frames.setAttribute("x", zv.ctx);
+    frames.setAttribute("width", zv.W * zv.cs);
+    zv_range();
+}
+
+function zv_range() {
+    var fw = zv.W * zv.cs;
+    zv.vlo = -zv.ctx / fw * 100;
+    zv.vhi = (zv.W - zv.ctx) / fw * 100;
+}
+
+function zv_clamp_tx(s, tx) {
+    var min = zv.W - zv.W * s;
+    if (tx < min) tx = min;
+    if (tx > 0) tx = 0;
+    return tx;
+}
+
+// request a new scale / offset; painted at most once per animation frame
+function zv_view(s, tx) {
+    if (s < 1) s = 1;
+    if (s > ZV_MAX) s = ZV_MAX;
+    zv.s = s;
+    zv.tx = (s === 1) ? 0 : zv_clamp_tx(s, tx);
+    if (!zv.raf) zv.raf = requestAnimationFrame(zv_paint);
+}
+
+function zv_paint() {
+    zv.raf = 0;
+    if (zv.s === zv.cs && zv.tx === zv.ctx) {
+        zv.layer.removeAttribute("transform");
+        return;
+    }
+    var k = zv.s / zv.cs;
+    zv.layer.setAttribute("transform",
+        "translate(" + (zv.tx - k * zv.ctx) + ",0) scale(" + k + ",1)");
+}
+
+function zv_later() {
+    if (zv.timer) clearTimeout(zv.timer);
+    // a commit relayouts every frame: wait longer on huge graphs so a wheel burst
+    // stays on the cheap transform path
+    zv.timer = setTimeout(zv_commit, Math.max(140, frames.children.length / 300));
+}
+
+// fold the pending transform into frames x/width and refit visible labels
+function zv_commit() {
+    if (zv.timer) { clearTimeout(zv.timer); zv.timer = 0; }
+    if (zv.raf) { cancelAnimationFrame(zv.raf); zv.raf = 0; }
+    zv.layer.removeAttribute("transform");
+    if (zv.s === zv.cs && zv.tx === zv.ctx) return;
+    zv.cs = zv.s;
+    zv.ctx = zv.tx;
+    frames.setAttribute("x", zv.ctx);
+    frames.setAttribute("width", zv.W * zv.cs);
+    if (zv.cs === 1) {
+        zv_refit_touched();
+    } else {
+        zv_range();
+        zv_fit_visible();
+    }
+    zv_update_ui();
+}
+
+function zv_update_ui() {
+    var t = find_child(zv.ui, "#zv-reset title");
+    if (t) t.textContent = "Reset all zoom (0) - now " + zv.cs.toFixed(1) + "x";
+    var rb = document.getElementById("zv-reset");
+    if (rb) {
+        if (zv.cs > 1) rb.classList.add("show");
+        else rb.classList.remove("show");
+    }
+}
+
+// Refit the labels of the frames inside the viewport. Writes and layout reads
+// are batched (set all texts, measure all, then write the truncations) so the
+// whole pass costs a couple of layouts instead of one layout per frame.
+function zv_fit_visible() {
+    var fw = zv.W * zv.cs;
+    var lo = zv.vlo, hi = zv.vhi;
+    var minW = 2 * fontsize * fontwidth;
+    var el = frames.children;
+    var cand = [], cw = [], ctxt = [], vis = [], i, n, e;
+    // pass 1 reads only: indexing the live collection after DOM writes is O(n) per access
+    for (i = 0, n = el.length; i < n; i++) {
+        e = el[i];
+        var r = e.children[1];
+        if (!r || r.tagName !== "rect") r = find_child(e, "rect");
+        var x = parseFloat(r.getAttribute("x"));
+        var w = parseFloat(r.getAttribute("width"));
+        if (x > hi || x + w < lo) continue;
+        vis.push(e, x, w);
+    }
+    for (var j = 0; j < vis.length; j += 3) {
+        e = vis[j];
+        var x = vis[j + 1], w = vis[j + 2];
+        var t = e.children[2];
+        if (!t || t.tagName !== "text") t = find_child(e, "text");
+        if (!e._zvt) { e._zvt = 1; zv.touched.push(e); }
+        // only the visible part of a frame can hold its label
+        var vx = Math.max(x, lo);
+        var vw = (Math.min(x + w, hi) - vx) * fw / 100 - 3;
+        if (vw < minW) {
+            if (t.firstChild) t.textContent = "";
+            continue;
+        }
+        var tt = e.children[0];
+        if (!tt || tt.tagName !== "title") tt = find_child(e, "title");
+        var txt = tt.textContent;
+        t.setAttribute("x", format_percent(vx + 100 * 3 / fw));
+        t.textContent = txt;
+        cand.push(t);
+        cw.push(vw);
+        ctxt.push(txt);
+    }
+    // one layout: full text widths
+    var over = [];
+    for (i = 0; i < cand.length; i++) {
+        if (/^ *\$/.test(ctxt[i]) || cand[i].getComputedTextLength() < cw[i]) continue;
+        over.push(i);
+    }
+    // truncation: measure first (layout stays clean), write afterwards
+    var res = [];
+    for (i = 0; i < over.length; i++) {
+        var k = over[i], tt = cand[k], s = ctxt[k], out = "";
+        if (truncate_text_right) {
+            var l = 1, h = s.length - 2, f = 0;
+            while (l <= h) {
+                var m = (l + h) >> 1;
+                if (tt.getSubStringLength(0, m + 2) <= cw[k]) { f = m; l = m + 1; }
+                else h = m - 1;
+            }
+            if (f > 0) out = s.substring(0, f) + "..";
+        } else {
+            for (var q = 2; q < s.length; q++) {
+                if (tt.getSubStringLength(q - 2, s.length) <= cw[k]) {
+                    out = ".." + s.substring(q, s.length);
+                    break;
+                }
+            }
+        }
+        res.push(out);
+    }
+    for (i = 0; i < over.length; i++) cand[over[i]].textContent = res[i];
+}
+
+function zv_refit_touched() {
+    var list = zv.touched;
+    zv.touched = [];
+    for (var i = 0; i < list.length; i++) {
+        list[i]._zvt = 0;
+        update_text(list[i]);
+    }
+}
+
+// back to 1x. refit=false when the caller refits the labels itself
+function zv_reset_view(refit) {
+    if (zv.s === 1 && zv.cs === 1 && zv.tx === 0 && zv.ctx === 0 && !zv.timer && !zv.raf) return;
+    if (zv.timer) { clearTimeout(zv.timer); zv.timer = 0; }
+    if (zv.raf) { cancelAnimationFrame(zv.raf); zv.raf = 0; }
+    zv.layer.removeAttribute("transform");
+    zv.s = zv.cs = 1;
+    zv.tx = zv.ctx = 0;
+    frames.setAttribute("x", "0");
+    frames.setAttribute("width", zv.W);
+    if (refit) {
+        zv_refit_touched();
+    } else {
+        for (var i = 0; i < zv.touched.length; i++) zv.touched[i]._zvt = 0;
+        zv.touched = [];
+    }
+    zv_update_ui();
+}
+
+// +/- buttons and keys: zoom around the center of the frame area
+function zv_step(k) {
+    zv_commit();
+    var cx = zv.W / 2;
+    var ns = Math.max(1, Math.min(ZV_MAX, zv.s * k));
+    zv_view(ns, cx - (cx - zv.tx) * ns / zv.s);
+    zv_commit();
+}
+
+// Reset button / 0 key: wheel/pinch zoom and click zoom (search/filters stay)
+function zv_full_reset() {
+    if (!unzoombtn.classList.contains("hide")) {
+        unzoom();
+        var params = get_params();
+        if (params.x) delete params.x;
+        if (params.y) delete params.y;
+        history.replaceState(null, null, parse_params(params));
+    } else {
+        zv_reset_view(true);
+    }
+}
+
+// arrow-key panning applies only while zoomed in and never inside editable fields
+function zv_arrow_ok(e) {
+    if (zv.s <= 1 || showing || showingHelp) return false;
+    var t = e.target;
+    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/i.test(t.tagName || ""))) return false;
+    return true;
+}
+
+function zv_in(node, test) {
+    while (node && node !== document) {
+        if (test(node)) return true;
+        node = node.parentNode;
+    }
+    return false;
+}
+function zv_isUI(n) { return n.id === "zoom-ui"; }
+function zv_isPopup(n) {
+    return n.id === "ai-panel" || (n.classList &&
+        (n.classList.contains("svg-text-popup") || n.classList.contains("svg-help-popup")));
+}
+
+// client x -> x inside the frame area (px)
+function zv_localX(clientX, clientY) {
+    var m = svg.getScreenCTM();
+    if (!m) return clientX - xpad;
+    var pt = svg.createSVGPoint();
+    pt.x = clientX;
+    pt.y = clientY;
+    return pt.matrixTransform(m.inverse()).x - xpad;
+}
+
+function zv_onWheel(e) {
+    if (showing || showingHelp || zv_in(e.target, zv_isPopup)) return;
+    var dx = e.deltaX, dy = e.deltaY;
+    if (e.deltaMode === 1) { dx *= 16; dy *= 16; }
+    else if (e.deltaMode === 2) { dx *= 400; dy *= 400; }
+    if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+    if (Math.abs(dx) > Math.abs(dy)) {
+        // sideways scroll pans the zoomed view
+        if (zv.s > 1) {
+            e.preventDefault();
+            zv_view(zv.s, zv.tx - dx);
+            zv_later();
+        }
+        return;
+    }
+    // zoom out at 1x is a no-op: leave the wheel to the page scroll
+    if (zv.s <= 1 && dy > 0 && !e.ctrlKey) return;
+    e.preventDefault();
+    if (!dy) return;
+    var cx = Math.max(0, Math.min(zv.W, zv_localX(e.clientX, e.clientY)));
+    var ns = Math.max(1, Math.min(ZV_MAX, zv.s * Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0025))));
+    zv_view(ns, cx - (cx - zv.tx) * ns / zv.s);
+    zv_later();
+}
+
+function zv_onDown(e) {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (zv_in(e.target, zv_isUI) || zv_in(e.target, zv_isPopup)) return;
+    zv.ptr[e.pointerId] = {x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY};
+    zv.nptr++;
+    if (zv.nptr === 1) {
+        zv.moved = false;
+        zv.dragging = false;
+        zv.pan = {tx: zv.tx, x: e.clientX};
+    } else if (zv.nptr === 2) {
+        // pinch: remember the content point under the midpoint
+        var ids = Object.keys(zv.ptr);
+        var a = zv.ptr[ids[0]], b = zv.ptr[ids[1]];
+        var mx = zv_localX((a.x + b.x) / 2, (a.y + b.y) / 2);
+        zv.pinch = {
+            d0: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+            s0: zv.s,
+            u0: (mx - zv.tx) / zv.s,
+            ids: ids
+        };
+        zv.moved = true;
+    }
+}
+
+function zv_onMove(e) {
+    var p = zv.ptr[e.pointerId];
+    if (!p) return;
+    p.x = e.clientX;
+    p.y = e.clientY;
+    if (zv.pinch) {
+        var a = zv.ptr[zv.pinch.ids[0]], b = zv.ptr[zv.pinch.ids[1]];
+        if (!a || !b) return;
+        e.preventDefault();
+        var d = Math.hypot(a.x - b.x, a.y - b.y);
+        var ns = Math.max(1, Math.min(ZV_MAX, zv.pinch.s0 * d / zv.pinch.d0));
+        var mx = zv_localX((a.x + b.x) / 2, (a.y + b.y) / 2);
+        zv_view(ns, mx - ns * zv.pinch.u0);
+        return;
+    }
+    var slop = (e.pointerType === "mouse") ? 5 : 9;
+    if (!zv.moved && Math.hypot(p.x - p.x0, p.y - p.y0) > slop) {
+        zv.moved = true;
+        if (zv.s > 1) {
+            zv.dragging = true;
+            try { svg.setPointerCapture(e.pointerId); } catch (err) {}
+            document.documentElement.classList.add("zv-dragging");
+        }
+    }
+    if (zv.dragging) {
+        e.preventDefault();
+        zv_view(zv.s, zv.pan.tx + (e.clientX - zv.pan.x));
+    }
+}
+
+function zv_onUp(e) {
+    if (!zv.ptr[e.pointerId]) return;
+    delete zv.ptr[e.pointerId];
+    zv.nptr--;
+    if (zv.pinch && zv.nptr < 2) {
+        zv.pinch = null;
+        // a finger left behind continues as a drag from where it is
+        var ids = Object.keys(zv.ptr);
+        if (ids.length === 1) {
+            var q = zv.ptr[ids[0]];
+            q.x0 = q.x;
+            q.y0 = q.y;
+            zv.pan = {tx: zv.tx, x: q.x};
+            zv.dragging = zv.s > 1;
+        }
+    }
+    if (zv.nptr <= 0) {
+        zv.nptr = 0;
+        zv.ptr = {};
+        zv.pinch = null;
+        zv.dragging = false;
+        document.documentElement.classList.remove("zv-dragging");
+        if (zv.moved) {
+            // the click that follows a drag/pinch must not click-zoom a frame
+            zv.suppress = true;
+            setTimeout(function() { zv.suppress = false; }, 60);
+        }
+        zv_commit();
+    }
+}
+
+// capture phase: swallow the click after a drag, serve the +/-/Reset buttons
+function zv_onClickCapture(e) {
+    if (zv.suppress) {
+        zv.suppress = false;
+        e.stopPropagation();
+        e.preventDefault();
+        return;
+    }
+    var n = e.target;
+    while (n && n !== document && n.id !== "zoom-ui") {
+        if (n.id === "zv-in" || n.id === "zv-out" || n.id === "zv-reset") break;
+        n = n.parentNode;
+    }
+    if (!n || n === document || n.id === "zoom-ui") return;
+    e.stopPropagation();
+    e.preventDefault();
+    if (n.id === "zv-in") zv_step(1.6);
+    else if (n.id === "zv-out") zv_step(1 / 1.6);
+    else zv_full_reset();
 }
 
 // ============================================================================
@@ -11160,11 +11672,13 @@ function reset_filter() {
 function text_filter_prompt() {
     if (!isTextFiltering) {
         var term = prompt(
-            "Stack Filter: Show/hide frames by name\n" +
-            "- Enter term to show only matching frames\n" +
-            "- Prefix with '!' to hide matching frames\n" +
+            "Stack Filter: Show/hide frames by name (regex, sample counts are not matched)\n" +
+            "- Enter term to show only stacks through matching frames\n" +
+            "- Prefix a term with '!' to hide matching frames and their callees\n" +
             "- Separate multiple terms with ';'\n" +
-            "Examples: 'java', '!binder;!art'",
+            "- Mixed: stacks through plain terms, minus subtrees of '!' terms\n" +
+            "- A leading '!' with no other '!' term applies to every term ('!a;b' hides both)\n" +
+            "Examples: 'java', '!binder;!art', 'java;!art'",
             ""
         );
         if (term != null && term.trim() !== "") {
@@ -11175,24 +11689,57 @@ function text_filter_prompt() {
     }
 }
 
-function sf_collect_ranges(el, regexPatterns, withY) {
-    var list = [];
+// Frame name: the title without its trailing " (N samples, P%)" statistics
+// (the name itself may contain parentheses); the whole title if there is none.
+var SF_TITLE_TAIL = / \([0-9][0-9,.]* samples?, [0-9][0-9.,]*%\)$/;
+function g_to_name(e) {
+    var text = g_to_text(e);
+    var m = SF_TITLE_TAIL.exec(text);
+    return m ? text.substring(0, m.index) : text;
+}
+
+// Split a filter string into include and exclude regex lists.
+// A term starting with '!' is an exclude term. Legacy form: when the string
+// starts with '!' and no other term does, every term is an exclude term.
+function sf_parse_terms(term) {
+    var items = term.split(';').map(function(t) { return t.trim(); })
+        .filter(function(t) { return t !== ""; });
+    var legacy = term.charAt(0) === '!';
+    for (var i = 1; legacy && i < items.length; i++)
+        if (items[i].charAt(0) === '!') legacy = false;
+
+    var spec = {inc: [], exc: []};
+    for (var i = 0; i < items.length; i++) {
+        var neg = items[i].charAt(0) === '!';
+        var pat = neg ? items[i].substring(1).trim() : items[i];
+        if (pat === "") continue;
+        var re = null;
+        try { re = caseSensitive ? new RegExp(pat) : new RegExp(pat, 'i'); }
+        catch(e) { re = null; }
+        (neg || legacy ? spec.exc : spec.inc).push(re);
+    }
+    return spec;
+}
+
+function sf_collect_ranges(el, spec) {
+    var res = {inc: [], exc: []};
     for (var i = 0; i < el.length; i++) {
-        var func = g_to_func(el[i]);
+        var func = g_to_name(el[i]);
         if (!func) continue;
-        var matched = false;
-        for (var t = 0; t < regexPatterns.length; t++) {
-            if (regexPatterns[t] && func.match(regexPatterns[t])) { matched = true; break; }
-        }
-        if (!matched) continue;
+        var isInc = false, isExc = false;
+        for (var t = 0; !isInc && t < spec.inc.length; t++)
+            if (spec.inc[t] && spec.inc[t].test(func)) isInc = true;
+        for (var t = 0; !isExc && t < spec.exc.length; t++)
+            if (spec.exc[t] && spec.exc[t].test(func)) isExc = true;
+        if (!isInc && !isExc) continue;
         var r = find_child(el[i], "rect");
         if (!r) continue;
         var rx = parseFloat(r.getAttribute("x"));
-        var entry = {xmin: rx, xmax: rx + parseFloat(r.getAttribute("width"))};
-        if (withY) entry.yval = parseFloat(r.getAttribute("y"));
-        list.push(entry);
+        var rw = parseFloat(r.getAttribute("width"));
+        if (isInc) res.inc.push({xmin: rx, xmax: rx + rw, yval: parseFloat(r.getAttribute("y"))});
+        if (isExc) res.exc.push({xmin: rx, xmax: rx + rw});
     }
-    return list;
+    return res;
 }
 
 function sf_merge_ranges(list, trackY) {
@@ -11212,6 +11759,23 @@ function sf_merge_ranges(list, trackY) {
         }
     }
     return m;
+}
+
+// Cut the (sorted, merged) hide ranges out of the groups; pieces keep minY
+function sf_subtract_ranges(groups, hide, fudge) {
+    var res = [];
+    for (var g = 0; g < groups.length; g++) {
+        var cur = groups[g].xmin;
+        for (var h = 0; h < hide.length; h++) {
+            if (hide[h].xmax <= cur + fudge || hide[h].xmin >= groups[g].xmax - fudge) continue;
+            if (hide[h].xmin > cur + fudge)
+                res.push({xmin: cur, xmax: hide[h].xmin, minY: groups[g].minY});
+            cur = Math.max(cur, hide[h].xmax);
+        }
+        if (cur < groups[g].xmax - fudge)
+            res.push({xmin: cur, xmax: groups[g].xmax, minY: groups[g].minY});
+    }
+    return res;
 }
 
 function sf_compute_offsets(groups) {
@@ -11235,40 +11799,41 @@ function sf_rescale_frame(e, rect, newX, newW) {
     update_text(e);
 }
 
-function apply_text_filter(term) {
-    var isExclude = term.charAt(0) === '!';
-    var filterTerm = isExclude ? term.substring(1) : term;
-    var terms = filterTerm.split(';').map(function(t) { return t.trim(); }).filter(function(t) { return t !== ""; });
-    if (!terms.length) return;
-
-    var regexPatterns = [];
-    for (var t = 0; t < terms.length; t++) {
-        try { regexPatterns[t] = caseSensitive ? new RegExp(terms[t]) : new RegExp(terms[t], 'i'); }
-        catch(e) { regexPatterns[t] = null; }
+// First/last group a frame overlaps (groups are sorted and disjoint), or null
+function sf_overlap_span(groups, fx, fxmax, fudge) {
+    var lo = 0, hi = groups.length;
+    while (lo < hi) {  // first group ending after the frame start
+        var mid = (lo + hi) >> 1;
+        if (groups[mid].xmax > fx + fudge) hi = mid; else lo = mid + 1;
     }
+    var first = lo;
+    lo = first; hi = groups.length;
+    while (lo < hi) {  // first group starting at or after the frame end
+        var mid = (lo + hi) >> 1;
+        if (groups[mid].xmin >= fxmax - fudge) hi = mid; else lo = mid + 1;
+    }
+    return lo > first ? {first: first, last: lo - 1} : null;
+}
+
+function apply_text_filter(term) {
+    // the filter rescales frame geometry: work on the unscaled layout
+    zv_reset_view(false);
+    var spec = sf_parse_terms(term);
+    var hasInc = spec.inc.length > 0;
+    if (!hasInc && !spec.exc.length) return;
 
     var fudge = 0.001;
     var el = frames.children;
-    var matchedRanges = sf_collect_ranges(el, regexPatterns, !isExclude);
-    if (!matchedRanges.length) return;
+    var matched = sf_collect_ranges(el, spec);
+    if (hasInc ? !matched.inc.length : !matched.exc.length) return;
 
-    // include: active groups = matched ranges (with y cutoff)
-    // exclude: active groups = complement of matched ranges; hideRanges = matched
-    var activeGroups, hideRanges = [];
-    if (isExclude) {
-        var mergedMatch = sf_merge_ranges(matchedRanges, false);
-        hideRanges = mergedMatch;
-        activeGroups = [];
-        var prev = 0;
-        for (var m = 0; m < mergedMatch.length; m++) {
-            if (mergedMatch[m].xmin > prev + fudge)
-                activeGroups.push({xmin: prev, xmax: mergedMatch[m].xmin});
-            prev = mergedMatch[m].xmax;
-        }
-        if (prev < 100 - fudge) activeGroups.push({xmin: prev, xmax: 100});
-    } else {
-        activeGroups = sf_merge_ranges(matchedRanges, true);
-    }
+    // active groups = x ranges that stay visible, rescaled to 100%:
+    //   include: matched ranges (with y cutoff), whole width when only '!' terms are given
+    //   exclude: hideRanges (matched ranges) are cut out of the groups
+    var activeGroups = hasInc ? sf_merge_ranges(matched.inc, true)
+                              : [{xmin: 0, xmax: 100, minY: Infinity}];
+    var hideRanges = sf_merge_ranges(matched.exc, false);
+    if (hideRanges.length) activeGroups = sf_subtract_ranges(activeGroups, hideRanges, fudge);
 
     if (!activeGroups.length) {
         for (var i = 0; i < el.length; i++) el[i].classList.add("hide");
@@ -11277,12 +11842,9 @@ function apply_text_filter(term) {
         var scale = so.scale, offsets = so.offsets;
         var gXmin = activeGroups[0].xmin;
         var gXmax = activeGroups[activeGroups.length - 1].xmax;
-        var gMinY = 0;
-        if (!isExclude) {
-            gMinY = activeGroups[0].minY;
-            for (var g = 1; g < activeGroups.length; g++)
-                gMinY = Math.min(gMinY, activeGroups[g].minY);
-        }
+        var gMinY = activeGroups[0].minY;
+        for (var g = 1; g < activeGroups.length; g++)
+            gMinY = Math.min(gMinY, activeGroups[g].minY);
 
         for (var i = 0; i < el.length; i++) {
             var e = el[i];
@@ -11293,55 +11855,34 @@ function apply_text_filter(term) {
             var fy = parseFloat(rect.getAttribute("y"));
             var fxmax = fx + fw;
 
-            // Exclude mode: hide frames entirely within a matched range
-            if (isExclude) {
-                var inHide = false;
-                for (var m = 0; m < hideRanges.length; m++) {
-                    if (fx >= hideRanges[m].xmin - fudge && fxmax <= hideRanges[m].xmax + fudge) { inHide = true; break; }
-                }
-                if (inHide) { e.classList.add("hide"); continue; }
+            // Exclude: hide frames entirely within a matched range
+            var inHide = false;
+            for (var m = 0; m < hideRanges.length; m++) {
+                if (fx >= hideRanges[m].xmin - fudge && fxmax <= hideRanges[m].xmax + fudge) { inHide = true; break; }
             }
+            if (inHide) { e.classList.add("hide"); continue; }
 
-            // Full ancestor: spans all active groups (include: must also be above topmost match)
-            if (fx <= gXmin + fudge && fxmax >= gXmax - fudge && (isExclude || fy <= gMinY)) {
+            // Full ancestor: spans all active groups (must also be above topmost match)
+            if (fx <= gXmin + fudge && fxmax >= gXmax - fudge && fy <= gMinY) {
                 zoom_parent(e); update_text(e); continue;
             }
 
-            // Find which active group this frame belongs to
-            var gIdx = -1, isAncestor = false;
-            var firstAncGrp = -1, lastAncGrp = -1;
-            var clipFx = fx, clipFxmax = fxmax;  // clipped x range for partial overlap
-            for (var g = 0; g < activeGroups.length; g++) {
-                var grp = activeGroups[g];
-                if (!isExclude && fx <= grp.xmin + fudge && fxmax >= grp.xmax - fudge && fy <= grp.minY) {
-                    if (firstAncGrp < 0) { firstAncGrp = g; gIdx = g; }
-                    lastAncGrp = g;
-                    isAncestor = true;
-                    continue;  // don't break: keep scanning to find all ancestor groups
-                }
-                if (!isAncestor) {
-                    // Use overlap region: handles fully-inside and partial-overflow frames
-                    var oStart = Math.max(fx, grp.xmin);
-                    var oEnd = Math.min(fxmax, grp.xmax);
-                    if (oStart < oEnd - fudge) {
-                        gIdx = g; clipFx = oStart; clipFxmax = oEnd; break;
-                    }
-                }
+            // A frame covering several groups (the ranges between them are hidden)
+            // is stretched over all of them so that it still covers its children;
+            // a frame overlapping a single group is clipped to it
+            var span = sf_overlap_span(activeGroups, fx, fxmax, fudge);
+            if (!span) { e.classList.add("hide"); continue; }
+            var gf = activeGroups[span.first], gl = activeGroups[span.last];
+            // include-only: an ancestor edge within the float tolerance of a group
+            // edge is that edge; everything else (and any '!' term) clips exactly
+            var sx = Math.max(fx, gf.xmin), ex = Math.min(fxmax, gl.xmax);
+            if (!hideRanges.length) {
+                if (fy <= gf.minY && fx <= gf.xmin + fudge) sx = gf.xmin;
+                if (fy <= gl.minY && fxmax >= gl.xmax - fudge) ex = gl.xmax;
             }
-
-            if (gIdx < 0) { e.classList.add("hide"); continue; }
-
-            var newX, newW;
-            if (isAncestor && firstAncGrp >= 0 && lastAncGrp > firstAncGrp) {
-                // Frame spans multiple groups as ancestor: extend from first to last group
-                var lastGrpEnd = offsets[lastAncGrp] + (activeGroups[lastAncGrp].xmax - activeGroups[lastAncGrp].xmin) * scale;
-                newX = offsets[firstAncGrp];
-                newW = lastGrpEnd - newX;
-            } else {
-                var grp = activeGroups[gIdx];
-                newX = isAncestor ? offsets[gIdx] : offsets[gIdx] + (clipFx - grp.xmin) * scale;
-                newW = isAncestor ? (grp.xmax - grp.xmin) * scale : (clipFxmax - clipFx) * scale;
-            }
+            var newX = offsets[span.first] + (sx - gf.xmin) * scale;
+            var newW = span.first === span.last ? (ex - sx) * scale
+                                                : offsets[span.last] + (ex - gl.xmin) * scale - newX;
             sf_rescale_frame(e, rect, newX, newW);
         }
     }
@@ -11354,6 +11895,7 @@ function apply_text_filter(term) {
 }
 
 function reset_text_filter() {
+    zv_reset_view(false);
     var el = frames.children;
     for (var i = 0; i < el.length; i++) {
         el[i].classList.remove("hide");
@@ -11425,10 +11967,25 @@ KEYBOARD SHORTCUTS:
 • F2 - Open search prompt
 • F3 - Show/Hide Stack Filter
 • ESC or Ctrl+Z - Reset zoom to root
+• + / - - Zoom in / out around the center (keys: + = -)
+• 0 - Reset wheel/pinch zoom and click zoom
 
-MOUSE CONTROLS:
+MOUSE / TOUCH CONTROLS:
 • Click - Zoom into frame
 • Hover - Show frame details at bottom
+• Mouse wheel - Zoom in/out around the cursor
+  (Ctrl+wheel or trackpad pinch also zooms;
+  at 1x the wheel scrolls the page when zooming out)
+• Shift+wheel or horizontal swipe - Pan sideways
+• Drag (mouse or one finger) - Pan while zoomed in
+• Left / Right arrow keys - Pan while zoomed in
+  (Shift = 5x larger step; Up/Down scroll the page as usual)
+• Two-finger pinch - Zoom around the midpoint
+• [+] [-] menu items - Zoom in/out around the center
+• [Reset] menu item - Back to the full view
+  (wheel/pinch zoom and click zoom)
+• Wheel/pinch zoom is horizontal only (1x - 500x);
+  a click on a frame drops it and zooms into that frame
 
 BUTTONS:
 • Threshold Filter - Hide frames below % threshold
@@ -11461,11 +12018,14 @@ THRESHOLD FILTER:
 • Click again to reset filter
 
 STACK FILTER:
-• Show/hide frames by name
-• Enter term to show only matching frames
-• Prefix '!' to hide matching (show others)
+• Show/hide frames by name (regex; sample counts are not matched)
+• Enter term to show only stacks through matching frames
+• Prefix a term with '!' to hide matching frames and their callees
 • Separate multiple terms with ';'
-• Examples: 'java', '!binder', 'java;art'
+• Mixed: stacks through plain terms, minus subtrees of '!' terms
+• A leading '!' with no other '!' term applies to every term
+  ('!a;b' hides both a and b)
+• Examples: 'java', '!binder;!art', 'java;!art'
 
 COLOR LEGEND:
 • When searching multiple terms, legend shows:
@@ -59080,7 +59640,7 @@ Commands:
                 sys.exit(-1)
 
         # perf #
-        elif SysMgr.checkMode("ptop"):
+        elif SysMgr.checkMode("pmutop"):
             if SysMgr.checkPerfTopCond():
                 SysMgr.perfEnable = True
                 if SysMgr.findOption("g"):
@@ -59407,6 +59967,12 @@ Commands:
         # CAN bus #
         elif SysMgr.checkMode("cantop"):
             BpfMgr.doCantopCmd()
+            SysMgr.runProfCmd("AFTER")
+            sys.exit(0)
+
+        # packet capture file #
+        elif SysMgr.checkMode("pcaptop"):
+            PcapMgr.doPcaptopCmd()
             SysMgr.runProfCmd("AFTER")
             sys.exit(0)
 
@@ -69931,7 +70497,8 @@ Commands:
                 "mtop": ("Memory", "Linux/Android"),
                 "ntop": ("Network", "Linux/Android/MacOS/Windows"),
                 "oomtop": ("OOM", "Linux/Android"),
-                "ptop": ("PMU", "Linux/Android"),
+                "pcaptop": ("Network", "Linux/Android"),
+                "pmutop": ("PMU", "Linux/Android"),
                 "pytop": ("Python", "Linux/Android"),
                 "rtop": ("JSON", "Linux/Android/MacOS/Windows"),
                 "slabtop": ("Slab", "Linux/Android"),
@@ -74541,7 +75108,7 @@ Examples:
 
                     helpStr += topSubStr + topCommonStr + examStr
 
-                elif SysMgr.checkMode("ptop"):
+                elif SysMgr.checkMode("pmutop"):
                     helpStr = _getDesc(
                         "Monitor performance stats using PMU(Performance Monitoring Unit)",
                         t=3,
@@ -75115,7 +75682,7 @@ Examples:
                     helpStr += topSubStr + topCommonStr + examStr
 
                 elif SysMgr.isTopMode() and not SysMgr.checkMode(
-                    ["fetop", "cantop"]
+                    ["fetop", "cantop", "pcaptop"]
                 ):
                     helpStr = _getDesc("Monitor the status of processes")
 
@@ -76196,6 +76763,140 @@ Examples:
 
     - Save live capture to BLF file
         # {0:1} {1:1} can0 -o capture.blf -q BLFFORMAT
+    """.format(
+                        cmd, mode
+                    )
+
+                elif SysMgr.checkMode("pcaptop"):
+                    helpStr = (
+                        "\nUsage:\n    # {0:1} {1:1} [-I <FILE>] [OPTIONS] [--help]\n"
+                        "\nDescription:\n    Show top network flows or a packet stream "
+                        "of a live capture (AF_PACKET) or of a pcap file (pcap, pcapng, gzip, xz)\n".format(
+                            cmd, mode
+                        )
+                    )
+                    helpStr += """
+Options:
+    -I  <file>                  read packets from a pcap/pcapng file, optionally compressed with gzip or xz
+                                (without -I the packets are captured live)
+    -i  <SEC>                   set the length of a window in seconds (default: 1)
+    -R  <SEC>                   stop after SEC seconds (live: of the wall clock, file: of the packet time)
+    -o  <FILE>                  save output to file
+    -J                          output in JSON format
+    -Q                          print all flows in a stream: no ---more--- cut and the screen is not cleared
+    -q  IFACE:<name>            live: capture one interface only (default: all interfaces)
+    -q  PCAPSAVE[:<path>]       live: save every captured packet to a pcap file (default path: pcaptop.pcap in the
+                                current directory, not -o), never overwrites a file: an existing path is an error
+    -q  PCAPMAXMB:<N>           live: stop saving when the file reaches N MB, the capture and the output go on
+    -q  NOPROCMAP               live: do not look for the process of a port (SrcProc/DstProc stay '-')
+    -q  PAYLOADSIZE:<N>         dump the IP/TCP/UDP headers and up to N L4 payload bytes after them (default: 64, max: 1500,
+                                0: no dump); a packet without payload (e.g. a pure ACK) dumps its whole headers
+    -q  SNOOP                   print every packet one by one instead of per-flow statistics
+    -q  TOPN:<N>                show only the first N rows of the table (default: 20),
+                                or at most N packets per window with SNOOP (default: no limit)
+    -q  PROTO:<name|num>        show only the protocol (tcp, udp, icmp, icmp6, ... or the IP protocol number)
+    -q  PORT:<num>              show only packets whose source or destination port is num
+    -q  HOST:<prefix>           show only packets whose source or destination address starts with prefix
+                                (repeat a key to accept more values, e.g. -q "PORT:80, PORT:443";
+                                the different keys must all match)
+
+Notes:
+    - Reading a file needs no root privilege, a live capture needs root or CAP_NET_RAW (SELinux may deny
+      AF_PACKET to the process, see the avc messages of dmesg/logcat)
+    - On a terminal the flow table is cut like the other top commands: when the flows do not fit in the rows
+      of the terminal the rest is dropped, a line '---more--- (<what was cut>; use -Q to show all)' is printed,
+      where <what was cut> is 'N more flows hidden', 'M dump lines cut' or both ('N more flows hidden, M dump
+      lines cut'). A flow with its dump is shown or hidden as a whole, the first flow is always shown and its
+      dump is cut to the rows left. The screen is cleared before the next window, so a file replay leaves
+      only its last window on the screen (like cantop -I). -Q, -J, -o, SNOOP and a pipe/file as stdout print
+      everything without any cut
+    - Header: [SYS: cpu%/available memory] [IO: iowait%] [guider(pid): cpu%(user+system)/RSS] are the load of
+      this host and of this guider process since the last sample, shown for the table output (not SNOOP, not
+      JSON): live it is the load of the capture, for a file it is the load of the host now and of guider
+      while it replays the file, not of the machine which made the capture. A sample is taken at most once
+      per second, so a window shorter than 1 second shows the previous sample (the first one shows 0%) and a
+      file replay, which runs faster than the packet time, shows a rough value. A file adds the line
+      [File: size] [Link: link types seen so far] [Start: time of the first packet, UTC] [Read: packets read so far]
+    - All times are UTC (the SNOOP time, [Date: ... UTC] and the JSON 'date'), so the same capture is
+      shown the same on any host; the JSON 'time' is seconds since the epoch
+    - Live: the time of a packet is the time it was read by this process, a window ends by the clock and an
+      idle window is printed too, Ctrl-C (or SIGTERM) prints the last partial window and a summary
+    - Live: the kernel drops packets when this process is too slow (the receive buffer is limited by
+      net.core.rmem_max unless root); the drops of a window are shown as 'Drops' (JSON: summary.drops)
+      when the kernel gives the counter, the total is in the final summary
+    - JSON: the object has 'iface' (live) or 'file' (-I) as the name of the input
+    - Live without IFACE: all interfaces are read as 'cooked' frames and a 16 byte Linux SLL header is built
+      from the packet address (like 'tcpdump -i any'), so a packet length includes these 16 bytes and a
+      saved file has the linktype LINUX_SLL(113); with IFACE the frames are saved as they are
+      (Ethernet for an Ethernet interface or lo, raw IP for a tunnel)
+    - Live: a packet may be seen twice on the way through a bridge or a tunnel, and a segmentation/GRO
+      offloaded packet may be longer than the MTU; the loopback (lo) is counted once, its outgoing copy
+      is skipped like tcpdump does (other interfaces show both directions)
+    - PCAPSAVE writes every packet seen by the socket (PROTO/PORT/HOST filters apply to the output only,
+      not to the file), nanosecond timestamps, owner-only mode, and a packet over 65535 bytes is cut
+    - PCAPSAVE cannot be used with -I, and it is refused in a remote run
+    - SrcProc/DstProc: the owner of the local port (TCP/UDP, IPv4 and IPv6) found by scanning /proc every 2
+      seconds; '(remote)' is a port without an owner on this host, a short-lived socket may be missed;
+      they are '-' with a file, with SNOOP, and with NOPROCMAP
+    - Supported links: Ethernet (with 802.1Q/QinQ), Linux cooked (SLL, SLL2), raw IP, BSD loopback
+    - Supported protocols: IPv4, IPv6 (with extension headers), TCP, UDP, ICMP, ICMPv6, others by number
+    - File: the first packet starts the first window and a window ends when a packet at or after its end
+      arrives, so the time shown is the time of the file and no waiting happens
+    - Rates are the counts of a window divided by -i, also for the last partial window of a file
+    - [Time: X] is the number of seconds from the first packet to the start of the window
+    - Windows without any packet are printed with zero rates, in a file a gap longer than 10 windows
+      is skipped and the next window reports how many windows were skipped
+    - A packet with an older time than the previous one is counted in the current window
+    - Flows are per direction: (protocol, source IP:port, destination IP:port), sorted by bytes
+    - Bytes are the original length of the packets on the wire
+    - Unparsed counts the packets which are not IPv4/IPv6 (e.g. ARP) or have a broken IP header
+    - Payload: the last packet with payload of a flow in the window is shown below the flow: a one line
+      summary of DNS, HTTP/1.x or the TLS ClientHello (SNI) if it is decoded, then the hex dump in the
+      format of 'tcpdump -X', which starts at the IP header (the link header is not dumped) and ends
+      PAYLOADSIZE bytes after the L4 header; a flow without any payload (e.g. pure ACKs) shows the
+      headers of its last packet instead (the whole IP packet up to the end of the L4 header and its options)
+    - For a packet cut inside its L4 header (e.g. [|icmp]), tcpdump 4.99.x dumps from the link header, so its
+      dump may differ from this one (seen with 4.9.3 on a host, 4.99.3 on a device)
+    - The headers of a packet whose L4 header is unknown (a non-first IP fragment, a truncated header) are
+      dumped from the IP header up to PAYLOADSIZE bytes after the IP header (and its IPv6 extension headers)
+    - TCP streams are not reassembled, a header which is split over packets is not decoded
+    - A non-first IP fragment has no L4 header: its flags are 'frag', it has no payload fields in JSON
+    - Payloads may contain secrets such as passwords or tokens, use -q PAYLOADSIZE:0 to hide them
+    - JSON: per flow 'payload_hex', 'payload_ascii' (the first PAYLOADSIZE payload bytes only, without
+      headers) and 'l7' (omitted without payload, or with PAYLOADSIZE:0); the headers-only dump is text only
+    - With SNOOP, a line is printed per packet: time, protocol, source -> destination,
+      length, [flags], the L7 summary (if decoded) and the 'tcpdump -X' dump (of the headers too when
+      the packet has no payload); JSON prints a line per packet
+    - A broken or truncated file is read up to the broken record and an error is printed
+    """
+                    helpStr += r"""
+Examples:
+    - Show top flows of all interfaces in 1-second windows
+        # {0:1} {1:1}
+
+    - Capture loopback for 5 seconds and save it for later analysis
+        # {0:1} {1:1} -i 1 -R 5s -q IFACE:lo,PCAPSAVE:/tmp/lo.pcap
+
+    - Print every DNS packet of all interfaces live
+        # {0:1} {1:1} -q "SNOOP, PORT:53"
+
+    - Show top flows of a capture in 1-second windows
+        # {0:1} {1:1} -I capture.pcap
+
+    - Show top flows in 5-second windows of a compressed pcapng file in JSON
+        # {0:1} {1:1} -I capture.pcapng.gz -i 5 -J
+
+    - Show the first 10 seconds of the capture without payload
+        # {0:1} {1:1} -I capture.pcap -R 10 -q PAYLOADSIZE:0
+
+    - Show only HTTPS traffic of a host
+        # {0:1} {1:1} -I capture.pcap -q "PORT:443, HOST:10.0.0.2"
+
+    - Print every DNS packet with its summary
+        # {0:1} {1:1} -I capture.pcap -q "SNOOP, PORT:53"
+
+    - Print the first 20 UDP packets of every second with 128 bytes of payload
+        # {0:1} {1:1} -I capture.pcap -q "SNOOP, PROTO:udp, TOPN:20, PAYLOADSIZE:128"
     """.format(
                         cmd, mode
                     )
@@ -81408,6 +82109,13 @@ Examples:
                         """
     - {2:1} from a compressed file
         # {0:1} {1:1} guider.out.gz
+
+    - View the SVG in a browser (click a frame to zoom into it, ESC to reset)
+        wheel / Ctrl+wheel / trackpad pinch   zoom around the cursor (horizontal)
+        two-finger pinch                      zoom around the midpoint
+        drag (mouse or one finger)            pan while zoomed in
+        Left / Right arrow keys (Shift: x5)   pan while zoomed in
+        [+] [-] [Reset] menu items, keys + - 0  zoom in / out / reset all zoom
 
     - {2:1} without decoding
         # {0:1} {1:1} guider.out.gz -q NODECODE
@@ -89840,6 +90548,7 @@ Key Value List:
                     "memtop",
                     "ntop",
                     "overlay",
+                    "pcaptop",
                     "printboot",
                     "printevent",
                     "ps",
@@ -90194,6 +90903,7 @@ Key Value List:
                 "cantop",
                 "cansnoop",
                 "ntop",
+                "pcaptop",
             ):
                 _setOutput(connObj)
 
@@ -97919,7 +98629,8 @@ Key Value List:
             "mtop",
             "ntop",
             "oomtop",
-            "ptop",
+            "pcaptop",
+            "pmutop",
             "pytop",
             "rtop",
             "slabtop",
@@ -132447,6 +133158,2581 @@ class FuncPerfMgr(object):
         return " <- ".join(frames) if frames else None
 
 
+class PcapMgr(object):
+    """Packet capture file parser/writer and L7 summarizer (pcap, pcapng)
+
+    All methods are static and avoid python3-only APIs.
+
+    parsePacket() return tuple (all fields always present):
+        (family, proto, src, sport, dst, dport, wireLen, vlan, flags,
+         payOff, payEnd)
+      family  : 4 or 6
+      proto   : IP protocol number (the last IPv6 next-header, not an
+                extension header, unless the chain was cut or too long)
+      src/dst : IPv4 dotted string or IPv6 canonical string (no brackets)
+      sport/dport : L4 ports, 0 for ICMP/ICMPv6/other/non-first fragment
+      wireLen : origLen argument when given, otherwise len(data)
+      vlan    : outermost 802.1Q/802.1ad VLAN id, 0 when untagged
+      flags   : str of comma separated tokens, never None:
+                  TCP letters from "FSRPAUEC" (FIN SYN RST PSH ACK URG ECE
+                  CWR, e.g. "SA"), "type=T,code=C" for ICMP/ICMPv6,
+                  "frag" for any fragment, "trunc" when the captured bytes
+                  end before the L3/L4 header is complete
+      payOff  : offset in data where the L4 payload starts, -1 when no L4
+                payload exists (non-first fragment, truncated header)
+      payEnd  : offset in data where the L4 payload ends, taken from the IP
+                total length / IPv6 payload length and clipped to the
+                captured length, so Ethernet padding is excluded. The
+                payload is data[payOff:payEnd]. -1 when payOff is -1.
+    """
+
+    # block/magic constants #
+    PCAPNG_SHB = 0x0A0D0D0A
+    PCAPNG_IDB = 0x00000001
+    PCAPNG_SPB = 0x00000003
+    PCAPNG_EPB = 0x00000006
+    PCAPNG_BOM = 0x1A2B3C4D
+
+    # limits to survive corrupted files #
+    MAX_RECORD = 1 << 24
+    MAX_BLOCK = 1 << 26
+
+    VLAN_TYPES = (0x8100, 0x88A8, 0x9100, 0x9200)
+    EXT_HDRS_V6 = (0, 43, 60, 51, 44, 135, 139, 140)
+    MAX_EXT_HDRS = 16
+
+    HTTP_PREFIX = (
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
+        b"TRACE ",
+    )
+
+    DNS_TYPES = {
+        1: "A",
+        2: "NS",
+        5: "CNAME",
+        6: "SOA",
+        12: "PTR",
+        15: "MX",
+        16: "TXT",
+        28: "AAAA",
+        33: "SRV",
+        35: "NAPTR",
+        41: "OPT",
+        43: "DS",
+        46: "RRSIG",
+        48: "DNSKEY",
+        64: "SVCB",
+        65: "HTTPS",
+        252: "AXFR",
+        255: "ANY",
+        257: "CAA",
+    }
+
+    DNS_RCODES = {
+        0: "NOERROR",
+        1: "FORMERR",
+        2: "SERVFAIL",
+        3: "NXDOMAIN",
+        4: "NOTIMP",
+        5: "REFUSED",
+    }
+
+    _sock = None
+    _sockInit = False
+    _binascii = None
+    _binasciiInit = False
+    _tcpFlagTbl = None
+
+    @staticmethod
+    def _getSock():
+        if not PcapMgr._sockInit:
+            PcapMgr._sockInit = True
+            PcapMgr._sock = SysMgr.getPkg("socket", False)
+        return PcapMgr._sock
+
+    @staticmethod
+    def _getBinascii():
+        if not PcapMgr._binasciiInit:
+            PcapMgr._binasciiInit = True
+            PcapMgr._binascii = SysMgr.getPkg("binascii", False)
+        return PcapMgr._binascii
+
+    @staticmethod
+    def _err(name, msg):
+        SysMgr.printErr("failed to read '%s': %s" % (name, msg))
+
+    @staticmethod
+    def _rd(fd, size, name):
+        """Read exactly size bytes unless EOF, never raise"""
+
+        if size <= 0:
+            return b""
+        try:
+            data = fd.read(size)
+            while len(data) < size:
+                more = fd.read(size - len(data))
+                if not more:
+                    break
+                data += more
+            return data
+        except Exception:
+            PcapMgr._err(name, "read error (%s)" % sys.exc_info()[1])
+            return b""
+
+    @staticmethod
+    def _skip(fd, size, name):
+        """Discard size bytes, return True if all of them existed"""
+
+        while size > 0:
+            data = PcapMgr._rd(fd, min(size, 1 << 20), name)
+            if not data:
+                return False
+            size -= len(data)
+        return True
+
+    @staticmethod
+    def readPcap(src):
+        """Generator of (ts_ns, linktype, origLen, data) for each packet
+
+        src is a path (plain, gzip or xz, detected by magic via getCompFd)
+        or a binary file-like object. Format is detected by the first 4
+        bytes: classic pcap (usec/nsec, either endian) or pcapng. Problems
+        (unknown magic, empty file, truncated header/record, corrupt block)
+        are reported by SysMgr.printErr, everything read until that point
+        is yielded and the generator ends. An incomplete last record is
+        dropped, a valid file with no packets yields nothing silently.
+        """
+
+        own = False
+        if hasattr(src, "read"):
+            fd = src
+            name = str(getattr(src, "name", "<stream>"))
+        else:
+            name = str(src)
+            if not os.path.exists(name):
+                PcapMgr._err(name, "no such file")
+                return
+            fd = SysMgr.getCompFd(name, "rb", None, False, True)
+            if not fd:
+                PcapMgr._err(name, "unsupported or unreadable file")
+                return
+            own = True
+
+        try:
+            magic = PcapMgr._rd(fd, 4, name)
+            if not magic:
+                PcapMgr._err(name, "empty file")
+                return
+            if len(magic) < 4:
+                PcapMgr._err(name, "file too short for a pcap magic")
+                return
+
+            if magic == b"\x0a\x0d\x0d\x0a":
+                gen = PcapMgr._readPcapng(fd, magic, name)
+            else:
+                gen = PcapMgr._readClassic(fd, magic, name)
+
+            for item in gen:
+                yield item
+        finally:
+            if own:
+                try:
+                    fd.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _readClassic(fd, magic, name):
+        val = struct.unpack(">I", magic)[0]
+        if val == 0xA1B2C3D4:
+            endian, mult = ">", 1000
+        elif val == 0xD4C3B2A1:
+            endian, mult = "<", 1000
+        elif val == 0xA1B23C4D:
+            endian, mult = ">", 1
+        elif val == 0x4D3CB2A1:
+            endian, mult = "<", 1
+        else:
+            PcapMgr._err(name, "unknown magic 0x%08x" % val)
+            return
+
+        hdr = PcapMgr._rd(fd, 20, name)
+        if len(hdr) < 20:
+            PcapMgr._err(name, "truncated pcap file header")
+            return
+
+        snap, net = struct.unpack(endian + "II", hdr[12:20])
+        linktype = net & 0xFFFF
+        limit = min(max(snap, 262144), PcapMgr.MAX_RECORD)
+        unpack = struct.Struct(endian + "IIII").unpack
+
+        while True:
+            rec = PcapMgr._rd(fd, 16, name)
+            if not rec:
+                break
+            if len(rec) < 16:
+                PcapMgr._err(name, "truncated packet record header")
+                break
+            sec, frac, caplen, origlen = unpack(rec)
+            if caplen > limit:
+                PcapMgr._err(name, "invalid captured length %d" % caplen)
+                break
+            data = PcapMgr._rd(fd, caplen, name)
+            if len(data) < caplen:
+                PcapMgr._err(
+                    name,
+                    "truncated packet data (%d of %d bytes)"
+                    % (len(data), caplen),
+                )
+                break
+            yield (sec * 1000000000 + frac * mult, linktype, origlen, data)
+
+    @staticmethod
+    def _parseIdbOpts(rest, pos, end, endian):
+        """Return ticks per second from if_tsresol (default 10^6)"""
+
+        tps = 1000000
+        while pos + 4 <= end:
+            code, olen = struct.unpack_from(endian + "HH", rest, pos)
+            pos += 4
+            if code == 0 or pos + olen > end:
+                break
+            if code == 9 and olen >= 1:
+                val = bytearray(rest[pos : pos + 1])[0]
+                if val & 0x80:
+                    tps = 1 << (val & 0x7F)
+                else:
+                    tps = 10**val
+            pos += (olen + 3) & ~3
+        return tps
+
+    @staticmethod
+    def _readPcapng(fd, head, name):
+        endian = None
+        ifaces = []  # list of (linktype, snaplen, ticks per second)
+        lastTs = 0
+        warned = False
+
+        while True:
+            hdr = head + PcapMgr._rd(fd, 8 - len(head), name)
+            head = b""
+            if not hdr:
+                break
+            if len(hdr) < 8:
+                PcapMgr._err(name, "truncated pcapng block header")
+                break
+
+            if hdr[:4] == b"\x0a\x0d\x0d\x0a":
+                # section header: byte order is defined by its magic #
+                bom = PcapMgr._rd(fd, 4, name)
+                if len(bom) < 4:
+                    PcapMgr._err(name, "truncated pcapng section header")
+                    break
+                if struct.unpack("<I", bom)[0] == PcapMgr.PCAPNG_BOM:
+                    endian = "<"
+                elif struct.unpack(">I", bom)[0] == PcapMgr.PCAPNG_BOM:
+                    endian = ">"
+                else:
+                    PcapMgr._err(name, "invalid pcapng byte-order magic")
+                    break
+                btype = PcapMgr.PCAPNG_SHB
+                blen = struct.unpack(endian + "I", hdr[4:8])[0]
+                pre = bom
+                ifaces = []
+            else:
+                if endian is None:
+                    PcapMgr._err(name, "pcapng without section header")
+                    break
+                btype, blen = struct.unpack(endian + "II", hdr)
+                pre = b""
+
+            if blen < 12 + len(pre) or blen % 4 or blen > PcapMgr.MAX_BLOCK:
+                PcapMgr._err(name, "invalid pcapng block length %d" % blen)
+                break
+
+            need = blen - 8 - len(pre)
+            if btype not in (
+                PcapMgr.PCAPNG_SHB,
+                PcapMgr.PCAPNG_IDB,
+                PcapMgr.PCAPNG_SPB,
+                PcapMgr.PCAPNG_EPB,
+            ):
+                # unknown block: skip body and trailing length #
+                if not PcapMgr._skip(fd, need, name):
+                    PcapMgr._err(name, "truncated pcapng block")
+                    break
+                continue
+
+            rest = pre + PcapMgr._rd(fd, need, name)
+            if len(rest) < blen - 8:
+                PcapMgr._err(name, "truncated pcapng block")
+                break
+            if struct.unpack(endian + "I", rest[-4:])[0] != blen:
+                PcapMgr._err(name, "corrupted pcapng block length")
+                break
+            end = len(rest) - 4  # end of body
+
+            if btype == PcapMgr.PCAPNG_SHB:
+                continue
+
+            if btype == PcapMgr.PCAPNG_IDB:
+                if end < 8:
+                    PcapMgr._err(name, "short pcapng interface block")
+                    break
+                link, _r, snap = struct.unpack(endian + "HHI", rest[:8])
+                tps = PcapMgr._parseIdbOpts(rest, 8, end, endian)
+                ifaces.append((link, snap, tps))
+                continue
+
+            if btype == PcapMgr.PCAPNG_EPB:
+                if end < 20:
+                    PcapMgr._err(name, "short pcapng packet block")
+                    break
+                ifid, tshi, tslo, caplen, origlen = struct.unpack(
+                    endian + "IIIII", rest[:20]
+                )
+                if caplen > end - 20:
+                    PcapMgr._err(name, "invalid pcapng captured length")
+                    break
+                if ifid >= len(ifaces):
+                    if not warned:
+                        warned = True
+                        PcapMgr._err(name, "packet with unknown interface id")
+                    continue
+                link, snap, tps = ifaces[ifid]
+                ts = (tshi << 32) | tslo
+                if 1000000000 % tps == 0:
+                    ts *= 1000000000 // tps
+                else:
+                    ts = ts * 1000000000 // tps
+                lastTs = ts
+                yield (ts, link, origlen, rest[20 : 20 + caplen])
+                continue
+
+            # simple packet block: no timestamp, interface 0 #
+            if end < 4:
+                PcapMgr._err(name, "short pcapng simple packet block")
+                break
+            if not ifaces:
+                if not warned:
+                    warned = True
+                    PcapMgr._err(name, "packet without interface block")
+                continue
+            origlen = struct.unpack(endian + "I", rest[:4])[0]
+            caplen = min(origlen, end - 4)
+            if ifaces[0][1]:
+                caplen = min(caplen, ifaces[0][1])
+            yield (lastTs, ifaces[0][0], origlen, rest[4 : 4 + caplen])
+
+    @staticmethod
+    def _getTcpFlagTbl():
+        if PcapMgr._tcpFlagTbl is None:
+            tbl = []
+            for val in xrange(256):
+                tbl.append(
+                    "".join(
+                        [
+                            "FSRPAUEC"[bit]
+                            for bit in xrange(8)
+                            if val & (1 << bit)
+                        ]
+                    )
+                )
+            PcapMgr._tcpFlagTbl = tbl
+        return PcapMgr._tcpFlagTbl
+
+    @staticmethod
+    def _ip6Fmt(words):
+        """Format 8 16-bit words in the RFC 5952 style (no inet_ntop)"""
+
+        best = bestLen = -1
+        cur = curLen = 0
+        for idx in xrange(8):
+            if words[idx] == 0:
+                if curLen == 0:
+                    cur = idx
+                curLen += 1
+                if curLen > bestLen:
+                    best, bestLen = cur, curLen
+            else:
+                curLen = 0
+
+        if bestLen < 2:
+            return ":".join(["%x" % w for w in words])
+
+        left = ":".join(["%x" % w for w in words[:best]])
+        right = ":".join(["%x" % w for w in words[best + bestLen :]])
+        return "%s::%s" % (left, right)
+
+    @staticmethod
+    def _ip6Str(buf, off):
+        raw = bytes(buf[off : off + 16])
+        sock = PcapMgr._getSock()
+        if sock and hasattr(sock, "inet_ntop"):
+            try:
+                return sock.inet_ntop(sock.AF_INET6, raw)
+            except Exception:
+                pass
+        return PcapMgr._ip6Fmt(struct.unpack(">8H", raw))
+
+    @staticmethod
+    def _parseLink(linktype, buf, size):
+        """Walk the link header (and VLAN tags) of one captured frame
+
+        Return (ethertype, offset of the L3 header, VLAN id) or None when
+        the linktype is unsupported or the headers are not completely
+        captured. The ethertype is resolved from the IP version nibble for
+        raw IP / BSD loopback, so it is IPv4/IPv6 or whatever the frame
+        carries, never None.
+        """
+
+        vlan = 0
+        etype = None
+
+        if linktype == 1:
+            if size < 14:
+                return None
+            etype = (buf[12] << 8) | buf[13]
+            off = 14
+        elif linktype == 113:
+            if size < 16:
+                return None
+            etype = (buf[14] << 8) | buf[15]
+            off = 16
+        elif linktype == 276:
+            if size < 20:
+                return None
+            etype = (buf[0] << 8) | buf[1]
+            off = 20
+        elif linktype in (101, 228, 229):
+            off = 0
+        elif linktype == 0:
+            off = 4
+        else:
+            return None
+
+        # VLAN tags (802.1Q / QinQ) #
+        tags = 0
+        while etype in PcapMgr.VLAN_TYPES:
+            if tags >= 4 or size < off + 4:
+                return None
+            if not tags:
+                vlan = ((buf[off] << 8) | buf[off + 1]) & 0x0FFF
+            etype = (buf[off + 2] << 8) | buf[off + 3]
+            off += 4
+            tags += 1
+
+        if etype is None:
+            # raw IP / BSD loopback: use the IP version nibble #
+            if size <= off:
+                return None
+            ver = buf[off] >> 4
+            if ver == 4:
+                etype = 0x0800
+            elif ver == 6:
+                etype = 0x86DD
+            else:
+                return None
+
+        return (etype, off, vlan)
+
+    @staticmethod
+    def l3Offset(linktype, data):
+        """Return the offset of the L3 (IP) header in a captured frame,
+        after the link header and the VLAN tags, or -1 when it is unknown"""
+
+        # the link header and the tags are in the first bytes (max 36) #
+        info = PcapMgr._parseLink(linktype, bytearray(data[:64]), len(data))
+        return info[1] if info else -1
+
+    @staticmethod
+    def parsePacket(linktype, data, origLen=None, span=None):
+        """Parse L2/L3/L4 headers of one captured frame
+
+        See the class docstring for the returned 11-tuple. The first 10
+        fields follow the planned layout, payEnd was added because the
+        L3 length is needed to strip Ethernet padding. When span is a list
+        it is set to [L3 offset, offset after the L3 header chain (where
+        the L4 header starts or would start), end of the IP packet] of a
+        parsed frame, which is what the dump of a packet without L4
+        payload needs. Returns None when
+        the linktype is unsupported, the frame is not IPv4/IPv6 (ARP etc.)
+        or the L3 fixed header is not completely captured. Never raises on
+        truncated or random input. Fragment/TCP/ICMP semantics: see the
+        class docstring.
+        """
+
+        buf = bytearray(data)
+        size = len(buf)
+
+        info = PcapMgr._parseLink(linktype, buf, size)
+        if info is None:
+            return None
+        etype, off, vlan = info
+
+        flags = []
+        isFrag = False  # any fragment
+        nonFirst = False  # fragment without L4 header
+        trunc = False  # L3 header chain not completely captured
+
+        if etype == 0x0800:
+            family = 4
+            if size < off + 20 or (buf[off] >> 4) != 4:
+                return None
+            ihl = (buf[off] & 0x0F) * 4
+            if ihl < 20:
+                return None
+            total = (buf[off + 2] << 8) | buf[off + 3]
+            fragField = (buf[off + 6] << 8) | buf[off + 7]
+            proto = buf[off + 9]
+            src = "%d.%d.%d.%d" % tuple(buf[off + 12 : off + 16])
+            dst = "%d.%d.%d.%d" % tuple(buf[off + 16 : off + 20])
+            if ihl <= total <= size - off:
+                end = off + total
+            else:
+                end = size  # truncated capture or zero length (TSO)
+            l4 = off + ihl
+            if l4 > size:
+                trunc = True
+            if fragField & 0x2000 or fragField & 0x1FFF:
+                isFrag = True
+                nonFirst = bool(fragField & 0x1FFF)
+        elif etype == 0x86DD:
+            family = 6
+            if size < off + 40 or (buf[off] >> 4) != 6:
+                return None
+            plen = (buf[off + 4] << 8) | buf[off + 5]
+            proto = buf[off + 6]
+            src = PcapMgr._ip6Str(buf, off + 8)
+            dst = PcapMgr._ip6Str(buf, off + 24)
+            if 0 < plen <= size - off - 40:
+                end = off + 40 + plen
+            else:
+                end = size
+            l4 = off + 40
+            hops = 0
+            while proto in PcapMgr.EXT_HDRS_V6 and hops < PcapMgr.MAX_EXT_HDRS:
+                hops += 1
+                if proto == 44:
+                    if l4 + 8 > size:
+                        trunc = True
+                        break
+                    isFrag = True
+                    if ((buf[l4 + 2] << 8) | buf[l4 + 3]) >> 3:
+                        nonFirst = True
+                    proto = buf[l4]
+                    l4 += 8
+                else:
+                    if l4 + 2 > size:
+                        trunc = True
+                        break
+                    if proto == 51:
+                        hlen = (buf[l4 + 1] + 2) * 4
+                    else:
+                        hlen = (buf[l4 + 1] + 1) * 8
+                    proto = buf[l4]
+                    l4 += hlen
+                    if l4 > size:
+                        trunc = True
+                        break
+        else:
+            return None
+
+        sport = dport = 0
+        payOff = payEnd = -1
+        avail = size - l4
+
+        if isFrag:
+            flags.append("frag")
+
+        if nonFirst:
+            pass
+        elif trunc:
+            flags.append("trunc")
+        else:
+            payEnd = end
+            if proto == 6 or proto == 17:
+                if avail >= 4:
+                    sport = (buf[l4] << 8) | buf[l4 + 1]
+                    dport = (buf[l4 + 2] << 8) | buf[l4 + 3]
+            if proto == 6:
+                if avail >= 20:
+                    doff = (buf[l4 + 12] >> 4) * 4
+                    if doff < 20:
+                        doff = 20
+                    tflags = PcapMgr._getTcpFlagTbl()[buf[l4 + 13]]
+                    if tflags:
+                        flags.insert(0, tflags)
+                    payOff = l4 + doff
+                else:
+                    flags.append("trunc")
+            elif proto == 17:
+                if avail >= 8:
+                    payOff = l4 + 8
+                else:
+                    flags.append("trunc")
+            elif proto == 1 or proto == 58:
+                if avail >= 4:
+                    flags.insert(0, "type=%d,code=%d" % (buf[l4], buf[l4 + 1]))
+                    payOff = l4 + 8
+                else:
+                    flags.append("trunc")
+            else:
+                payOff = l4
+
+            if payOff >= 0:
+                if payEnd > size:
+                    payEnd = size
+                if payOff > payEnd:
+                    payOff = payEnd
+            else:
+                payEnd = -1
+
+        if span is not None:
+            span[:] = [off, l4, end]
+
+        return (
+            family,
+            proto,
+            src,
+            sport,
+            dst,
+            dport,
+            origLen if origLen else size,
+            vlan,
+            ",".join(flags),
+            payOff,
+            payEnd,
+        )
+
+    @staticmethod
+    def _printable(buf, rep="."):
+        return "".join(
+            [chr(ch) if 32 <= ch < 127 else rep for ch in bytearray(buf)]
+        )
+
+    @staticmethod
+    def _u16(buf, pos):
+        return (buf[pos] << 8) | buf[pos + 1]
+
+    @staticmethod
+    def _dnsName(buf, off):
+        """Return (name, offset after the name) or None
+
+        Compression pointers must point backwards and the number of jumps
+        is limited, so a pointer loop cannot hang.
+        """
+
+        size = len(buf)
+        labels = []
+        pos = off
+        hops = 0
+        after = -1
+        total = 0
+
+        while True:
+            if pos >= size:
+                return None
+            llen = buf[pos]
+            if llen == 0:
+                if after < 0:
+                    after = pos + 1
+                break
+            kind = llen & 0xC0
+            if kind == 0xC0:
+                if pos + 2 > size:
+                    return None
+                ptr = ((llen & 0x3F) << 8) | buf[pos + 1]
+                if after < 0:
+                    after = pos + 2
+                hops += 1
+                if hops > 10 or ptr >= pos:
+                    return None
+                pos = ptr
+                continue
+            if kind or pos + 1 + llen > size:
+                return None
+            total += llen + 1
+            if total > 255:
+                return None
+            labels.append(
+                PcapMgr._printable(buf[pos + 1 : pos + 1 + llen], "?")
+            )
+            pos += 1 + llen
+
+        return (".".join(labels) or ".", after)
+
+    @staticmethod
+    def _dnsType(val):
+        return PcapMgr.DNS_TYPES.get(val, "TYPE%d" % val)
+
+    @staticmethod
+    def _decodeDnsAnswers(buf, pos, count):
+        """Summarize the first answers, stop silently at the first problem"""
+
+        size = len(buf)
+        out = []
+        for _idx in xrange(min(count, 3)):
+            res = PcapMgr._dnsName(buf, pos)
+            if not res or res[1] + 10 > size:
+                break
+            pos = res[1]
+            atype = PcapMgr._u16(buf, pos)
+            rdlen = PcapMgr._u16(buf, pos + 8)
+            pos += 10
+            if pos + rdlen > size:
+                break
+            if atype == 1 and rdlen == 4:
+                val = "%d.%d.%d.%d" % tuple(buf[pos : pos + 4])
+            elif atype == 28 and rdlen == 16:
+                val = PcapMgr._ip6Str(buf, pos)
+            elif atype in (2, 5, 12):
+                nres = PcapMgr._dnsName(buf[: pos + rdlen], pos)
+                val = nres[0] if nres else None
+            else:
+                val = None
+            if val:
+                out.append("%s=%s" % (PcapMgr._dnsType(atype), val))
+            pos += rdlen
+        return out
+
+    @staticmethod
+    def _decodeDns(buf):
+        size = len(buf)
+        if size < 12:
+            return None
+
+        flags = PcapMgr._u16(buf, 2)
+        qdcnt = PcapMgr._u16(buf, 4)
+        ancnt = PcapMgr._u16(buf, 6)
+        isResp = bool(flags & 0x8000)
+        if ((flags >> 11) & 0xF) > 5:
+            return None
+        rcode = PcapMgr.DNS_RCODES.get(flags & 0xF, "RCODE%d" % (flags & 0xF))
+
+        if qdcnt == 0:
+            if not isResp:
+                return None
+            return "DNS R %s an=%d" % (rcode, ancnt)
+
+        res = PcapMgr._dnsName(buf, 12)
+        if not res or res[1] + 4 > size:
+            return None
+        name, pos = res
+        qtype = PcapMgr._dnsType(PcapMgr._u16(buf, pos))
+        pos += 4
+
+        if not isResp:
+            return "DNS Q %s %s" % (qtype, name)
+
+        text = "DNS R %s %s %s an=%d" % (qtype, name, rcode, ancnt)
+        if ancnt and qdcnt <= 4:
+            ok = True
+            for _idx in xrange(qdcnt - 1):
+                res = PcapMgr._dnsName(buf, pos)
+                if not res or res[1] + 4 > size:
+                    ok = False
+                    break
+                pos = res[1] + 4
+            if ok:
+                ans = PcapMgr._decodeDnsAnswers(buf, pos, ancnt)
+                if ans:
+                    text += " " + ",".join(ans)
+        return text
+
+    @staticmethod
+    def _decodeHttp(buf):
+        if not buf.startswith(b"HTTP/1."):
+            for prefix in PcapMgr.HTTP_PREFIX:
+                if buf.startswith(prefix):
+                    break
+            else:
+                return None
+
+        lines = bytes(buf[:1024]).split(b"\n")
+        text = "HTTP %s" % PcapMgr._printable(
+            bytearray(lines[0].rstrip(b"\r")[:120])
+        )
+        if not buf.startswith(b"HTTP/"):
+            for line in lines[1:]:
+                line = line.rstrip(b"\r")
+                if not line:
+                    break
+                if line[:5].lower() == b"host:":
+                    text += " Host: %s" % PcapMgr._printable(
+                        bytearray(line[5:].strip()[:80])
+                    )
+                    break
+        return text
+
+    @staticmethod
+    def _tlsVer(val):
+        if val == 0x0300:
+            return "SSL3.0"
+        if 0x0301 <= val <= 0x0304:
+            return "TLS1.%d" % (val - 0x0301)
+        return "0x%04x" % val
+
+    @staticmethod
+    def _decodeTls(buf):
+        size = len(buf)
+        if size < 11 or buf[0] != 0x16 or buf[1] != 3 or buf[2] > 4:
+            return None
+        if buf[5] != 1 or buf[9] != 3:
+            return None
+
+        recLen = PcapMgr._u16(buf, 3)
+        hsLen = (buf[6] << 16) | (buf[7] << 8) | buf[8]
+        if recLen > 18432 or hsLen < 38 or hsLen + 4 > recLen:
+            return None
+
+        hsEnd = 9 + hsLen  # end of the hello in a complete capture
+        end = min(size, hsEnd)
+        cut = size < hsEnd  # capture ends inside the hello
+        ver = PcapMgr._u16(buf, 9)
+
+        # random(32), session id, cipher suites, compression methods #
+        pos = 43
+        if pos + 1 > end:
+            return None
+        pos += 1 + buf[pos]
+        if pos + 2 > end:
+            return None
+        pos += 2 + PcapMgr._u16(buf, pos)
+        if pos + 1 > end:
+            return None
+        pos += 1 + buf[pos]
+
+        sni = None
+        best = 0
+        if pos + 2 <= end:
+            extEnd = pos + 2 + PcapMgr._u16(buf, pos)
+            pos += 2
+            if extEnd > hsEnd:
+                return None
+            stop = min(extEnd, end)
+            cut = extEnd > end
+            while pos + 4 <= stop:
+                etype = PcapMgr._u16(buf, pos)
+                elen = PcapMgr._u16(buf, pos + 2)
+                pos += 4
+                if pos + elen > stop:
+                    if cut:
+                        break
+                    return None
+                if etype == 0 and sni is None:
+                    if elen < 5 or PcapMgr._u16(buf, pos + 3) + 5 > elen:
+                        return None
+                    if buf[pos + 2] == 0:
+                        nlen = PcapMgr._u16(buf, pos + 3)
+                        sni = PcapMgr._printable(
+                            buf[pos + 5 : pos + 5 + nlen], "?"
+                        )
+                elif etype == 43 and elen >= 1 and buf[pos] + 1 <= elen:
+                    for idx in xrange(pos + 1, pos + 1 + buf[pos] - 1, 2):
+                        val = PcapMgr._u16(buf, idx)
+                        if (val & 0x0F0F) != 0x0A0A and (val >> 8) == 3:
+                            best = max(best, val)
+                pos += elen
+        elif cut:
+            return None
+
+        if sni is None and cut:
+            return None
+
+        text = "TLS ClientHello %s" % PcapMgr._tlsVer(best or ver)
+        if sni:
+            text += " SNI=%s" % sni
+        return text
+
+    @staticmethod
+    def decodePayload(proto, sport, dport, payload):
+        """Return a one line L7 summary starting with its tag, or None
+
+        Tags: "DNS Q A example.com", "DNS R A example.com NOERROR an=1
+        A=1.2.3.4", "HTTP GET /x HTTP/1.1 Host: h", "TLS ClientHello
+        TLS1.3 SNI=h". DNS is chosen by port 53/5353 (UDP, or TCP with the
+        2 byte length prefix), HTTP and TLS by payload signature. No TCP
+        reassembly: a header split over packets yields None.
+        """
+
+        buf = bytearray(payload)
+        if not buf:
+            return None
+
+        if (proto == 17 or proto == 6) and (
+            sport in (53, 5353) or dport in (53, 5353)
+        ):
+            dns = buf
+            if proto == 6:
+                dlen = PcapMgr._u16(buf, 0) if len(buf) >= 2 else 0
+                dns = buf[2 : 2 + dlen]
+            res = PcapMgr._decodeDns(dns)
+            if res:
+                return res
+
+        if proto != 6:
+            return None
+
+        return PcapMgr._decodeHttp(buf) or PcapMgr._decodeTls(buf)
+
+    @staticmethod
+    def hexAscii(payload, size=None):
+        """Return (lowercase hex string, ascii string with '.' for
+        non-printable bytes) of the first size bytes (all if None)"""
+
+        buf = bytearray(payload)
+        if size is not None:
+            buf = buf[: max(size, 0)]
+
+        binascii = PcapMgr._getBinascii()
+        if binascii:
+            hexStr = binascii.hexlify(bytes(buf))
+            if not isinstance(hexStr, str):
+                hexStr = hexStr.decode("ascii")
+        else:
+            hexStr = "".join(["%02x" % ch for ch in buf])
+        return (hexStr, PcapMgr._printable(buf))
+
+    @staticmethod
+    def fmtHexAscii(payload, size):
+        """Return the lines of 'tcpdump -X' for the first size bytes
+
+        One line is TAB + '0x0010:  4500 0039 ... 0a00 0001  E..9....@.......',
+        16 bytes per line as groups of 2 bytes, the hex column of the last
+        line is padded to 39 characters, the ASCII column has no delimiter
+        and shows a space as '.' like tcpdump. For fully captured packets
+        tcpdump 4.9.3 and 4.99.3 print this same layout, but for a packet cut
+        inside its ICMP/L4 header (e.g. [|icmp]) 4.9.3 dumps from the IP
+        header while 4.99.3 dumps from the link header; the dump always
+        starts at the IP header here (seen on the host and an Android device).
+        """
+
+        hexStr, asc = PcapMgr.hexAscii(payload, size)
+        # tcpdump prints a space (0x20) as '.' too (isgraph, not isprint) #
+        asc = asc.replace(" ", ".")
+        lines = []
+        for idx in xrange(0, len(asc), 16):
+            chunk = hexStr[idx * 2 : (idx + 16) * 2]
+            hexPart = " ".join(
+                [chunk[i : i + 4] for i in xrange(0, len(chunk), 4)]
+            )
+            lines.append(
+                "\t0x%04x:  %-39s  %s" % (idx, hexPart, asc[idx : idx + 16])
+            )
+        return lines
+
+    # ------------------------------------------------------------------
+    # pcaptop: filter, window aggregation and rendering
+    #
+    # The functions below do not know where the packets come from. They
+    # consume an iterable of (ts_ns, linktype, origLen, data) tuples, the
+    # same tuples PcapMgr.readPcap() yields, so a live capture loop only
+    # has to produce this tuple. A tuple (ts_ns, None, 0, None) is a tick:
+    # time advanced without a packet (lets a live loop flush idle windows).
+    # ------------------------------------------------------------------
+
+    PROTO_NAMES = {
+        1: "ICMP",
+        2: "IGMP",
+        6: "TCP",
+        17: "UDP",
+        47: "GRE",
+        50: "ESP",
+        51: "AH",
+        58: "ICMP6",
+        89: "OSPF",
+        132: "SCTP",
+    }
+    PROTO_ALIAS = {"ICMPV6": 58, "IPV6-ICMP": 58}
+    PROTO_COUNTER = {1: "icmp", 6: "tcp", 17: "udp", 58: "icmp"}
+
+    DEF_PAYLOAD_SIZE = 64
+    MAX_PAYLOAD_SIZE = 1500
+    KEEP_PAYLOAD = 2048  # bytes of the last payload kept per flow
+    MAX_EMPTY_WINDOWS = 10  # empty windows printed before a gap is skipped
+    TEXT_WIDTH = 150  # keeps lines inside the 156 columns of printPipe
+    HDR_WIDTH = 155  # visible columns of a header line (printPipe keeps 155)
+    SYS_MIN_SEC = 0.9  # getStatVars() shows a CPU load of 0 up to this diff
+    LINK_NAMES = {
+        0: "Null",
+        1: "Ethernet",
+        101: "Raw",
+        113: "SLL",
+        228: "IPv4",
+        229: "IPv6",
+        276: "SLL2",
+    }
+
+    @staticmethod
+    def _convProto(name):
+        """Return the IP protocol number of a name or a number, else None"""
+
+        name = name.strip().upper()
+        if name.isdigit():
+            num = int(name)
+            return num if num < 256 else None
+        if name in PcapMgr.PROTO_ALIAS:
+            return PcapMgr.PROTO_ALIAS[name]
+        for num, pname in PcapMgr.PROTO_NAMES.items():
+            if pname == name:
+                return num
+        return None
+
+    @staticmethod
+    def _getFilter():
+        """Return (protos, ports, hosts) built from -q PROTO/PORT/HOST
+
+        Repeat a key to give several values (-q "PORT:80,PORT:443"), values
+        of one key are ORed and the keys are ANDed. A member is None when
+        its key is not given. Returns None when no filter is given and False
+        (after printing the reason) when a value is wrong.
+        """
+
+        env = SysMgr.environList
+        protos = ports = hosts = None
+
+        for key in ("PROTO", "PORT", "HOST"):
+            vals = env.get(key)
+            if vals is None:
+                continue
+
+            for val in vals:
+                val = val.strip()
+                if not val or val == "SET":
+                    SysMgr.printErr(
+                        "-q %s needs a value, use %s:<value>" % (key, key)
+                    )
+                    return False
+
+                if key == "PROTO":
+                    num = PcapMgr._convProto(val)
+                    if num is None:
+                        SysMgr.printErr(
+                            "unknown protocol '%s' for PROTO, use a name "
+                            "(%s) or a number"
+                            % (
+                                val,
+                                ", ".join(
+                                    sorted(PcapMgr.PROTO_NAMES.values())
+                                ).lower(),
+                            )
+                        )
+                        return False
+                    if protos is None:
+                        protos = set()
+                    protos.add(num)
+                elif key == "PORT":
+                    if not val.isdigit() or int(val) > 65535:
+                        SysMgr.printErr(
+                            "wrong port '%s' for PORT, input 0 ~ 65535" % val
+                        )
+                        return False
+                    if ports is None:
+                        ports = set()
+                    ports.add(int(val))
+                else:
+                    if hosts is None:
+                        hosts = []
+                    hosts.append(val.lower())
+
+        if protos is None and ports is None and hosts is None:
+            return None
+        return (protos, ports, hosts)
+
+    @staticmethod
+    def _matchFilter(flt, proto, src, sport, dst, dport):
+        protos, ports, hosts = flt
+
+        if protos is not None and proto not in protos:
+            return False
+        if ports is not None and sport not in ports and dport not in ports:
+            return False
+        if hosts is not None:
+            for host in hosts:
+                if src.startswith(host) or dst.startswith(host):
+                    break
+            else:
+                return False
+        return True
+
+    @staticmethod
+    def _getCfg(label, procMap=None):
+        """Build the settings of pcaptop from the options, None on error
+
+        Keys: ivSec/ivNs window length, total seconds of input to process
+        (0 = all), topN rows (0 = unlimited), paySize bytes of payload to
+        show (0 = none), snoop, flt, label (input name for the header) and
+        procMap ({(proto, port): (comm, pid)} or None when the owner of a
+        port is unknown, which prints '-').
+        """
+
+        env = SysMgr.environList
+
+        interval, total = BpfMgr._computeIntervalParams(1)
+        ivSec = float(interval)
+        if SysMgr.intervalFloat:
+            ivSec = float(SysMgr.intervalFloat)
+            if total:
+                total = ivSec * max(int(SysMgr.repeatCnt or 1), 1)
+
+        paySize = PcapMgr.DEF_PAYLOAD_SIZE
+        if "PAYLOADSIZE" in env:
+            val = UtilMgr.getEnvironNum("PAYLOADSIZE", False, None, False, True)
+            if val is None or val < 0:
+                SysMgr.printErr(
+                    "wrong PAYLOADSIZE, input an integer between 0 and %d"
+                    % PcapMgr.MAX_PAYLOAD_SIZE
+                )
+                return None
+            if val > PcapMgr.MAX_PAYLOAD_SIZE:
+                SysMgr.printWarn(
+                    "PAYLOADSIZE is limited to %d bytes"
+                    % PcapMgr.MAX_PAYLOAD_SIZE,
+                    True,
+                )
+                val = PcapMgr.MAX_PAYLOAD_SIZE
+            paySize = val
+
+        flt = PcapMgr._getFilter()
+        if flt is False:
+            return None
+
+        snoop = "SNOOP" in env
+
+        return {
+            "ivSec": ivSec,
+            "ivNs": max(int(round(ivSec * 1e9)), 1),
+            "total": total,
+            "topN": BpfMgr.getTopN(0 if snoop else 20),
+            "paySize": paySize,
+            "snoop": snoop,
+            "flt": flt,
+            "label": label,
+            "procMap": procMap,
+        }
+
+    @staticmethod
+    def _newAgg():
+        return {
+            "flows": {},
+            "all": 0,  # every record read in the window
+            "pkts": 0,
+            "bytes": 0,
+            "tcp": 0,
+            "udp": 0,
+            "icmp": 0,
+            "other": 0,
+            "bad": 0,  # not parsable (ARP, unknown linktype, bad header)
+            "filtered": 0,
+        }
+
+    @staticmethod
+    def _addPacket(agg, link, data, orig, cfg):
+        """Account one captured frame to the window aggregate"""
+
+        agg["all"] += 1
+
+        span = []
+        res = PcapMgr.parsePacket(link, data, orig, span)
+        if res is None:
+            agg["bad"] += 1
+            return
+
+        family, proto, src, sport, dst, dport, wire, _vlan, flags, off, end = (
+            res
+        )
+
+        flt = cfg["flt"]
+        if flt and not PcapMgr._matchFilter(flt, proto, src, sport, dst, dport):
+            agg["filtered"] += 1
+            return
+
+        agg["pkts"] += 1
+        agg["bytes"] += wire
+        agg[PcapMgr.PROTO_COUNTER.get(proto, "other")] += 1
+
+        key = (family, proto, src, sport, dst, dport)
+        flows = agg["flows"]
+        ent = flows.get(key)
+        if ent is None:
+            # [pkts, bytes, last payload (buf, l3, off, end) or None, last
+            # flags, last header-only dump (buf, l3, end) while no packet
+            # with payload was seen]
+            ent = flows[key] = [0, 0, None, "", None]
+        ent[0] += 1
+        ent[1] += wire
+        ent[3] = flags
+
+        paySize = cfg["paySize"]
+        if not paySize:
+            return
+
+        # the dump starts at the L3 header #
+        l3, l4, pend = span
+        if off >= 0 and end > off:
+            ent[4] = None
+            if len(data) <= PcapMgr.KEEP_PAYLOAD:
+                ent[2] = (data, l3, off, end)
+            else:
+                # keep the L3 headers and the first KEEP_PAYLOAD payload bytes #
+                end = min(end, off + PcapMgr.KEEP_PAYLOAD)
+                ent[2] = (data[l3:end], 0, off - l3, end - l3)
+        elif ent[2] is None:
+            # no payload: the dump is the headers, at most KEEP_PAYLOAD
+            # bytes from the L3 header. Only the dump is copied, not the
+            # frame #
+            dEnd = min(
+                PcapMgr.getDumpEnd(res, span, paySize),
+                l3 + PcapMgr.KEEP_PAYLOAD,
+            )
+            ent[4] = (data[l3:dEnd], 0, dEnd - l3)
+
+    @staticmethod
+    def getDumpEnd(res, span, paySize):
+        """Return the end offset of the dump of a packet without L4 payload
+
+        The dump is the IP packet from the L3 header up to the first
+        paySize bytes after the L4 header, without the Ethernet padding,
+        so a pure ACK is dumped completely. When the L4 header is not known
+        (non-first fragment, truncated header) paySize bytes after the L3
+        header chain (IPv6: its extension headers up to the captured end of
+        the chain) are dumped.
+        """
+
+        off = res[9]
+        return min(span[2], (off if off >= 0 else span[1]) + paySize)
+
+    @staticmethod
+    def _fmtClock(tsNs):
+        """Return 'HH:MM:SS.ffffff' (UTC, never the local zone) of a ns epoch"""
+
+        sec, nsec = divmod(int(tsNs), 1000000000)
+        try:
+            lt = time.gmtime(sec)
+        except (ValueError, OverflowError, OSError):
+            return "??:??:??.??????"
+        return "%02d:%02d:%02d.%06d" % (lt[3], lt[4], lt[5], nsec // 1000)
+
+    @staticmethod
+    def _fmtDate(tsNs, full=False):
+        """Return 'YYYYMMDD-HHMMSS' or, with full, 'YYYY-MM-DD HH:MM:SS.ffffff'
+
+        Both are UTC, so the same packet prints the same on every host.
+        """
+
+        sec, nsec = divmod(int(tsNs), 1000000000)
+        try:
+            lt = time.gmtime(sec)
+        except (ValueError, OverflowError, OSError):
+            return "?"
+        if full:
+            return "%04d-%02d-%02d %02d:%02d:%02d.%06d" % (
+                lt[0],
+                lt[1],
+                lt[2],
+                lt[3],
+                lt[4],
+                lt[5],
+                nsec // 1000,
+            )
+        return time.strftime("%Y%m%d-%H%M%S", lt)
+
+    @staticmethod
+    def _fmtEp(family, addr, port, showPort):
+        if not showPort:
+            return addr
+        elif family == 6:
+            return "[%s]:%d" % (addr, port)
+        return "%s:%d" % (addr, port)
+
+    @staticmethod
+    def _fmtProcs(procMap, proto, sport, dport):
+        if procMap is None:
+            return "-", "-"
+        elif proto not in (6, 17):
+            return "(remote)", "(remote)"
+
+        res = []
+        for port in (sport, dport):
+            ent = procMap.get((proto, port))
+            res.append("%s(%d)" % ent if ent else "(remote)")
+        return res[0], res[1]
+
+    @staticmethod
+    def _num(val):
+        """Return an int for a whole value, else the value rounded to 3 digits"""
+
+        return int(val) if val == int(val) else round(val, 3)
+
+    @staticmethod
+    def _fmtRate(val):
+        if val == int(val):
+            return UtilMgr.convNum(int(val))
+        return UtilMgr.convNum(val, True, 1)
+
+    @staticmethod
+    def _getPayload(ref, proto, sport, dport, paySize):
+        """Return (L7 summary or None, first paySize payload bytes, dump)
+
+        ref is (buffer, L3 header offset, payload offset, payload end). The
+        dump is what the hex lines show: the L3 header, the L4 header and
+        the first paySize payload bytes, like 'tcpdump -X' (IP header on).
+        """
+
+        buf, l3, off, end = ref
+        pay = buf[off:end]
+        return (
+            PcapMgr.decodePayload(proto, sport, dport, pay),
+            pay[:paySize],
+            buf[l3 : min(end, off + paySize)],
+        )
+
+    @staticmethod
+    def _emitWindow(agg, startNs, cfg, skipped=0):
+        """Print the table (or the JSON object) of one window"""
+
+        ivSec = cfg["ivSec"]
+        paySize = cfg["paySize"]
+        procMap = cfg["procMap"]
+        flows = agg["flows"]
+
+        rows = sorted(
+            flows.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0])
+        )
+        if cfg["topN"] > 0:
+            rows = rows[: cfg["topN"]]
+
+        pktRate = agg["pkts"] / ivSec
+        bytRate = agg["bytes"] / ivSec
+
+        # packets the kernel dropped in this window (live capture only) #
+        drops = cfg["dropCb"]() if cfg.get("dropCb") else None
+        items = []
+        for key, ent in rows:
+            family, proto, src, sport, dst, dport = key
+            showPort = proto in (6, 17) and bool(sport or dport)
+            sproc, dproc = PcapMgr._fmtProcs(procMap, proto, sport, dport)
+            pay = dump = None
+            if paySize and ent[2]:
+                pay = PcapMgr._getPayload(ent[2], proto, sport, dport, paySize)
+                dump = pay[2]
+            elif paySize and ent[4]:
+                # no payload in the window: the headers of the last packet #
+                dump = ent[4][0][ent[4][1] : ent[4][2]]
+            items.append(
+                (
+                    PcapMgr.PROTO_NAMES.get(proto, str(proto)),
+                    PcapMgr._fmtEp(family, src, sport, showPort),
+                    PcapMgr._fmtEp(family, dst, dport, showPort),
+                    ent,
+                    sproc,
+                    dproc,
+                    pay,
+                    dump,
+                )
+            )
+
+        if SysMgr.jsonEnable:
+            jflows = []
+            for pname, src, dst, ent, sproc, dproc, pay, _dump in items:
+                jent = {
+                    "proto": pname,
+                    "src": src,
+                    "dst": dst,
+                    "pkts": ent[0],
+                    "bytes": ent[1],
+                    "pkts_per_s": PcapMgr._num(ent[0] / ivSec),
+                    "bytes_per_s": PcapMgr._num(ent[1] / ivSec),
+                    "src_proc": sproc,
+                    "dst_proc": dproc,
+                }
+                if ent[3]:
+                    jent["flags"] = ent[3]
+                if pay:
+                    jent["payload_hex"], jent["payload_ascii"] = (
+                        PcapMgr.hexAscii(pay[1])
+                    )
+                    if pay[0]:
+                        jent["l7"] = pay[0]
+                jflows.append(jent)
+
+            summary = {
+                "pkts": agg["pkts"],
+                "bytes": agg["bytes"],
+                "pkts_per_s": PcapMgr._num(pktRate),
+                "bytes_per_s": PcapMgr._num(bytRate),
+                "tcp": agg["tcp"],
+                "udp": agg["udp"],
+                "icmp": agg["icmp"],
+                "other": agg["other"],
+                "unparsed": agg["bad"],
+                "filtered": agg["filtered"],
+                "flows": len(flows),
+            }
+            if skipped:
+                summary["skipped_windows"] = skipped
+            if drops is not None:
+                summary["drops"] = drops
+
+            SysMgr.printPipe(
+                UtilMgr.convDict2Str(
+                    {
+                        "time": round(startNs / 1e9, 6),
+                        "date": PcapMgr._fmtDate(startNs, True),
+                        "timeDiff": PcapMgr._num(ivSec),
+                        cfg.get("labelKey", "file"): cfg["label"],
+                        "summary": summary,
+                        "flows": jflows,
+                    },
+                    gpretty=True,
+                )
+            )
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+            return
+
+        # table columns grow with the longest value (IPv6 addresses) #
+        wSrc = max([22, len("Src IP:Port")] + [len(it[1]) for it in items])
+        wDst = max([22, len("Dst IP:Port")] + [len(it[2]) for it in items])
+        wPrc = max(
+            [7 if procMap is None else 20]
+            + [len(it[4]) for it in items]
+            + [len(it[5]) for it in items]
+        )
+        pktStrs = [PcapMgr._fmtRate(it[3][0] / ivSec) for it in items]
+        bytStrs = [PcapMgr._fmtRate(it[3][1] / ivSec) for it in items]
+        wPkt = max([8] + [len(s) for s in pktStrs])
+        wByt = max([10] + [len(s) for s in bytStrs])
+        fmt = " %%-6s  %%-%ds -> %%-%ds  %%%ds  %%%ds  %%-%ds  %%-%ds\n" % (
+            wSrc,
+            wDst,
+            wPkt,
+            wByt,
+            wPrc,
+            wPrc,
+        )
+
+        sep = "=" * SysMgr.lineLength
+        hdr = "[pcaptop] [Time: %.3f] [Inter: %.1f] [Date: %s UTC] | %s=%s" % (
+            (startNs - cfg["first"]) / 1e9,
+            ivSec,
+            PcapMgr._fmtDate(startNs),
+            cfg.get("labelKey", "file"),
+            cfg["label"],
+        )
+        hdr += PcapMgr._fmtTitle(hdr, cfg, startNs)
+        summ = (
+            " Total: %s pkts/s, %s bytes/s | TCP: %d  UDP: %d  ICMP: %d"
+            "  Other: %d | Unparsed: %d  Filtered: %d | Flows: %d\n"
+            % (
+                PcapMgr._fmtRate(pktRate),
+                PcapMgr._fmtRate(bytRate),
+                agg["tcp"],
+                agg["udp"],
+                agg["icmp"],
+                agg["other"],
+                agg["bad"],
+                agg["filtered"],
+                len(flows),
+            )
+        )
+        if drops is not None:
+            summ = summ.rstrip("\n") + " | Drops: %s\n" % UtilMgr.convNum(drops)
+        if skipped:
+            summ += " (%d empty windows skipped before this window)\n" % skipped
+
+        out = hdr + summ + sep + "\n"
+        out += (
+            fmt
+            % (
+                "Proto",
+                "Src IP:Port",
+                "Dst IP:Port",
+                "Pkts/s",
+                "Bytes/s",
+                "SrcProc",
+                "DstProc",
+            )
+        ).rstrip() + "\n"
+        out += sep + "\n"
+
+        # the header is always shown: only the flows are cut #
+        SysMgr.addPrint(out, out.count("\n"), force=True)
+
+        width = PcapMgr.TEXT_WIDTH
+        shown = hidden = cutLines = 0
+        for idx, (pname, src, dst, ent, sproc, dproc, pay, dump) in enumerate(
+            items
+        ):
+            line = (
+                fmt
+                % (
+                    pname,
+                    src,
+                    dst,
+                    pktStrs[idx],
+                    bytStrs[idx],
+                    sproc,
+                    dproc,
+                )
+            ).rstrip() + "\n"
+            if dump:
+                # the L7 summary is followed by the dump (tcpdump -X) #
+                if pay and pay[0]:
+                    line += "    %s\n" % pay[0][:width]
+                line += "".join(
+                    ["%s\n" % hl for hl in PcapMgr.fmtHexAscii(dump, len(dump))]
+                )
+
+            # a flow (its row and its dump) is one unit: it is printed as a
+            # whole or not at all, the same budget as the other top commands
+            # keeps one row for the closing line (separator or ---more---).
+            # The first flow is always shown, its dump is cut to the rows left #
+            nrLine = line.count("\n")
+            if SysMgr.checkCutCond(nrLine, more=False):
+                if shown:
+                    hidden += 1
+                    continue
+                keep = max(SysMgr.getCutMargin() - 1, 1)
+                if keep < nrLine:
+                    cutLines = nrLine - keep
+                    line = "\n".join(line.split("\n")[:keep]) + "\n"
+                    nrLine = keep
+            shown += 1
+            SysMgr.addPrint(line, nrLine, force=True)
+
+        if hidden or cutLines:
+            msg = "---more--- ("
+            if hidden:
+                msg += "%d more flows hidden" % hidden
+            if cutLines:
+                msg += "%s%d dump lines cut" % (", " if hidden else "", cutLines)
+            SysMgr.addPrint(msg + "; use -Q to show all)\n", 1, force=True)
+        else:
+            if not items:
+                SysMgr.addPrint(UtilMgr.NONE_STR + "\n", 1, force=True)
+            SysMgr.addPrint(sep + "\n", 1, force=True)
+        BpfMgr._flushBuf()
+
+    @staticmethod
+    def _fmtTitle(hdr, cfg, startNs):
+        """Return the rest of the header: the load of the system and of
+        guider, then (file input) a line about the file, both start with a
+        space or a new line and end with a new line
+
+        The load goes on the first line when it fits in the columns of the
+        terminal (at most HDR_WIDTH), else on the next line. Nothing is read
+        for JSON or SNOOP (see doPcaptopCmd).
+        """
+
+        sysCb = cfg.get("sysCb")
+        sysStr = sysCb() if sysCb else ""
+        width = min(PcapMgr.HDR_WIDTH, SysMgr.ttyCols - 1)
+        if not sysStr:
+            res = "\n"
+        elif len(UtilMgr.removeColor(hdr + " " + sysStr)) <= width:
+            res = " %s\n" % sysStr
+        else:
+            res = "\n %s\n" % sysStr
+
+        if cfg.get("fileSize") is not None:
+            links = [
+                PcapMgr.LINK_NAMES.get(lk, "link%s" % lk)
+                for lk in cfg.get("links", [])
+            ]
+            res += " [File: %s] [Link: %s] [Start: %s UTC] [Read: %s pkts]\n" % (
+                cfg["fileSize"],
+                "/".join(links) or "-",
+                PcapMgr._fmtDate(cfg["first"]),
+                UtilMgr.convNum(cfg.get("nrPkt", 0)),
+            )
+        return res
+
+    @staticmethod
+    def _makeSysCb():
+        """Return a function giving '[SYS: ..] [IO: ..] [guider(pid): ..]'
+
+        The CPU/IO of getStatVars() is a delta since the previous sample and
+        is 0 for an interval of 0.9 seconds or shorter, so the load is
+        sampled at most once per SYS_MIN_SEC of the wall clock (the base
+        time only moves with a real sample) and the last sample is reused
+        until then. A live window is usually longer so each window gets a
+        new sample; a replayed file passes much faster than real time, so
+        it samples about once a second and shows the load of guider itself
+        while it replays. None is returned when the load is not readable.
+        """
+
+        dbgObj = BpfMgr._initDbgObj()
+        if not dbgObj:
+            return None
+
+        state = {"base": time.monotonic(), "str": None}
+
+        def getSysStat():
+            now, actual, _ = BpfMgr._advanceLoopClock(state["base"])
+            if state["str"] is None or actual > PcapMgr.SYS_MIN_SEC:
+                SysMgr.updateUptime()
+                state["str"] = SysMgr.getStatVars(dbgObj, actual)[-1]
+                if actual > PcapMgr.SYS_MIN_SEC:
+                    state["base"] = now
+            return state["str"]
+
+        return getSysStat
+
+    @staticmethod
+    def _emitSnoop(tsNs, res, data, cfg, span):
+        """Print one packet of the packet stream mode (-q SNOOP)"""
+
+        family, proto, src, sport, dst, dport, wire, _vlan, flags, off, end = (
+            res
+        )
+        paySize = cfg["paySize"]
+        showPort = proto in (6, 17) and bool(sport or dport)
+        pname = PcapMgr.PROTO_NAMES.get(proto, str(proto))
+        srcStr = PcapMgr._fmtEp(family, src, sport, showPort)
+        dstStr = PcapMgr._fmtEp(family, dst, dport, showPort)
+
+        l7 = pay = dump = None
+        if paySize:
+            if off >= 0 and end > off:
+                l7, pay, dump = PcapMgr._getPayload(
+                    (data, span[0], off, end), proto, sport, dport, paySize
+                )
+            else:
+                # no payload: the dump is the headers #
+                dump = data[span[0] : PcapMgr.getDumpEnd(res, span, paySize)]
+
+        if SysMgr.jsonEnable:
+            jent = {
+                "time": round(tsNs / 1e9, 6),
+                "date": PcapMgr._fmtDate(tsNs, True),
+                "proto": pname,
+                "src": srcStr,
+                "dst": dstStr,
+                "len": wire,
+                "flags": flags,
+            }
+            if pay:
+                jent["payload_hex"], jent["payload_ascii"] = PcapMgr.hexAscii(
+                    pay
+                )
+                if l7:
+                    jent["l7"] = l7
+            line = UtilMgr.convDict2Str(jent, pretty=False)
+            if line:
+                SysMgr.printPipe(line.rstrip("\n"))
+            return
+
+        line = " %-15s  %-6s  %-22s -> %-22s  %6d" % (
+            PcapMgr._fmtClock(tsNs),
+            pname,
+            srcStr,
+            dstStr,
+            wire,
+        )
+        if flags:
+            line += "  [%s]" % flags
+        if l7:
+            line += "  " + l7[: max(PcapMgr.TEXT_WIDTH - len(line) - 2, 20)]
+        if dump:
+            line += "".join(
+                ["\n%s" % hl for hl in PcapMgr.fmtHexAscii(dump, len(dump))]
+            )
+        SysMgr.printPipe(line)
+
+    @staticmethod
+    def _endSnoopWindow(suppressed):
+        if suppressed and not SysMgr.jsonEnable:
+            SysMgr.printPipe(
+                " ... %s more packets are not shown by TOPN in this window"
+                % UtilMgr.convNum(suppressed)
+            )
+
+    @staticmethod
+    def runWindows(pktIter, cfg):
+        """Aggregate/print the packets of pktIter in windows of cfg["ivNs"]
+
+        pktIter yields (ts_ns, linktype, origLen, data), see the section
+        comment above for the tick form. The first packet starts the first
+        window, a window is printed when a packet at or after its end
+        arrives, so only the packet timestamps move the clock (no sleep).
+        A timestamp that goes backwards is accounted to the current
+        window. The last partial window is printed too and its rates still
+        use the full interval, like cantop does for BLF replay.
+
+        Windows without any packet are printed like cantop does (rates 0),
+        but after MAX_EMPTY_WINDOWS in a row the rest of the gap is skipped
+        and the next printed window reports how many were skipped. cfg
+        ["total"] > 0 stops once that many seconds of input time passed.
+        In SNOOP mode nothing is aggregated: every packet is printed
+        at once, a window only restarts the TOPN counter.
+
+        Returns the number of the packets read.
+        """
+
+        ivNs = cfg["ivNs"]
+        total = cfg["total"]
+        snoop = cfg["snoop"]
+        topN = cfg["topN"]
+        start = end = None
+        agg = None
+        emptyRun = skipped = nrPkt = shown = suppressed = 0
+        done = False
+        lastLink = None
+        links = cfg["links"] = []  # linktypes seen so far, for the title
+
+        for ts, link, orig, data in pktIter:
+            if start is None:
+                if data is None and not cfg.get("tickStart"):
+                    continue
+                start = ts
+                end = ts + ivNs
+                cfg["first"] = ts
+                agg = PcapMgr._newAgg()
+
+            while ts >= end:
+                if snoop:
+                    PcapMgr._endSnoopWindow(suppressed)
+                    shown = suppressed = 0
+                    cnt = (ts - start) // ivNs
+                    start += cnt * ivNs
+                    end = start + ivNs
+                elif agg["all"] == 0 and emptyRun >= cfg.get(
+                    "maxEmpty", PcapMgr.MAX_EMPTY_WINDOWS
+                ):
+                    cnt = (ts - start) // ivNs
+                    skipped += cnt
+                    start += cnt * ivNs
+                    end = start + ivNs
+                else:
+                    cfg["nrPkt"] = nrPkt
+                    PcapMgr._emitWindow(agg, start, cfg, skipped)
+                    skipped = 0
+                    emptyRun = emptyRun + 1 if agg["all"] == 0 else 0
+                    agg = PcapMgr._newAgg()
+                    start = end
+                    end += ivNs
+
+                if BpfMgr._checkLoopExit(total, (start - cfg["first"]) / 1e9):
+                    done = True
+                    break
+
+            if done:
+                break
+            elif data is None:
+                continue
+
+            nrPkt += 1
+            if link != lastLink:
+                lastLink = link
+                if link not in links:
+                    links.append(link)
+
+            if not snoop:
+                PcapMgr._addPacket(agg, link, data, orig, cfg)
+                continue
+
+            span = []
+            res = PcapMgr.parsePacket(link, data, orig, span)
+            if res is None:
+                continue
+            elif cfg["flt"] and not PcapMgr._matchFilter(
+                cfg["flt"], res[1], res[2], res[3], res[4], res[5]
+            ):
+                continue
+            elif topN and shown >= topN:
+                suppressed += 1
+                continue
+            shown += 1
+            PcapMgr._emitSnoop(ts, res, data, cfg, span)
+
+        if not done:
+            if snoop:
+                PcapMgr._endSnoopWindow(suppressed)
+            elif agg is not None and agg["all"] > 0:
+                cfg["nrPkt"] = nrPkt
+                PcapMgr._emitWindow(agg, start, cfg, skipped)
+
+        return nrPkt
+
+    # ------------------------------------------------------------------
+    # pcaptop: live capture (AF_PACKET), see PcapLive
+    # ------------------------------------------------------------------
+
+    # ARPHRD type of /sys/class/net/<if>/type -> pcap linktype of the frames
+    # a SOCK_RAW packet socket bound to the interface returns. Ethernet-like
+    # devices (and the loopback, which carries an Ethernet header) are
+    # LINKTYPE_ETHERNET(1), RAWIP and 'none' type devices (tun) have no
+    # link header at all: LINKTYPE_RAW(101). Anything else (PPP, IP tunnels,
+    # CAN, ...) is not trusted to have a fixed layout and is refused: capture
+    # all interfaces (no IFACE) to see them as SLL frames.
+    ARPHRD_LINK = {
+        1: 1,
+        772: 1,
+        519: 101,
+        65534: 101,
+    }
+    LINK_SLL = 113  # linktype of the frames of all interfaces (any mode)
+    PROC_REFRESH_SEC = 2.0  # period of the update of the port -> process map
+    MAX_LIVE_BATCH = 512  # frames read in a row before the clock is checked
+    _liveStop = False  # set by the signal handler to end the capture
+
+    @staticmethod
+    def getIfaceLink(name):
+        """Return (linktype, None) of an interface or (None, error string)
+
+        Only /sys/class/net is checked so a non existing interface is
+        reported without any privilege.
+        """
+
+        if (
+            not name
+            or name in (".", "..", "SET")
+            or "/" in name
+            or len(name) > 15
+        ):
+            return None, "wrong interface name '%s' for IFACE" % name
+
+        base = "/sys/class/net/%s" % name
+        if not os.path.isdir(base):
+            return None, (
+                "interface '%s' not found, see /sys/class/net for the names"
+                % name
+            )
+
+        try:
+            with open("%s/type" % base) as fd:
+                arphrd = int(fd.read().strip())
+        except Exception:
+            return None, "failed to read the link type of interface '%s'" % name
+
+        link = PcapMgr.ARPHRD_LINK.get(arphrd)
+        if link is None:
+            return None, (
+                "interface '%s' has an unsupported link type (ARPHRD %d), "
+                "capture all interfaces by omitting IFACE" % (name, arphrd)
+            )
+        return link, None
+
+    @staticmethod
+    def makeSll(addr):
+        """Return the 16 bytes Linux cooked (SLL, linktype 113) header
+
+        addr is what recvfrom() of an AF_PACKET socket returns as the
+        address: (ifname, protocol, pkttype, hatype, hwaddr). All fields are
+        big endian, the layout is pkttype(2) hatype(2) halen(2) addr(8)
+        protocol(2) and the hardware address is padded with zeros to 8.
+        """
+
+        _ifname, proto, pkttype, hatype, hwaddr = addr[:5]
+        hwaddr = bytes(hwaddr)[:8]
+        return struct.pack(
+            ">HHH8sH",
+            pkttype,
+            hatype,
+            len(hwaddr),
+            hwaddr,
+            proto,
+        )
+
+    @staticmethod
+    def _note(msg, warn=False):
+        """Print an info/warning line, to stderr when -J turned the log off
+        (stdout carries the JSON only)
+
+        The original stderr is used because sys.stderr is a LogMgr which
+        copies everything to guider.err and asks to report it, an info line
+        of a successful run is not an error.
+        """
+
+        if SysMgr.logEnable:
+            if warn:
+                SysMgr.printWarn(msg, True)
+            else:
+                SysMgr.printInfo(msg)
+            return
+        try:
+            out = sys.__stderr__ or sys.stderr
+            out.write("[%s] %s\n" % ("WARN" if warn else "INFO", msg))
+            out.flush()
+        except Exception:
+            pass
+
+    @staticmethod
+    def makeClock():
+        """Return a function giving the current time in seconds since the
+        epoch which never goes backwards: it follows the wall clock at the
+        start and then the monotonic clock, so a clock step during a long
+        capture neither stalls nor floods the windows"""
+
+        if not hasattr(time, "monotonic"):
+            return time.time
+
+        base = time.time()
+        mono = time.monotonic()
+        return lambda: base + (time.monotonic() - mono)
+
+    @staticmethod
+    def buildProcMap():
+        """Return {(proto, port): (comm, pid)} of the local TCP/UDP sockets
+        of IPv4 and IPv6, an empty dict on any failure"""
+
+        try:
+            return BpfMgr._buildPortProcMap(includeV6=True) or {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _liveSigHandler(signum, frame):
+        """End the capture at the next check so the last window is printed,
+        a second signal exits at once"""
+
+        if PcapMgr._liveStop:
+            SysMgr.exitHandler(signum, frame)
+        PcapMgr._liveStop = True
+
+    @staticmethod
+    def liveIter(src, cfg, saver=None, clock=None, procFn=None):
+        """Yield the frames of a live source in the form runWindows() reads
+
+        src is a PcapLive (or any object with wait(timeout), read() and
+        getDrops()), read() returns (linktype, data) or None when no frame is
+        waiting. Yields (ts_ns, linktype, origLen, data) for a frame and a
+        tick (ts_ns, None, 0, None) at the start and at every window end,
+        so the idle windows are printed too. The time of a frame is the time
+        it was read, the frames are written to saver (a PcapWriter) as they
+        are, before any filter. Ends when the stop flag is set (signal or
+        remote STOP) and then sets cfg["ivSec"] to the part of the last
+        window that has passed, for its rates.
+        """
+
+        clock = clock or PcapMgr.makeClock()
+        ivNs = cfg["ivNs"]
+        useMap = cfg["procMap"] is not None
+        procFn = procFn or PcapMgr.buildProcMap
+        warned = False
+
+        now = int(clock() * 1000000000)
+        end = now + ivNs
+        lastMap = clock()
+        lastFlush = lastMap
+        if useMap:
+            cfg["procMap"] = procFn()
+
+        yield (now, None, 0, None)
+
+        while not PcapMgr._liveStop and not getattr(BpfMgr, "_tcp_stop", False):
+            now = int(clock() * 1000000000)
+            if now >= end:
+                end += ivNs * ((now - end) // ivNs + 1)
+                yield (now, None, 0, None)
+                if saver:
+                    saver.flush()
+                try:
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+                continue
+
+            ready = src.wait(min((end - now) / 1e9, 0.1))
+
+            if useMap and clock() - lastMap >= PcapMgr.PROC_REFRESH_SEC:
+                cfg["procMap"] = procFn()
+                lastMap = clock()
+
+            if not ready:
+                continue
+
+            for _ in xrange(PcapMgr.MAX_LIVE_BATCH):
+                item = src.read()
+                if item is None:
+                    break
+
+                link, data = item
+                ts = int(clock() * 1000000000)
+
+                if saver and not saver.full and not saver.error:
+                    saver.write(ts, data)
+                if saver and saver.full and not warned:
+                    warned = True
+                    PcapMgr._note(
+                        "stopped saving to '%s' because PCAPMAXMB was "
+                        "reached, the capture goes on" % saver.path,
+                        True,
+                    )
+
+                if ts >= end:
+                    end += ivNs * ((ts - end) // ivNs + 1)
+                yield (ts, link, len(data), data)
+
+            if saver and clock() - lastFlush >= 1:
+                saver.flush()
+                lastFlush = clock()
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+        passed = (int(clock() * 1000000000) - (end - ivNs)) / 1e9
+        if 0 < passed < cfg["ivSec"]:
+            cfg["ivSec"] = passed
+
+    @staticmethod
+    def _getLiveOpts(src):
+        """Check the options of the live capture, return a dict or None
+
+        Keys: iface (name or None for all interfaces), link (linktype of
+        the frames), save (path or None), maxBytes, noMap.
+        """
+
+        env = SysMgr.environList
+        liveKeys = ("PCAPSAVE", "PCAPMAXMB")
+
+        if src:
+            for key in liveKeys:
+                if key in env:
+                    SysMgr.printErr(
+                        "-q %s is only for live capture, it cannot be used "
+                        "with -I" % key
+                    )
+                    return None
+            for key in ("IFACE", "NOPROCMAP"):
+                if key in env:
+                    SysMgr.printWarn(
+                        "-q %s is ignored when reading a file" % key, True
+                    )
+            return {}
+
+        iface = link = None
+        if "IFACE" in env:
+            if len(env["IFACE"]) > 1:
+                SysMgr.printErr("only one interface can be given to IFACE")
+                return None
+            iface = env["IFACE"][0].strip()
+            link, err = PcapMgr.getIfaceLink(iface)
+            if err:
+                SysMgr.printErr(err)
+                return None
+        else:
+            link = PcapMgr.LINK_SLL
+
+        save = None
+        maxBytes = 0
+        if "PCAPSAVE" in env:
+            remote = SysMgr.remoteRun or hasattr(BpfMgr, "_tcp_stop")
+            if remote:
+                SysMgr.printErr(
+                    "-q PCAPSAVE is not available in a remote run, "
+                    "it would write a file on this device"
+                )
+                return None
+
+            save = env["PCAPSAVE"][-1].strip()
+            if not save or save == "SET":
+                save = "pcaptop.pcap"
+            if os.path.lexists(save):
+                SysMgr.printErr(
+                    "'%s' already exists, PCAPSAVE never overwrites a file, "
+                    "remove it or give another path" % save
+                )
+                return None
+
+            if "PCAPMAXMB" in env:
+                mb = UtilMgr.getEnvironNum(
+                    "PCAPMAXMB", False, None, False, True
+                )
+                if mb is None or mb <= 0:
+                    SysMgr.printErr(
+                        "wrong PCAPMAXMB, input a positive number of MB"
+                    )
+                    return None
+                maxBytes = mb << 20
+        elif "PCAPMAXMB" in env:
+            SysMgr.printErr("-q PCAPMAXMB needs -q PCAPSAVE")
+            return None
+
+        return {
+            "iface": iface,
+            "link": link,
+            "save": save,
+            "maxBytes": maxBytes,
+            "noMap": "NOPROCMAP" in env,
+        }
+
+    @staticmethod
+    def _printLiveSummary(live, saver, nrPkt, startTime):
+        """Print the totals of the live capture (to stderr with -J)"""
+
+        live.getDrops()
+        msg = "pcaptop: read %s packets in %.1f seconds" % (
+            UtilMgr.convNum(nrPkt),
+            time.time() - startTime,
+        )
+        if live.statOk:
+            msg += ", the kernel dropped %s of the %s packets it saw" % (
+                UtilMgr.convNum(live.drops),
+                UtilMgr.convNum(live.kernelPkts),
+            )
+        else:
+            msg += ", the number of the dropped packets is unknown"
+        if saver:
+            msg += ", saved %s packets (%s) to '%s'" % (
+                UtilMgr.convNum(saver.count),
+                UtilMgr.convSize2Unit(saver.size),
+                saver.path,
+            )
+            if saver.full:
+                msg += " (stopped by PCAPMAXMB)"
+            elif saver.error:
+                msg += " (stopped by an error)"
+        PcapMgr._note(msg)
+
+    @staticmethod
+    def doPcaptopCmd():
+        """Show top network flows (or a packet stream) of a live capture or
+        of a pcap file (-I <file>)"""
+
+        cfg = live = saver = None
+        nrPkt = 0
+        started = False
+        startTime = time.time()
+        try:
+            src = SysMgr.inputParam
+            opts = PcapMgr._getLiveOpts(src)
+            if opts is None:
+                return
+
+            if src:
+                label = os.path.basename(src)
+            else:
+                label = opts["iface"] or "any"
+
+            cfg = PcapMgr._getCfg(label)
+            if not cfg:
+                return
+
+            if not src:
+                if cfg["snoop"] or opts["noMap"]:
+                    cfg["procMap"] = None
+                else:
+                    cfg["procMap"] = {}
+                live = PcapLive(opts["iface"], opts["link"])
+                if not live.open():
+                    live = None
+                    return
+
+                if opts["save"]:
+                    # nanosecond magic: the frames have ns timestamps #
+                    saver = PcapWriter(
+                        opts["save"],
+                        opts["link"],
+                        nano=True,
+                        maxBytes=opts["maxBytes"],
+                        exclusive=True,
+                    )
+                    if saver.error:
+                        return
+
+                cfg["labelKey"] = "iface"
+                cfg["tickStart"] = True
+                cfg["maxEmpty"] = sys.maxsize
+                cfg["dropCb"] = live.getDrops
+
+                PcapMgr._liveStop = False
+                if SysMgr.isSignalAvailable():
+                    for sig in (signal.SIGINT, signal.SIGTERM):
+                        try:
+                            SysMgr.setSignalUnlessRegistered(
+                                sig, PcapMgr._liveSigHandler
+                            )
+                        except Exception:
+                            # not the main thread (remote run) #
+                            pass
+
+            # payload bytes and separators must not be converted #
+            SysMgr.encodeEnable = False
+
+            # the table is cut with ---more--- (and redrawn every window) only
+            # on a terminal in the top mode, everything else, including -Q
+            # (already a stream), prints all rows without clearing the screen #
+            if not SysMgr.outPath and not SysMgr.jsonEnable:
+                if (
+                    cfg["snoop"]
+                    or SysMgr.streamEnable
+                    or not sys.stdout.isatty()
+                ):
+                    SysMgr.setStream()
+
+            # the load of the system and of guider for the header #
+            if not cfg["snoop"] and not SysMgr.jsonEnable:
+                cfg["sysCb"] = PcapMgr._makeSysCb()
+                if src:
+                    try:
+                        cfg["fileSize"] = UtilMgr.convSize2Unit(
+                            os.path.getsize(src)
+                        )
+                    except Exception:
+                        pass
+
+            if cfg["snoop"] and not SysMgr.jsonEnable:
+                sep = "=" * SysMgr.lineLength
+                SysMgr.printPipe(sep)
+                SysMgr.printPipe(
+                    " %-15s  %-6s  %-22s -> %-22s  %6s  %s"
+                    % (
+                        "Time(UTC)",
+                        "Proto",
+                        "Src IP:Port",
+                        "Dst IP:Port",
+                        "Len",
+                        "Flags / L7 / Payload",
+                    )
+                )
+                SysMgr.printPipe(sep)
+
+            if live:
+                started = True
+                startTime = time.time()
+                nrPkt = PcapMgr.runWindows(
+                    PcapMgr.liveIter(live, cfg, saver), cfg
+                )
+            else:
+                nrPkt = PcapMgr.runWindows(PcapMgr.readPcap(src), cfg)
+                if not nrPkt and not SysMgr.errorOccurred:
+                    SysMgr.printErr("no packet found in '%s'" % src)
+        except KeyboardInterrupt:
+            pass
+        except SystemExit:
+            sys.exit(0)
+        except:
+            SysMgr.printErr("pcaptop failed", reason=True)
+        finally:
+            if (
+                cfg
+                and not cfg["snoop"]
+                and not SysMgr.jsonEnable
+                and SysMgr.outPath
+                and "NOSUMMARY" not in SysMgr.environList
+            ):
+                SysMgr.printProcBuffer()
+                SysMgr.clearProcBuffer()
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+            if live:
+                try:
+                    if started:
+                        PcapMgr._printLiveSummary(live, saver, nrPkt, startTime)
+                except Exception:
+                    pass
+                live.close()
+            if saver:
+                saver.flush()
+                saver.close()
+
+
+class PcapWriter(object):
+    """Classic pcap writer (little endian, fixed regardless of the host)
+
+    Never raises after construction: failures set .error (str) and the
+    object stops writing. When maxBytes (0 = unlimited) would be exceeded
+    the record is not written and .full becomes True (the file stays valid).
+    exclusive creates the file with mode 0600 and fails if the path exists.
+    """
+
+    def __init__(
+        self,
+        path,
+        linktype,
+        snaplen=65535,
+        nano=False,
+        maxBytes=0,
+        exclusive=False,
+    ):
+        self.path = path
+        self.snaplen = snaplen
+        self.nano = nano
+        self.maxBytes = maxBytes
+        self.full = False
+        self.error = None
+        self.count = 0
+        self.size = 0
+        self.fd = None
+
+        try:
+            if exclusive:
+                # never overwrite or follow an existing file, owner only #
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                flags |= getattr(os, "O_NOFOLLOW", 0)
+                self.fd = os.fdopen(os.open(path, flags, 0o600), "wb")
+            else:
+                self.fd = open(path, "wb")
+            magic = 0xA1B23C4D if nano else 0xA1B2C3D4
+            self.fd.write(
+                struct.pack("<IHHiIII", magic, 2, 4, 0, 0, snaplen, linktype)
+            )
+            self.size = 24
+        except Exception:
+            self._fail("failed to open '%s'" % path)
+
+    def _fail(self, msg):
+        self.error = "%s: %s" % (msg, sys.exc_info()[1])
+        SysMgr.printErr(self.error)
+        self.close()
+
+    def write(self, ts, data, origLen=None):
+        """Append one record, return True if written
+
+        ts: float = seconds since epoch, int = nanoseconds since epoch.
+        """
+
+        if self.error or self.full or not self.fd:
+            return False
+
+        caplen = min(len(data), self.snaplen)
+        if self.maxBytes and self.size + 16 + caplen > self.maxBytes:
+            self.full = True
+            return False
+
+        if isinstance(ts, float):
+            sec = int(ts)
+            frac = int(
+                round((ts - sec) * (1000000000 if self.nano else 1000000))
+            )
+        else:
+            sec, ns = divmod(int(ts), 1000000000)
+            frac = ns if self.nano else ns // 1000
+        limit = 1000000000 if self.nano else 1000000
+        if frac >= limit:
+            sec += 1
+            frac -= limit
+
+        orig = max(origLen or len(data), caplen)
+        try:
+            self.fd.write(struct.pack("<IIII", sec, frac, caplen, orig))
+            self.fd.write(data[:caplen])
+        except Exception:
+            self._fail("failed to write '%s'" % self.path)
+            return False
+
+        self.size += 16 + caplen
+        self.count += 1
+        return True
+
+    def flush(self):
+        if self.fd and not self.error:
+            try:
+                self.fd.flush()
+            except Exception:
+                self._fail("failed to flush '%s'" % self.path)
+
+    def close(self):
+        fd, self.fd = self.fd, None
+        if fd:
+            try:
+                fd.close()
+            except Exception:
+                pass
+
+
+class PcapLive(object):
+    """Packet capture source of pcaptop on an AF_PACKET socket
+
+    iface None opens one SOCK_DGRAM socket for all interfaces and builds the
+    16 bytes SLL (linktype 113) header of every frame from the address
+    recvfrom() returns, like 'tcpdump -i any'. A name binds a SOCK_RAW
+    socket to the interface, the frames then carry their own link header and
+    link is the linktype of PcapMgr.getIfaceLink(). A ready socket may be
+    given (sock) instead of being created, which is for tests.
+    """
+
+    ETH_P_ALL = 3
+    SOL_PACKET = 263
+    PACKET_STATISTICS = 6
+    RCVBUF = 4 << 20
+    BUFSIZE = 1 << 17
+    PACKET_OUTGOING = 4  # pkttype of the frames this host sent
+    ARPHRD_LOOPBACK = 772  # hatype of the loopback devices
+
+    def __init__(self, iface=None, link=None, sock=None):
+        self.iface = iface
+        self.link = link
+        self.sock = sock
+        self.dgram = iface is None
+        self.buf = bytearray(PcapLive.BUFSIZE)
+        self.poller = None
+        self.drops = 0  # kernel drops, summed up (the kernel resets them)
+        self.kernelPkts = 0  # packets the kernel saw, summed up
+        self.statOk = True
+        self.nrErr = 0
+        self.nrDup = 0  # outgoing copies of the loopback frames skipped
+
+    @staticmethod
+    def _errno(err):
+        eno = getattr(err, "errno", None)
+        if eno is None and getattr(err, "args", None):
+            eno = err.args[0]
+        return eno
+
+    def open(self):
+        """Create and bind the socket, return True, or print why not"""
+
+        if self.sock:
+            return True
+
+        skMod = PcapMgr._getSock()
+        try:
+            stype = skMod.SOCK_DGRAM if self.dgram else skMod.SOCK_RAW
+            sock = skMod.socket(
+                skMod.AF_PACKET, stype, skMod.htons(PcapLive.ETH_P_ALL)
+            )
+        except AttributeError:
+            SysMgr.printErr("AF_PACKET is not supported on this platform")
+            return False
+        except Exception:
+            err = sys.exc_info()[1]
+            eno = PcapLive._errno(err)
+            if eno in (errno.EPERM, errno.EACCES):
+                SysMgr.printErr(
+                    "failed to open a packet socket, need root or "
+                    "CAP_NET_RAW (running as %s); SELinux may also deny "
+                    "AF_PACKET, check 'dmesg | grep avc' or 'logcat -b all "
+                    "| grep avc'. Use -I <file> to read a file without "
+                    "privilege" % ("root" if SysMgr.isRoot() else "non-root")
+                )
+            elif eno == errno.EAFNOSUPPORT:
+                SysMgr.printErr(
+                    "failed to open a packet socket, this kernel has no "
+                    "AF_PACKET support (CONFIG_PACKET)"
+                )
+            else:
+                SysMgr.printErr("failed to open a packet socket: %s" % err)
+            return False
+
+        try:
+            sock.setblocking(False)
+            # the size is capped by net.core.rmem_max unless forced (root) #
+            for opt, size in (
+                (33, PcapLive.RCVBUF),
+                (skMod.SO_RCVBUF, 1 << 20),
+            ):
+                try:
+                    sock.setsockopt(skMod.SOL_SOCKET, opt, size)
+                    break
+                except Exception:
+                    pass
+            if self.iface:
+                sock.bind((self.iface, PcapLive.ETH_P_ALL))
+        except Exception:
+            SysMgr.printErr(
+                "failed to bind the packet socket to '%s': %s"
+                % (self.iface, sys.exc_info()[1])
+            )
+            sock.close()
+            return False
+
+        self.sock = sock
+        return True
+
+    def wait(self, timeout):
+        """Return True if a frame may be read within timeout seconds
+
+        poll() is used because select() cannot watch a fd >= 1024.
+        """
+
+        try:
+            if self.poller is None:
+                selMod = SysMgr.getPkg("select")
+                self.poller = selMod.poll()
+                self.poller.register(self.sock.fileno(), selMod.POLLIN)
+            return bool(self.poller.poll(int(timeout * 1000)))
+        except Exception:
+            # EINTR of a signal on old pythons #
+            return False
+
+    def read(self):
+        """Return (linktype, data) of the next frame or None if none waits"""
+
+        while True:
+            try:
+                size, addr = self.sock.recvfrom_into(self.buf)
+            except Exception:
+                err = sys.exc_info()[1]
+                eno = PcapLive._errno(err)
+                if eno in (errno.EAGAIN, errno.EINTR):
+                    return None
+                elif eno in (
+                    errno.ENETDOWN,
+                    errno.ENXIO,
+                    errno.ENODEV,
+                    errno.ENOBUFS,
+                    errno.ENOMEM,
+                ):
+                    # the interface went away or the kernel is short of #
+                    # memory #
+                    self.nrErr += 1
+                    return None
+                raise
+
+            # the loopback delivers every frame twice, as the outgoing copy #
+            # and as the received one: keep the received one only (the way #
+            # libpcap does), the other interfaces show both directions #
+            if (
+                addr[2] == PcapLive.PACKET_OUTGOING
+                and addr[3] == PcapLive.ARPHRD_LOOPBACK
+            ):
+                self.nrDup += 1
+                continue
+            break
+
+        data = bytes(self.buf[:size])
+        if self.dgram:
+            return PcapMgr.LINK_SLL, PcapMgr.makeSll(addr) + data
+        return self.link, data
+
+    def getDrops(self):
+        """Return the packets the kernel dropped since the last call
+
+        The kernel resets its counters when they are read, so the totals
+        are summed up in self.drops/self.kernelPkts. Returns None when the
+        counters are not available.
+        """
+
+        if not self.statOk or not self.sock:
+            return None
+        try:
+            raw = self.sock.getsockopt(
+                PcapLive.SOL_PACKET, PcapLive.PACKET_STATISTICS, 8
+            )
+            pkts, drops = struct.unpack("II", raw)
+        except Exception:
+            self.statOk = False
+            return None
+        self.kernelPkts += pkts
+        self.drops += drops
+        return drops
+
+    def close(self):
+        sock, self.sock = self.sock, None
+        if sock:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
 class BpfMgr(object):
     """eBPF-based tracing using direct BPF syscall (no external dependencies)"""
 
@@ -163926,14 +167212,21 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def _buildPortProcMap():
+    def _buildPortProcMap(includeV6=False, netDir="/proc/net", procDir="/proc"):
         """Build (proto, local_port) -> (comm, pid) mapping via /proc/net/tcp|udp + /proc/<pid>/fd/.
 
         Used by bpfpkttop and bpfpktsnoop to annotate flows with the owning process.
         Returns dict keyed by (proto_int, local_port_int) -> (comm_str, pid_int).
+        The defaults give the IPv4 only mapping of bpfpkttop; pcaptop passes
+        includeV6 to add tcp6/udp6 in the same /proc scan (netDir and procDir
+        exist so a test can point to a synthetic tree).
         """
         inode_port = {}
-        for proto, path in ((6, "/proc/net/tcp"), (17, "/proc/net/udp")):
+        tables = [(6, "tcp"), (17, "udp")]
+        if includeV6:
+            tables += [(6, "tcp6"), (17, "udp6")]
+        for proto, tname in tables:
+            path = "%s/%s" % (netDir, tname)
             try:
                 with open(path) as _f:
                     for line in _f:
@@ -163951,11 +167244,11 @@ class BpfMgr(object):
             return {}
         port_proc = {}
         try:
-            for pid_s in os.listdir("/proc"):
+            for pid_s in os.listdir(procDir):
                 if not pid_s.isdigit():
                     continue
                 try:
-                    fd_dir = "/proc/%s/fd" % pid_s
+                    fd_dir = "%s/%s/fd" % (procDir, pid_s)
                     comm = SysMgr.getComm(pid_s, default="")
                     pid_i = int(pid_s)
                     for fn in os.listdir(fd_dir):

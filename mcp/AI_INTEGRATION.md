@@ -124,7 +124,7 @@ The MCP server process is completely transparent — you never interact with it 
 | `systemMonitor` | CPU/memory/IO/thread monitoring | top, ttop, mtop, vtop, disktop |
 | `bpfTrace` | eBPF kernel/user tracing | bpfstacktop, bpfsyscalltop, bpfbinderlat |
 | `ftraceProfile` | ftrace/perf profiling | trtop, btop, ktop, funcrec |
-| `networkTrace` | TCP/packet tracing | bpftcpretrans, bpftcplife, bpfdroptop |
+| `networkTrace` | TCP/packet tracing | bpftcpretrans, bpftcplife, bpfdroptop, pcaptop |
 | `androidPerf` | Android Perfetto/Binder/ATrace | perfetto, bdtop, logand, hprof |
 | `memoryAnalyze` | Memory leak/dup detection | checkdup, leaktop, leaktrace, mtrace |
 | `visualize` | Flame graphs, charts, histograms, latency histograms, bugrec dashboard | drawflame, drawcpu, drawscatter, drawlat, drawbug |
@@ -355,7 +355,22 @@ ask, chat, embed, rag, askai, askrun, aiperiodic
 
 ### Blocked -q Options
 `ASKAI`, `ASKRUN`, `AIPERIODIC`, `LLMPROVIDER`, `LLMMODEL`,
-`EXITCMD`, `PRINTCMD`, `DUPOUTPATH`, `OUTFILEUSER`, `OUTFILEPERM`
+`EXITCMD`, `PRINTCMD`, `DUPOUTPATH`, `OUTFILEUSER`, `OUTFILEPERM`,
+`PCAPSAVE`, `PCAPMAXMB` (pcaptop's pcap writer: PCAPSAVE is not available through MCP)
+
+(This list is abbreviated; the full set is `BLOCKED_OPTS` in `mcp/guider_catalog.py`.)
+
+### pcaptop payload warning
+`pcaptop` (under `networkTrace`) reads a live AF_PACKET capture (root or CAP_NET_RAW) or, with
+`input_file`, a pcap/pcapng file (optionally gzip/xz; no privilege needed). It shows the last
+packet with payload of each flow as an L7 summary (DNS, HTTP/1.x, TLS SNI) if decoded, followed by
+a `tcpdump -X` style hex/ASCII dump that starts at the IP header and ends `PAYLOADSIZE` bytes
+(default 64, max 1500) after the TCP/UDP header. A flow without payload (e.g. pure ACKs) shows the
+headers of its last packet instead. Payloads can contain passwords, tokens and other
+private data, and the whole result enters the AI conversation as is. MCP does not limit
+`PAYLOADSIZE` (same as the CLI); pass `extra_opts=["PAYLOADSIZE:0"]` when payloads are not
+needed. `input_file` goes through the same existence and sensitive-path checks as every other
+`input_file` (a denylist, not a sandbox).
 
 ### Concurrency Limits
 - Max 3 concurrent guider calls (`threading.Semaphore(3)`)

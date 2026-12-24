@@ -160,7 +160,7 @@ _TARGET_PID_COLON_EXTRACTOR_COMMANDS = {"iotest", "fadvise"}
 # catalog exposure, but is listed here too so the guard stays correct if that
 # classification ever changes.
 _INPUT_FILE_SPAWNS_PROCESS_COMMANDS = {
-    "top", "ttop", "atop", "wtop", "ctop", "ntop", "rtop", "ptop",
+    "top", "ttop", "atop", "wtop", "ctop", "ntop", "rtop", "pmutop",
     "mtop", "disktop", "stacktop", "contop", "ftop", "trtop", "bgtop",
 }
 
