@@ -139,9 +139,10 @@ _MAIN_ARG_COLON_PATH_EXTRACTORS = {
 }
 
 # Commands whose target/target_pid (-g) is a raw filesystem path rather than a PID/COMM when main_arg is
-# absent (doWatch, doSync, doFlush fall back to -g). Checked unconditionally: non-path values never match
-# _is_sensitive_path()'s markers.
-_TARGET_PID_PATH_COMMANDS = {"watch", "fetop", "sync", "flush"}
+# absent (doSync, doFlush fall back to -g). Checked unconditionally: non-path values never match
+# _is_sensitive_path()'s markers. watch/fetop's doWatch() has the same -g fallback, but its value is the
+# colon-compound "PATH:EVENT:FILE:CMD" spec, so it goes through the colon extractors below instead.
+_TARGET_PID_PATH_COMMANDS = {"sync", "flush"}
 
 # iotest/fadvise's doIoTest()/doFadvise() have the identical
 # "elif SysMgr.filterGroup:" fallback as sync/watch above, but unlike
@@ -152,16 +153,23 @@ _TARGET_PID_PATH_COMMANDS = {"watch", "fetop", "sync", "flush"}
 # primitive). Reuses the same extractor functions from
 # _MAIN_ARG_COLON_PATH_EXTRACTORS rather than duplicating the OP:PATH
 # parsing logic.
-_TARGET_PID_COLON_EXTRACTOR_COMMANDS = {"iotest", "fadvise"}
+_TARGET_PID_COLON_EXTRACTOR_COMMANDS = {"iotest", "fadvise", "watch", "fetop"}
 
 # For these, input_file (-I) is not read: SysMgr.createWatchList() (via the shared runTaskTop() loop) splits
 # it on commas and execs each item. A path denylist cannot make an exec target safe, so input_file is
 # rejected outright; normal monitoring does not use it. bgtop is blocked from
 # catalog exposure, but is listed here too so the guard stays correct if that
-# classification ever changes.
+# classification ever changes. ktop is listed for the same reason: runKernelTop()
+# can return to the shared loop, where createWatchList() would exec input_file.
+# The doTrace() commands below likewise fall back to input_file as the command
+# to launch and trace when main_arg is absent, so they are listed here as well
+# as in _MAIN_ARG_SPAWNS_PROCESS_COMMANDS.
 _INPUT_FILE_SPAWNS_PROCESS_COMMANDS = {
     "top", "ttop", "atop", "wtop", "ctop", "ntop", "rtop", "pmutop",
     "mtop", "disktop", "stacktop", "contop", "ftop", "trtop", "bgtop",
+    "ktop",
+    "utop", "pytop", "utrace", "btrace", "strace", "pytrace", "sigtrace",
+    "stat", "mtrace", "btop", "systop", "kstop",
 }
 
 # SysMgr.doTrace() (these 12 commands) treats main_arg as a command to launch and trace
@@ -368,6 +376,31 @@ class GuiderAdapter:
             envelope["error"] = f"unknown command '{command}'. Use guiderHelp to list."
             return envelope
 
+        # Reject leading-dash values for every field _build_common_args()
+        # emits as its own argv token. guider.py's parseOption() treats ANY
+        # argv token starting with '-' as a new option (the preceding flag
+        # just gets an empty value), so main_arg="-o/path" or
+        # target_pid="-c<cmd>" injects options the adapter never exposes
+        # (-o output path, -c custom command, -C config load, -k signal,
+        # ...) and bypasses BLOCKED_OPTS, the spawn rejections and the path
+        # denylist below. input_file/input_files are exempt: they are
+        # realpath()'d to absolute paths before reaching argv. A relative
+        # path that genuinely starts with '-' can be written "./-name".
+        for _field, _value in (
+            ("main_arg", main_arg),
+            ("target_pid", target_pid),
+            ("device_id", device_id),
+            ("draw_format", draw_format),
+            ("draw_layout", draw_layout),
+            ("output_dir", output_dir),
+        ):
+            if _value and _value.startswith("-"):
+                envelope["error"] = (
+                    f"{_field} may not start with '-' — guider would parse "
+                    "it as an option, not a value"
+                )
+                return envelope
+
         # andcmd's sub-command is a positional arg, so it bypasses BLOCKED_OPTS; enforce its allowlist here.
         # Normalize like AndroidMgr.checkAndCmd() (split on ':', then upper()). checkAndCmd() comma-splits main_arg
         # and runs every item, so check each one or "GETSELINUX:1,GRANTPERM:..." slips through.
@@ -509,26 +542,32 @@ class GuiderAdapter:
                     envelope["error"] = f"main_arg path is blocked for security reasons: {candidate}"
                     return envelope
 
-        # watch/fetop's main_arg format is "PATH:EVENT:FILE:CMD" — a
+        # watch/fetop's spec format is "PATH:EVENT:FILE:CMD" — a
         # non-empty CMD field is executed verbatim (execvp, no shell, but
         # full command control) by SysMgr.runFileCmd() whenever the watched
         # path/event/file matches. There's no way to sanitize an arbitrary
         # command string, so the CMD field itself is rejected outright
-        # rather than validated — plain path/glob main_args (no colons, or
+        # rather than validated — plain path/glob specs (no colons, or
         # fewer than 4 fields) are untouched. Checked per comma-separated
         # item (matching guider.py's own per-item processing) rather than
         # a merged whole-string colon count, since the latter's safety
         # against a bypass is coincidental rather than structural.
-        if main_arg and command in ("watch", "fetop"):
-            for _item in main_arg.split(","):
-                parts = _item.split(":", 3)
-                if len(parts) == 4 and parts[3].strip():
-                    envelope["error"] = (
-                        f"command '{command}' does not allow a CMD field in "
-                        "main_arg (PATH:EVENT:FILE:CMD) — arbitrary command "
-                        "execution risk"
-                    )
-                    return envelope
+        # target_pid is checked too: doWatch() falls back to filterGroup
+        # (-g) as the spec list when main_arg is absent, so a CMD field
+        # there reaches the same runFileCmd() sink.
+        if command in ("watch", "fetop"):
+            for _field, _value in (("main_arg", main_arg), ("target_pid", target_pid)):
+                if not _value:
+                    continue
+                for _item in _value.split(","):
+                    parts = _item.split(":", 3)
+                    if len(parts) == 4 and parts[3].strip():
+                        envelope["error"] = (
+                            f"command '{command}' does not allow a CMD field in "
+                            f"{_field} (PATH:EVENT:FILE:CMD) — arbitrary command "
+                            "execution risk"
+                        )
+                        return envelope
 
         # req's main_arg can embed a local-file-read-and-exfiltrate marker
         # (DATAFILE:/JSONFILE:/FILE:name:path/@@@FILE:...@@@/@@@BIN:...@@@)
@@ -1042,6 +1081,13 @@ class GuiderAdapter:
             # BLOCKED_OPTS — a single leading space would defeat every
             # entry in that set at once.
             opt = opt.strip()
+            # The joined -q value is its own argv token, so a leading '-'
+            # turns it into a fresh option (and leaves -q empty) — the
+            # same injection as a dash-leading main_arg. Later items sit
+            # behind commas inside that token and cannot do this.
+            if opt.startswith("-"):
+                warnings.append(f"blocked option: {opt}")
+                continue
             key = opt.split(":")[0].upper()
             if key in BLOCKED_OPTS:
                 warnings.append(f"blocked option: {opt}")
