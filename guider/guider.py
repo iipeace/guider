@@ -8834,6 +8834,21 @@ class UtilMgr(object):
         return lo
 
     @staticmethod
+    def bisect_right(a, x, lo=0, hi=None):
+        # copied from python standard library bisect.py #
+        if lo < 0:
+            raise ValueError("lo must be non-negative")
+        if not hi:
+            hi = len(a)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if x < a[mid]:
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
+
+    @staticmethod
     def getFlagBit(vlist, flist):
         num = 0
 
@@ -132124,13 +132139,10 @@ class FuncPerfMgr(object):
             # binary-search for CFA rules covering this address
             """ the first frame is the sampled PC itself: when it is exactly a function start, the FDE starting there
             applies (the plain search would pick the previous function's FDE) """
-            idx = (
-                UtilMgr.bisect_left(
-                    indexes,
-                    lookup_key + (1 if pcIsSlot and len(frames) == 1 else 0),
-                )
-                - 1
-            )
+            if len(frames) == 1:
+                idx = UtilMgr.bisect_right(indexes, lookup_key) - 1
+            else:
+                idx = UtilMgr.bisect_left(indexes, lookup_key) - 1
 
             """ PLT stubs have no FDE (idx can be -1 or point at the preceding function) and never touch LR or SP, so
             the live LR is the return address of a first frame inside one. """
@@ -132189,7 +132201,10 @@ class FuncPerfMgr(object):
             # recover callee-saved registers and return address from stack
             expType = ElfAnalyzer.RegisterRule.EXPRESSION
             valExpType = ElfAnalyzer.RegisterRule.VAL_EXPRESSION
+            valOffType = ElfAnalyzer.RegisterRule.VAL_OFFSET
+            regType = ElfAnalyzer.RegisterRule.REGISTER
             new_regs = list(dwarf_regs)
+            recovered = set()
             for reg_num, reg_rule in rule.items():
                 if not isinstance(reg_num, int):
                     continue
@@ -132198,6 +132213,22 @@ class FuncPerfMgr(object):
                         val = read_stack(cfa + reg_rule[argIdx])
                         if val is not None and reg_num < len(new_regs):
                             new_regs[reg_num] = val
+                            recovered.add(reg_num)
+                    elif (
+                        reg_rule[0] == valOffType
+                        and reg_rule[argIdx] is not None
+                    ):
+                        # the value itself is CFA + offset; do not dereference
+                        if reg_num < len(new_regs):
+                            new_regs[reg_num] = cfa + reg_rule[argIdx]
+                            recovered.add(reg_num)
+                    elif (
+                        reg_rule[0] == regType and reg_rule[argIdx] is not None
+                    ):
+                        src = reg_rule[argIdx]
+                        if reg_num < len(new_regs) and src < len(dwarf_regs):
+                            new_regs[reg_num] = dwarf_regs[src]
+                            recovered.add(reg_num)
                     elif reg_rule[0] in (expType, valExpType):
                         val, ok = FuncPerfMgr._evalDWOP(
                             reg_rule[argIdx],
@@ -132211,16 +132242,19 @@ class FuncPerfMgr(object):
                                 val = read_stack(val)
                             if val is not None and reg_num < len(new_regs):
                                 new_regs[reg_num] = val
+                                recovered.add(reg_num)
                 except Exception:
                     pass
 
-            # get return address (RIP rule points to saved RA on the stack)
+            # get return address from the recovered RA register value; the
+            # loop above already applied the rule type (OFFSET dereferences
+            # CFA + arg, VAL_OFFSET is CFA + arg itself, EXPRESSION and
+            # VAL_EXPRESSION evaluate, REGISTER copies another register)
             rip_rule = rule.get(RIP_DWARF)
             if rip_rule:
                 try:
-                    rarg = rip_rule[argIdx]
-                    if rarg is not None:
-                        ret_ip = read_stack(cfa + rarg)
+                    if RIP_DWARF in recovered:
+                        ret_ip = new_regs[RIP_DWARF]
                         # AArch64 PAC: strip top 16-bit signature when RA_SIGN_STATE=1
                         if RIP_DWARF == 30 and ret_ip and (ret_ip >> 48):
                             if rule.get("ra_sign_state", 0):
@@ -192795,7 +192829,7 @@ typedef struct {
             )
             return _getRetAddr()
 
-        idx = UtilMgr.bisect_left(indexes, foffset) - 1
+        idx = UtilMgr.bisect_right(indexes, foffset) - 1
         faddr = indexes[idx]
 
         _sv = fobj.mergedSymTable.get(sym)
@@ -192858,6 +192892,7 @@ typedef struct {
         """
 
         argIdx = ElfAnalyzer.RegisterRule.ARG
+        recovered = set()
         for num, value in rule.items():
             try:
                 if not isinstance(num, (int, long)):
@@ -192865,9 +192900,39 @@ typedef struct {
                 offset = value[argIdx]
                 if offset is None:
                     continue
-                rval = readMem(cfa + offset)
+                rtype = value[ElfAnalyzer.RegisterRule.TYPE]
+                if rtype == ElfAnalyzer.RegisterRule.OFFSET:
+                    rval = readMem(cfa + offset)
+                elif rtype == ElfAnalyzer.RegisterRule.VAL_OFFSET:
+                    # the value itself is CFA + offset; do not dereference
+                    rval = cfa + offset
+                elif rtype == ElfAnalyzer.RegisterRule.REGISTER:
+                    rval = getattr(self.regs, self.archRegList[offset])
+                elif rtype in (
+                    ElfAnalyzer.RegisterRule.EXPRESSION,
+                    ElfAnalyzer.RegisterRule.VAL_EXPRESSION,
+                ):
+                    dwarfRegs = [
+                        getattr(self.regs, r, 0) for r in self.archRegList
+                    ]
+                    rval, ok = FuncPerfMgr._evalDWOP(
+                        offset,
+                        cfa,
+                        dwarfRegs,
+                        getattr(self, "wordSize", 8),
+                        readMem,
+                    )
+                    if not ok:
+                        continue
+                    if rtype == ElfAnalyzer.RegisterRule.EXPRESSION:
+                        rval = readMem(rval)
+                else:
+                    continue
+                if rval is None:
+                    continue
                 reg = self.archRegList[num]
                 setattr(self.regs, reg, rval)
+                recovered.add(num)
             except SystemExit:
                 sys.exit(0)
             except:
@@ -192880,16 +192945,12 @@ typedef struct {
         self.setSP(cfa)
 
         if pcIdx in rule:
-            roffset = rule[pcIdx][argIdx]
-            if roffset is None:
+            if rule[pcIdx][argIdx] is None:
                 return _getRetAddr()
 
-            try:
-                return readMem(cfa + roffset)
-            except SystemExit:
-                sys.exit(0)
-            except:
-                pass
+            # the loop above already applied the rule type to the PC register
+            if pcIdx in recovered:
+                return getattr(self.regs, self.archRegList[pcIdx])
         elif self.isAARCH64:
             # 39-bit Virtual Addressing for AARCH64 #
             return self.lr & 0x7FFFFFFFFF
