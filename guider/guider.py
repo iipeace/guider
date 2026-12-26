@@ -7,7 +7,7 @@ __module__ = "guider"
 __credits__ = "Peace Lee"
 __license__ = "GPLv2"
 __version__ = "3.9.9"
-__revision__ = "261224"
+__revision__ = "261226"
 __maintainer__ = "Peace Lee"
 __email__ = "iipeace5@gmail.com"
 __repository__ = "https://github.com/iipeace/guider"
@@ -72380,7 +72380,10 @@ Common Examples:
     - Use debug info without compression
         # {0:1} {1:1} {2:1} -q NODEBUGCOMP
 
-    - Force .eh_frame (DWARF) even when .sframe section exists
+    - Prefer .sframe over .eh_frame (default: .eh_frame; .sframe loads faster but PLT rules can be less accurate with some binutils)
+        # {0:1} {1:1} {2:1} -e D -q SFRAME
+
+    - Never use .sframe, even as the only frame section (it wins over SFRAME; kept for compatibility)
         # {0:1} {1:1} {2:1} -e D -q NOSFRAME
 
     - Apply DWARF file filter
@@ -129920,12 +129923,12 @@ Key Value List:
                 SysMgr.jsonData["general"]["mem"]["refault"] = convSize(
                     refaultPages * SysMgr.PAGESIZE
                 )
-                SysMgr.jsonData["general"]["mem"][
-                    "refaultAnon"
-                ] = convSize(refaultAnon * SysMgr.PAGESIZE)
-                SysMgr.jsonData["general"]["mem"][
-                    "refaultFile"
-                ] = convSize(refaultFile * SysMgr.PAGESIZE)
+                SysMgr.jsonData["general"]["mem"]["refaultAnon"] = convSize(
+                    refaultAnon * SysMgr.PAGESIZE
+                )
+                SysMgr.jsonData["general"]["mem"]["refaultFile"] = convSize(
+                    refaultFile * SysMgr.PAGESIZE
+                )
                 SysMgr.jsonData["general"]["mem"]["steal"] = convSize(
                     stealPages * SysMgr.PAGESIZE
                 )
@@ -131729,15 +131732,20 @@ class FuncPerfMgr(object):
                 continue
             callchain = []
             pid = int(s.get("pid", "0"))
+            leaf = True  # the first user IP is the sampled PC, not a return address
             for addr in ips:
                 if not addr or addr < 0x1000:
                     continue
                 is_kernel = addr >= 0x8000000000000000
                 try:
-                    sym, dso = FuncPerfMgr._resolveIP(addr, pid, is_kernel)
+                    sym, dso = FuncPerfMgr._resolveIP(
+                        addr, pid, is_kernel, exact=leaf and not is_kernel
+                    )
                 except Exception:
                     sym, dso = "0x%x" % addr, "unknown"
                 callchain.append({"sym": sym, "dso": dso})
+                if not is_kernel:
+                    leaf = False
             s["callchain"] = callchain
 
     @staticmethod
@@ -131766,13 +131774,13 @@ class FuncPerfMgr(object):
         return callchain
 
     @staticmethod
-    def _resolveIP(ip, pid, is_kernel=None):
+    def _resolveIP(ip, pid, is_kernel=None, exact=False):
         """Resolve an instruction pointer to (symbol, dso) tuple"""
         if is_kernel is None:
             is_kernel = ip >= 0x8000000000000000
         if is_kernel:
             return FuncPerfMgr._lookupKsym(ip), "kernel"
-        return FuncPerfMgr._lookupUserSym(ip, pid)
+        return FuncPerfMgr._lookupUserSym(ip, pid, exact=exact)
 
     @staticmethod
     def _loadKallsyms():
@@ -131902,6 +131910,17 @@ class FuncPerfMgr(object):
                 elif op == 0x25:  # DW_OP_shr
                     b, a = stack.pop(), stack.pop()
                     stack.append(a >> b)
+                elif op == 0x2A:  # DW_OP_ge
+                    """used by the .plt CFI of x86_64 (a >= b, signed compare on address-sized values)"""
+                    b, a = stack.pop(), stack.pop()
+                    bits = (ptr_size or 8) * 8
+                    mask = (1 << bits) - 1
+                    sbit = 1 << (bits - 1)
+                    a &= mask
+                    b &= mask
+                    a = a - (1 << bits) if a & sbit else a
+                    b = b - (1 << bits) if b & sbit else b
+                    stack.append(1 if a >= b else 0)
                 elif 0x30 <= op <= 0x4F:  # DW_OP_lit0 .. DW_OP_lit31
                     stack.append(op - 0x30)
                 elif 0x50 <= op <= 0x6F:  # DW_OP_reg0 .. DW_OP_reg31
@@ -132013,6 +132032,19 @@ class FuncPerfMgr(object):
         frames = []
         prev_cfa = 0
 
+        """ AArch64: the PC overwrote the DWARF 30 slot above, so the real LR (x30) is kept here. It is the return address
+        of the first frame wherever that frame has not saved it yet (leaf function, prologue, epilogue, PLT stub). """
+        first_lr = 0
+        pcIsSlot = (
+            RIP_DWARF == 30
+            and len(perf_regs) > 30
+            and _PERF_TO_DWARF[FuncPerfMgr._PERF_IP_IDX] == RIP_DWARF
+        )
+        if pcIsSlot:
+            first_lr = perf_regs[30]
+            if first_lr < 0x1000:
+                first_lr = 0
+
         for _ in range(max_frames):
             ip = dwarf_regs[RIP_DWARF]
             if not ip or ip < 0x1000:
@@ -132076,8 +132108,8 @@ class FuncPerfMgr(object):
                         ):
                             dwarf_regs[RIP_DWARF] = ret_ip
                             dwarf_regs[RSP_DWARF] = fp + 2 * PTR_SIZE
-                            if saved_fp and saved_fp > fp:
-                                dwarf_regs[RFP_DWARF] = saved_fp
+                            # a null saved FP ends the chain: keeping the old FP would read the same record again #
+                            dwarf_regs[RFP_DWARF] = saved_fp if saved_fp else 0
                             continue
                     break
 
@@ -132090,7 +132122,32 @@ class FuncPerfMgr(object):
                 lookup_key = ip
 
             # binary-search for CFA rules covering this address
-            idx = UtilMgr.bisect_left(indexes, lookup_key) - 1
+            """ the first frame is the sampled PC itself: when it is exactly a function start, the FDE starting there
+            applies (the plain search would pick the previous function's FDE) """
+            idx = (
+                UtilMgr.bisect_left(
+                    indexes,
+                    lookup_key + (1 if pcIsSlot and len(frames) == 1 else 0),
+                )
+                - 1
+            )
+
+            """ PLT stubs have no FDE (idx can be -1 or point at the preceding function) and never touch LR or SP, so
+            the live LR is the return address of a first frame inside one. """
+            if first_lr and len(frames) == 1:
+                _shdr = fobj.attr.get("sectionHeader", {})
+                _inPlt = False
+                for _sn in (".plt", ".plt.got", ".plt.sec", ".iplt"):
+                    _sh = _shdr.get(_sn)
+                    if _sh and _sh["addr"] <= lookup_key < (
+                        _sh["addr"] + _sh["size"]
+                    ):
+                        _inPlt = True
+                        break
+                if _inPlt:
+                    dwarf_regs[RIP_DWARF] = first_lr
+                    continue
+
             if idx < 0:
                 break
             faddr = indexes[idx]
@@ -132175,6 +132232,18 @@ class FuncPerfMgr(object):
                             continue
                 except Exception:
                     pass
+            elif first_lr and len(frames) == 1:
+                """No rule for the return address in the first frame means LR still holds it (frameless leaf,
+                before the prologue saved it, or after the epilogue restored it); the FP chain would skip the
+                caller."""
+                ret_ip = first_lr
+                # AArch64 PAC: strip top 16-bit signature when RA_SIGN_STATE=1
+                if (ret_ip >> 48) and rule.get("ra_sign_state", 0):
+                    ret_ip &= 0x0000FFFFFFFFFFFF
+                new_regs[RIP_DWARF] = ret_ip
+                new_regs[RSP_DWARF] = cfa
+                dwarf_regs = new_regs
+                continue
 
             # DWARF return-address read failed (CFA out of range or bad rule).
             # Try FP chain as a last resort before giving up this frame.
@@ -132189,8 +132258,8 @@ class FuncPerfMgr(object):
                 ):
                     dwarf_regs[RIP_DWARF] = ret_ip_fp
                     dwarf_regs[RSP_DWARF] = fp + 2 * PTR_SIZE
-                    if saved_fp and saved_fp > fp:
-                        dwarf_regs[RFP_DWARF] = saved_fp
+                    # a null saved FP ends the chain: keeping the old FP would read the same record again #
+                    dwarf_regs[RFP_DWARF] = saved_fp if saved_fp else 0
                     continue
             break
 
@@ -132755,7 +132824,7 @@ class FuncPerfMgr(object):
         return None
 
     @staticmethod
-    def _lookupUserSym(ip, pid, use_libdwfl=False):
+    def _lookupUserSym(ip, pid, use_libdwfl=False, exact=False):
         """Resolve a user-space IP to (symbol, dso) via libdwfl or ElfAnalyzer.
 
         use_libdwfl=True is set only by resolveUserStack (BPF context), where the
@@ -132763,7 +132832,7 @@ class FuncPerfMgr(object):
         fperf and other callers leave use_libdwfl=False to avoid loading libdwfl.
         """
         # Cross-interval IP→symbol cache: avoid repeated ELF/dwfl lookup for same IP
-        cache_key = (pid, ip)
+        cache_key = (pid, ip, True) if exact else (pid, ip)
         cached = FuncPerfMgr._ip_sym_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -132817,7 +132886,9 @@ class FuncPerfMgr(object):
                         in_elf_va = ip
                     else:
                         in_elf_va = ip - (lo - off)
-                    sym_name, _size = elf_obj.getSymbolByOffset(in_elf_va)
+                    sym_name, _size = elf_obj.getSymbolByOffset(
+                        in_elf_va, exact=exact
+                    )
                     if sym_name and sym_name != "??":
                         result = sym_name, path
                         break
@@ -133533,7 +133604,8 @@ class PcapMgr(object):
 
     @staticmethod
     def _getTcpFlagTbl():
-        if PcapMgr._tcpFlagTbl is None:
+        tbl = PcapMgr._tcpFlagTbl
+        if tbl is None:
             tbl = []
             for val in xrange(256):
                 tbl.append(
@@ -133546,7 +133618,7 @@ class PcapMgr(object):
                     )
                 )
             PcapMgr._tcpFlagTbl = tbl
-        return PcapMgr._tcpFlagTbl
+        return tbl
 
     @staticmethod
     def _ip6Fmt(words):
@@ -134285,7 +134357,9 @@ class PcapMgr(object):
 
         paySize = PcapMgr.DEF_PAYLOAD_SIZE
         if "PAYLOADSIZE" in env:
-            val = UtilMgr.getEnvironNum("PAYLOADSIZE", False, None, False, True)
+            val = UtilMgr.getEnvironNum(
+                "PAYLOADSIZE", False, None, False, True
+            )
             if val is None or val < 0:
                 SysMgr.printErr(
                     "wrong PAYLOADSIZE, input an integer between 0 and %d"
@@ -134351,7 +134425,9 @@ class PcapMgr(object):
         )
 
         flt = cfg["flt"]
-        if flt and not PcapMgr._matchFilter(flt, proto, src, sport, dst, dport):
+        if flt and not PcapMgr._matchFilter(
+            flt, proto, src, sport, dst, dport
+        ):
             agg["filtered"] += 1
             return
 
@@ -134647,9 +134723,13 @@ class PcapMgr(object):
             )
         )
         if drops is not None:
-            summ = summ.rstrip("\n") + " | Drops: %s\n" % UtilMgr.convNum(drops)
+            summ = summ.rstrip("\n") + " | Drops: %s\n" % UtilMgr.convNum(
+                drops
+            )
         if skipped:
-            summ += " (%d empty windows skipped before this window)\n" % skipped
+            summ += (
+                " (%d empty windows skipped before this window)\n" % skipped
+            )
 
         out = hdr + summ + sep + "\n"
         out += (
@@ -134691,7 +134771,10 @@ class PcapMgr(object):
                 if pay and pay[0]:
                     line += "    %s\n" % pay[0][:width]
                 line += "".join(
-                    ["%s\n" % hl for hl in PcapMgr.fmtHexAscii(dump, len(dump))]
+                    [
+                        "%s\n" % hl
+                        for hl in PcapMgr.fmtHexAscii(dump, len(dump))
+                    ]
                 )
 
             # a flow (its row and its dump) is one unit: it is printed as a
@@ -134716,7 +134799,10 @@ class PcapMgr(object):
             if hidden:
                 msg += "%d more flows hidden" % hidden
             if cutLines:
-                msg += "%s%d dump lines cut" % (", " if hidden else "", cutLines)
+                msg += "%s%d dump lines cut" % (
+                    ", " if hidden else "",
+                    cutLines,
+                )
             SysMgr.addPrint(msg + "; use -Q to show all)\n", 1, force=True)
         else:
             if not items:
@@ -134750,11 +134836,14 @@ class PcapMgr(object):
                 PcapMgr.LINK_NAMES.get(lk, "link%s" % lk)
                 for lk in cfg.get("links", [])
             ]
-            res += " [File: %s] [Link: %s] [Start: %s UTC] [Read: %s pkts]\n" % (
-                cfg["fileSize"],
-                "/".join(links) or "-",
-                PcapMgr._fmtDate(cfg["first"]),
-                UtilMgr.convNum(cfg.get("nrPkt", 0)),
+            res += (
+                " [File: %s] [Link: %s] [Start: %s UTC] [Read: %s pkts]\n"
+                % (
+                    cfg["fileSize"],
+                    "/".join(links) or "-",
+                    PcapMgr._fmtDate(cfg["first"]),
+                    UtilMgr.convNum(cfg.get("nrPkt", 0)),
+                )
             )
         return res
 
@@ -135014,7 +135103,10 @@ class PcapMgr(object):
             with open("%s/type" % base) as fd:
                 arphrd = int(fd.read().strip())
         except Exception:
-            return None, "failed to read the link type of interface '%s'" % name
+            return (
+                None,
+                "failed to read the link type of interface '%s'" % name,
+            )
 
         link = PcapMgr.ARPHRD_LINK.get(arphrd)
         if link is None:
@@ -135131,7 +135223,9 @@ class PcapMgr(object):
 
         yield (now, None, 0, None)
 
-        while not PcapMgr._liveStop and not getattr(BpfMgr, "_tcp_stop", False):
+        while not PcapMgr._liveStop and not getattr(
+            BpfMgr, "_tcp_stop", False
+        ):
             now = int(clock() * 1000000000)
             if now >= end:
                 end += ivNs * ((now - end) // ivNs + 1)
@@ -135434,7 +135528,9 @@ class PcapMgr(object):
             if live:
                 try:
                     if started:
-                        PcapMgr._printLiveSummary(live, saver, nrPkt, startTime)
+                        PcapMgr._printLiveSummary(
+                            live, saver, nrPkt, startTime
+                        )
                 except Exception:
                     pass
                 live.close()
@@ -167212,7 +167308,9 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def _buildPortProcMap(includeV6=False, netDir="/proc/net", procDir="/proc"):
+    def _buildPortProcMap(
+        includeV6=False, netDir="/proc/net", procDir="/proc"
+    ):
         """Build (proto, local_port) -> (comm, pid) mapping via /proc/net/tcp|udp + /proc/<pid>/fd/.
 
         Used by bpfpkttop and bpfpktsnoop to annotate flows with the owning process.
@@ -204806,6 +204904,18 @@ class ElfAnalyzer(object):
     SFRAME_FRE_DATAWORD_1B = 0
     SFRAME_FRE_DATAWORD_2B = 1
     SFRAME_FRE_DATAWORD_4B = 2
+    SFRAME_FDE_TYPE_DEFAULT = 0
+    SFRAME_FDE_TYPE_FLEX = 1
+    SFRAME_PCTYPE_INC = 0
+    SFRAME_PCTYPE_MASK = 1
+    # FDE record size per version: V1 17, V2 20, V3 16(index only) #
+    SFRAME_FDE_STRIDE = {1: 17, 2: 20, 3: 16}
+    # max number of FRE rows that PCMASK FDEs may be unrolled into per section #
+    SFRAME_MAX_MASK_ROWS = 65536
+    # defined flags per version: V3 dropped SFRAME_F_FRAME_POINTER #
+    SFRAME_VER_FLAGS = {1: 0x7, 2: 0x7, 3: 0x5}
+    # little-endian ABIs defined by the spec: AArch64-LE, AMD64 #
+    SFRAME_SUPPORTED_ABIS = (2, 3)
     # DWARF register numbers per arch for SFrame unwinding #
     SFRAME_ARCH_REGS = {
         1: {"sp": 31, "fp": 29, "ra": 30},  # AArch64 BE
@@ -206516,25 +206626,33 @@ class ElfAnalyzer(object):
                 "failed to merge archives for '%s'" % self.path, True
             )
 
-    def getSymbolByOffset(self, offset, onlyFunc=True, reent=False):
+    def getSymbolByOffset(
+        self, offset, onlyFunc=True, reent=False, exact=False
+    ):
+        """exact=True: offset is an exact PC (e.g. a leaf frame), so an address that equals the end of one symbol and
+        the start of the next one belongs to the next one. The default keeps the end inclusive, which is right for a
+        return address after a call to a noreturn function that ends the caller.
+        """
         # Per-instance symbol cache — shared across all callers (utop, fperf, bpf, …)
         # Only cache non-recursive calls; reent=True is an internal archive sub-lookup.
         if not reent:
             _sc = getattr(self, "_sym_cache", None)
             if _sc is None:
                 self._sym_cache = _sc = {}
-            cache_key = (offset, onlyFunc)
+            cache_key = (offset, onlyFunc, exact)
             cached = _sc.get(cache_key)
             if cached is not None:
                 return cached
 
-        ret = self._getSymbolByOffsetImpl(offset, onlyFunc, reent)
+        ret = self._getSymbolByOffsetImpl(offset, onlyFunc, reent, exact)
 
         if not reent and len(_sc) < 1024:
             _sc[cache_key] = ret
         return ret
 
-    def _getSymbolByOffsetImpl(self, offset, onlyFunc=True, reent=False):
+    def _getSymbolByOffsetImpl(
+        self, offset, onlyFunc=True, reent=False, exact=False
+    ):
         # check archives #
         if not reent and hasattr(self, "archiveList") and self.archiveList:
             if self.sortedAddrTable is None or len(self.sortedAddrTable) == 0:
@@ -206547,7 +206665,7 @@ class ElfAnalyzer(object):
 
                 # get symbol info from embedded object #
                 eobj = ElfAnalyzer.getObject(epath)
-                ret = eobj.getSymbolByOffset(eoffset, onlyFunc)
+                ret = eobj.getSymbolByOffset(eoffset, onlyFunc, exact=exact)
                 return (ret[0] + "@" + epath, ret[1])
             else:
                 return "??@%s" % epath, "??"
@@ -206596,6 +206714,15 @@ class ElfAnalyzer(object):
                     maxAddr = addrTable[idx + 1]
 
                 if addrTable[idx] <= offset <= maxAddr:
+                    # an exact PC at the end address is the start of the next symbol #
+                    if (
+                        exact
+                        and offset == maxAddr
+                        and idx + 1 < len(addrTable)
+                        and addrTable[idx + 1] == offset
+                    ):
+                        idx += 1
+                        continue
                     return symTable[idx][0] + addStr, size
 
                 idx += 1
@@ -207063,22 +207190,43 @@ class ElfAnalyzer(object):
     def parseSFrame(self, fd, sh_offset_idx, debug=False, printer=None):
         """
         Parse the .sframe section and populate dwarf CFAIndex/CFATable.
+        Returns True on success, or False (after a warning) if the section is
+        unsupported or malformed, so that the caller can fall back to the
+        other frame sections such as .eh_frame. Nothing is committed to
+        self.attr unless the whole section passes the checks.
         ref> https://sourceware.org/binutils/docs/sframe-spec.html
         """
+        try:
+            return self._parseSFrame(fd, sh_offset_idx, debug, printer)
+        except SystemExit:
+            sys.exit(0)
+        except Exception:
+            SysMgr.printWarn(
+                "failed to parse .sframe of %s" % self.path, reason=True
+            )
+            return False
+
+    def _parseSFrame(self, fd, sh_offset_idx, debug, printer):
         SFRAME_MAGIC = ElfAnalyzer.SFRAME_MAGIC
         SFRAME_F_FDE_FUNC_START_PCREL = (
             ElfAnalyzer.SFRAME_F_FDE_FUNC_START_PCREL
         )
         ARCH_REGS = ElfAnalyzer.SFRAME_ARCH_REGS
-        REG_OFFSET = (
-            ElfAnalyzer.RegisterRule.OFFSET
-        )  # "OFFSET" — matches FuncPerfMgr offType
+        REG_OFFSET = ElfAnalyzer.RegisterRule.OFFSET
+        REG_VAL_OFFSET = ElfAnalyzer.RegisterRule.VAL_OFFSET
+        REG_EXPR = ElfAnalyzer.RegisterRule.EXPRESSION
+        REG_VAL_EXPR = ElfAnalyzer.RegisterRule.VAL_EXPRESSION
         getCFARule = ElfAnalyzer.getCFARule
         makeRegRule = ElfAnalyzer.RegisterRule
+        unpackFrom = struct.unpack_from
 
-        # data-word byte sizes for each SFRAME_FRE_DATAWORD_* #
-        DW_BSIZE = {0: 1, 1: 2, 2: 4}
-        # ADDR_FMT and DW_SFMT are built after abi_arch is known (endianness-aware)
+        # byte size and struct code of each FRE start address type and
+        # of each data word type (SFRAME_FRE_TYPE_* / SFRAME_FRE_DATAWORD_*) #
+        ADDR_BSIZE = (1, 2, 4)
+        ADDR_FMT = ("B", "H", "I")
+        DW_BSIZE = (1, 2, 4)
+        DW_SFMT = ("b", "h", "i")
+        DW_UFMT = ("B", "H", "I")
         # human-readable ABI names #
         ABI_NAME = {
             1: "AArch64-BE",
@@ -207087,16 +207235,90 @@ class ElfAnalyzer(object):
             4: "s390x",
             5: "RISC-V-LE",
         }
-        # DWARF reg number → short name per ABI #
+        # DWARF reg number -> short name per ABI #
         REG_NAME = {
-            1: {31: "SP", 29: "FP", 30: "LR"},
             2: {31: "SP", 29: "FP", 30: "LR"},
             3: {7: "SP", 6: "FP", 16: "RA"},
-            4: {15: "SP", 11: "FP", 14: "RA"},
-            5: {2: "SP", 8: "FP", 1: "RA"},
         }
+        HDR_SIZE = 28  # preamble(4) + abi,fp,ra,auxlen(4) + 5 * u32 #
 
         printable = debug and printer is not None
+
+        def _fail(reason):
+            SysMgr.printWarn(
+                "failed to use .sframe of %s because %s" % (self.path, reason)
+            )
+            return False
+
+        def _encSLEB(val):
+            out = bytearray()
+            while True:
+                b = val & 0x7F
+                val >>= 7
+                if (val == 0 and not b & 0x40) or (val == -1 and b & 0x40):
+                    out.append(b)
+                    return bytes(out)
+                out.append(b | 0x80)
+
+        def _flexRule(ctrl, off):
+            """Convert a flex FDE control/offset word pair to a rule."""
+            regP = ctrl & 0x1
+            derefP = (ctrl >> 1) & 0x1
+            if not regP:
+                # relative to CFA #
+                return makeRegRule(
+                    REG_OFFSET if derefP else REG_VAL_OFFSET, off
+                )
+            reg = ctrl >> 3
+            if reg >= 32:
+                return None
+            # DW_OP_breg<reg> offset: evaluated as an address when dereferenced #
+            expr = bytes(bytearray([0x70 + reg])) + _encSLEB(off)
+            return makeRegRule(REG_EXPR if derefP else REG_VAL_EXPR, expr)
+
+        def _unrollMask(idx, table, starts, func_start, func_size, rep_size):
+            """
+            Unroll the rows of a PCMASK FDE, whose FRE start offsets are
+            matched against (PC - func_start) % rep_size, into rows that are
+            ordered by PC like the rows of a PCINC FDE. Returns None after
+            a warning if the FDE is malformed or too big to be unrolled.
+            ref> sframe_find_fre()/sframe_fre_check_range_p() of libsframe
+            """
+            prev = -1
+            for start in starts:
+                if start >= rep_size or start <= prev:
+                    _fail(
+                        "FDE %d has the PCMASK FRE start %d that is not "
+                        "ascending in rep_size %d" % (idx, start, rep_size)
+                    )
+                    return None
+                prev = start
+
+            # the number of rows is bounded to keep memory and lookups small
+            # even if rep_size is tiny, so that it can not blow up #
+            nrBlock = (func_size + rep_size - 1) // rep_size
+            maskRows[0] += nrBlock * (len(table) + (1 if starts[0] else 0))
+            if maskRows[0] > ElfAnalyzer.SFRAME_MAX_MASK_ROWS:
+                _fail(
+                    "PCMASK FDEs are unrolled into more than %d rows"
+                    % ElfAnalyzer.SFRAME_MAX_MASK_ROWS
+                )
+                return None
+
+            funcEnd = func_start + func_size
+            unrolled = []
+            for blk in xrange(0, func_size, rep_size):
+                base = func_start + blk
+                # no FRE covers the head of each block #
+                if starts[0] > 0:
+                    unrolled.append({"pc": base, "cfa": None})
+                for start, row in zip(starts, table):
+                    if base + start >= funcEnd:
+                        break
+                    row = dict(row)
+                    row["pc"] = base + start
+                    unrolled.append(row)
+            return unrolled
 
         (
             _sh_name,
@@ -207111,72 +207333,70 @@ class ElfAnalyzer(object):
             _sh_entsize,
         ) = self.getSectionInfo(fd, sh_offset_idx)
 
+        # read the section, never more than what the file holds #
+        fd.seek(0, 2)
+        fsize = fd.tell()
+        if not sh_size or sh_offset >= fsize:
+            return _fail("the section is empty or out of the file")
         fd.seek(sh_offset)
+        data = fd.read(min(sh_size, fsize - sh_offset))
+        dlen = len(data)
 
-        # read preamble: magic(2) version(1) flags(1) #
-        raw = fd.read(4)
-        if len(raw) < 4:
-            return
-        magic = struct.unpack("<H", raw[0:2])[0]
+        # preamble: magic(2) version(1) flags(1) #
+        if dlen < 4:
+            return _fail("the section is truncated")
+        magic, version, flags = unpackFrom("<HBB", data, 0)
         if magic != SFRAME_MAGIC:
-            SysMgr.printWarn(
-                "invalid SFrame magic %04x for %s" % (magic, self.path)
+            if magic == ((SFRAME_MAGIC >> 8) | ((SFRAME_MAGIC & 0xFF) << 8)):
+                return _fail("big-endian SFrame is not supported")
+            return _fail("the magic %04x is invalid" % magic)
+        if version not in ElfAnalyzer.SFRAME_FDE_STRIDE:
+            return _fail("the version %d is not supported" % version)
+        if flags & ~ElfAnalyzer.SFRAME_VER_FLAGS[version]:
+            return _fail("the flags %02x are not supported" % flags)
+
+        # header: abi(1) fp_off(1s) ra_off(1s) auxhdr(1) num_fdes(4)
+        #         num_fres(4) fre_len(4) fdeoff(4) freoff(4) #
+        if dlen < HDR_SIZE:
+            return _fail("the header is truncated")
+        (
+            abi_arch,
+            fixed_fp,
+            fixed_ra,
+            auxhdr_len,
+            num_fdes,
+            _num_fres,
+            fre_len,
+            fdeoff,
+            freoff,
+        ) = unpackFrom("<BbbBIIIII", data, 4)
+        if abi_arch not in ElfAnalyzer.SFRAME_SUPPORTED_ABIS:
+            return _fail(
+                "the ABI %d(%s) is not supported"
+                % (abi_arch, ABI_NAME.get(abi_arch, "unknown"))
             )
-            return
-        version = raw[2]
-        flags = raw[3]
 
-        # read header body: abi(1) fp_off(1s) ra_off(1s) auxhdr(1)
-        #                   num_fdes(4) num_fres(4) fre_len(4)
-        #                   fdeoff(4) freoff(4) = 24 bytes total #
-        raw = fd.read(24)
-        if len(raw) < 24:
-            return
-        abi_arch = raw[0]
-        cfa_fixed_fp_offset = struct.unpack("b", bytes([raw[1]]))[0]
-        cfa_fixed_ra_offset = struct.unpack("b", bytes([raw[2]]))[0]
-        auxhdr_len = raw[3]
-        num_fdes = struct.unpack("<I", raw[4:8])[0]
-        fdeoff = struct.unpack("<I", raw[16:20])[0]
-        freoff = struct.unpack("<I", raw[20:24])[0]
-
-        # skip optional auxiliary header #
-        if auxhdr_len:
-            fd.read(auxhdr_len)
-
-        # file offsets of the two sub-sections relative to sh_offset #
-        hdr_end = fd.tell()
+        # sub-section offsets are relative to the end of the header #
+        hdr_end = HDR_SIZE + auxhdr_len
         fde_base = hdr_end + fdeoff
         fre_base = hdr_end + freoff
+        fre_end = fre_base + fre_len
+        fde_stride = ElfAnalyzer.SFRAME_FDE_STRIDE[version]
+        if (
+            fdeoff > freoff
+            or fde_base + num_fdes * fde_stride > dlen
+            or fre_end > dlen
+        ):
+            return _fail("the sub-sections exceed the section")
 
         pcrel = bool(flags & SFRAME_F_FDE_FUNC_START_PCREL)
-        # little-endian ABIs: AArch64-LE(2), AMD64(3), RISC-V-LE(5); big-endian: AArch64-BE(1), s390x(4)
-        endian = "<" if abi_arch in (2, 3, 5) else ">"
-        ADDR_FMT = {0: (1, "B"), 1: (2, endian + "H"), 2: (4, endian + "I")}
-        DW_SFMT = {0: "b", 1: endian + "h", 2: endian + "i"}
-        regs = ARCH_REGS.get(abi_arch, ARCH_REGS[3])  # default AMD64
+        regs = ARCH_REGS[abi_arch]
         sp_reg = regs["sp"]
         fp_reg = regs["fp"]
         ra_reg = regs["ra"]
-        reg_name = REG_NAME.get(abi_arch, REG_NAME[3])
+        reg_name = REG_NAME[abi_arch]
 
-        self.attr.setdefault("dwarf", {})
-        self.attr["dwarf"].setdefault("CFAIndex", [])
-        self.attr["dwarf"].setdefault("CFATable", {})
-        self.attr["dwarf"].setdefault("general", {})
-
-        cfaIndex = self.attr["dwarf"]["CFAIndex"]
-        cfaTable = self.attr["dwarf"]["CFATable"]
-        nrFDE = 0
-
-        # FDE record size: V2/V3 added func_rep_size(1B)+padding(2B) after
-        # func_info, growing the record from 17 to 20 bytes. Only bytes
-        # 0-16 (up to and including func_info) are ever read below, so a
-        # V1 object just needs the narrower stride to stay in sync -- with
-        # the old hardcoded 20, every V1 FDE read 3 bytes into the next
-        # record and every subsequent seek desynced further. #
-        fde_stride = 17 if version == ElfAnalyzer.SFRAME_VERSION_1 else 20
-
+        out = []
         if printable:
             maxLen = min(
                 SysMgr.lineLength,
@@ -207192,149 +207412,304 @@ class ElfAnalyzer(object):
             if flags & ElfAnalyzer.SFRAME_F_FDE_FUNC_START_PCREL:
                 flag_strs.append("PCREL")
             flag_str = "|".join(flag_strs) if flag_strs else "NONE"
-            abi_str = ABI_NAME.get(abi_arch, "UNKNOWN(%d)" % abi_arch)
-            printer(
+            out.append(
                 "\n[.sframe Section]\n%s\n"
                 "  version=%-2d  abi=%-10s  flags=%-20s  fdes=%s\n"
                 "  fixed_fp_offset=%-4d  fixed_ra_offset=%d\n%s"
                 % (
                     twoLineLoc,
                     version,
-                    abi_str,
+                    ABI_NAME[abi_arch],
                     flag_str,
                     UtilMgr.convNum(num_fdes),
-                    cfa_fixed_fp_offset,
-                    cfa_fixed_ra_offset,
+                    fixed_fp,
+                    fixed_ra,
                     oneLineLoc,
                 )
             )
-            printer(
+            out.append(
                 "%-5s  %-16s  %-8s  %-5s  %s"
                 % ("IDX", "FUNC_START", "SIZE", "FRES", "SYMBOL")
             )
 
-        for i in range(num_fdes):
-            """FDE record (binutils SFrame ABI): i32 func_start + u32 func_size + u32 func_start_fre_off + u32
-            func_num_fres + u8 func_info + u8 func_rep_size + u16 padding = 20 bytes total
-            """
-            fd.seek(fde_base + i * fde_stride)
-            raw = fd.read(fde_stride)
-            if len(raw) < fde_stride:
-                break
-            func_start_raw = struct.unpack("<i", raw[0:4])[0]
-            func_size = struct.unpack("<I", raw[4:8])[0]
-            fre_sub_off = struct.unpack("<I", raw[8:12])[0]
-            num_fres_for_func = struct.unpack("<I", raw[12:16])[0]
-            func_info = raw[16]
+        newIndex = []
+        newTable = {}
+        compEnable = "NODEBUGCOMP" not in SysMgr.environList
+        nrSkipFDE = 0
+        # every FRE takes 2 bytes at least, so the sum of FREs of valid FDEs
+        # can not exceed this and overlapping FDEs can not make us loop long #
+        maxFres = fre_len // 2
+        totFres = 0
+        maskRows = [0]
+
+        for i in xrange(num_fdes):
+            fde_pos = fde_base + i * fde_stride
+
+            if version == 3:
+                # index: i64 start + u32 size + u32 fre_off(16 bytes) #
+                start_raw, func_size, fre_off = unpackFrom(
+                    "<qII", data, fde_pos
+                )
+                fpos = fre_base + fre_off
+                # attribute: u16 num_fres + u8 info + u8 info2 + u8 rep(5) #
+                if fpos + 5 > fre_end:
+                    return _fail("FDE %d points out of the FRE area" % i)
+                num_fres, func_info, func_info2, rep_size = unpackFrom(
+                    "<HBBB", data, fpos
+                )
+                fpos += 5
+            else:
+                # i32 start + u32 size + u32 fre_off + u32 num_fres + u8 info
+                # (+ u8 rep_size + u16 padding in V2, which V1 does not have) #
+                start_raw, func_size, fre_off, num_fres, func_info = (
+                    unpackFrom("<iIIIB", data, fde_pos)
+                )
+                rep_size = 0
+                if version == 2:
+                    rep_size = unpackFrom("<B", data, fde_pos + 17)[0]
+                func_info2 = 0
+                fpos = fre_base + fre_off
+                if fpos > fre_end:
+                    return _fail("FDE %d points out of the FRE area" % i)
 
             # resolve function start VA #
             if pcrel:
-                field_va = sh_addr + (fde_base + i * fde_stride - sh_offset)
-                func_start = field_va + func_start_raw
+                func_start = sh_addr + fde_pos + start_raw
             else:
-                func_start = sh_addr + func_start_raw
+                func_start = sh_addr + start_raw
 
             fre_type = func_info & 0x0F  # bits 0-3: FRE addr size
-            fde_type = (func_info >> 4) & 0x0F  # bits 4-7: 0=PCREL, 1=PCINC
-            addr_bsize, addr_sfmt = ADDR_FMT.get(fre_type, (1, "B"))
+            pc_type = (func_info >> 4) & 0x01  # bit 4: 0=INC, 1=MASK
+            fde_type = func_info2 & 0x1F  # 0=default, 1=flex
 
-            fd.seek(fre_base + fre_sub_off)
+            if fre_type >= len(ADDR_BSIZE):
+                return _fail("FDE %d has unknown FRE type %d" % (i, fre_type))
 
             sym = self.addrTable.get(func_start, "")
 
             if printable:
-                printer(
-                    "%-5d  %016x  0x%-6x  %-5d  %s"
-                    % (i, func_start, func_size, num_fres_for_func, sym)
+                note = ""
+                if pc_type == ElfAnalyzer.SFRAME_PCTYPE_MASK:
+                    # FRE offsets below are relative to each rep_size block #
+                    note = " (PCMASK rep_size=%d)" % rep_size
+                elif fde_type not in (0, 1):
+                    note = " (FDE type %d: skipped)" % fde_type
+                out.append(
+                    "%-5d  %016x  0x%-6x  %-5d  %s%s"
+                    % (i, func_start, func_size, num_fres, sym, note)
                 )
 
-            table = []
-            for _ in range(num_fres_for_func):
-                # FRE: start_addr (1/2/4 B) + info (1 B) #
-                raw = fd.read(addr_bsize + 1)
-                if len(raw) < addr_bsize + 1:
-                    break
+            # unknown FDE types have unknown FRE layouts #
+            if fde_type not in (
+                ElfAnalyzer.SFRAME_FDE_TYPE_DEFAULT,
+                ElfAnalyzer.SFRAME_FDE_TYPE_FLEX,
+            ):
+                nrSkipFDE += 1
+                continue
 
-                fre_start_raw = struct.unpack(addr_sfmt, raw[:addr_bsize])[0]
-                fre_info = raw[addr_bsize]
-                cfa_base_reg_id = fre_info & 0x1
+            addr_bsize = ADDR_BSIZE[fre_type]
+            addr_fmt = "<" + ADDR_FMT[fre_type]
+
+            totFres += num_fres
+            if (
+                totFres > maxFres
+                or fpos + num_fres * (addr_bsize + 1) > fre_end
+            ):
+                return _fail("FDE %d has too many FREs" % i)
+
+            # a PCMASK FDE repeats its FREs for every rep_size block #
+            isMask = pc_type == ElfAnalyzer.SFRAME_PCTYPE_MASK
+            if isMask:
+                if not rep_size:
+                    return _fail("PCMASK FDE %d has no rep_size" % i)
+                starts = []
+
+            table = []
+            for _ in xrange(num_fres):
+                # FRE: start_addr (1/2/4 B) + info (1 B) + data words #
+                if fpos + addr_bsize + 1 > fre_end:
+                    return _fail("FDE %d has a truncated FRE" % i)
+                fre_start = unpackFrom(addr_fmt, data, fpos)[0]
+                fre_info = unpackFrom("B", data, fpos + addr_bsize)[0]
+                fpos += addr_bsize + 1
+
+                base_reg_id = fre_info & 0x1  # 0=FP, 1=SP
                 dw_count = (fre_info >> 1) & 0xF
                 dw_size_id = (fre_info >> 5) & 0x3
-                dw_bsize = DW_BSIZE.get(dw_size_id, 1)
-                dw_sfmt = DW_SFMT.get(dw_size_id, "b")
+                if dw_size_id >= len(DW_BSIZE):
+                    return _fail("FDE %d has a wrong data word size" % i)
+                dw_end = fpos + dw_count * DW_BSIZE[dw_size_id]
+                if dw_end > fre_end:
+                    return _fail("FDE %d has a truncated FRE" % i)
 
-                # read signed data words: [cfa_off, ra_off, fp_off, ...] #
-                data_words = []
-                for _ in range(dw_count):
-                    raw = fd.read(dw_bsize)
-                    if len(raw) < dw_bsize:
-                        break
-                    data_words.append(struct.unpack(dw_sfmt, raw)[0])
+                words = []
+                if dw_count:
+                    words = unpackFrom(
+                        "<%d%s" % (dw_count, DW_SFMT[dw_size_id]), data, fpos
+                    )
+                fpos = dw_end
 
-                # PCREL: all addrs relative to func_start
-                # PCINC: addr is delta from previous FRE (first FRE still from func_start)
-                if fde_type == 1 and table:
-                    pc = table[-1]["pc"] + fre_start_raw
+                # PCINC: start address is relative to the function start #
+                pc = func_start + fre_start
+                n = dw_count
+
+                # zero data word means that RA is undefined, which is the
+                # outermost frame; an empty CFA ends the unwinding #
+                if n == 0:
+                    row = {"pc": pc, "cfa": None}
+                elif fde_type == ElfAnalyzer.SFRAME_FDE_TYPE_FLEX:
+                    # [cfa ctrl, cfa off, (ra ctrl, ra off), (fp ctrl, fp off)]
+                    # a zero control word is a padding, i.e. no rule follows #
+                    uwords = unpackFrom(
+                        "<%d%s" % (n, DW_UFMT[dw_size_id]),
+                        data,
+                        dw_end - n * DW_BSIZE[dw_size_id],
+                    )
+                    cfa = None
+                    if n >= 2 and uwords[0] & 0x1:
+                        if (uwords[0] >> 3) < 32:
+                            if (uwords[0] >> 1) & 0x1:
+                                cfa = getCFARule(
+                                    None,
+                                    None,
+                                    bytes(bytearray([0x70 + (uwords[0] >> 3)]))
+                                    + _encSLEB(words[1])
+                                    + b"\x06",
+                                )
+                            else:
+                                cfa = getCFARule(
+                                    uwords[0] >> 3, words[1], None
+                                )
+                    row = {"pc": pc, "cfa": cfa}
+
+                    idx = 2
+                    for reg, fixed in ((ra_reg, fixed_ra), (fp_reg, fixed_fp)):
+                        rule = None
+                        if idx < n:
+                            if uwords[idx] and idx + 1 < n:
+                                rule = _flexRule(uwords[idx], words[idx + 1])
+                                idx += 2
+                            else:
+                                idx += 1
+                        if rule is None and fixed:
+                            rule = makeRegRule(REG_OFFSET, fixed)
+                        if rule is not None:
+                            row[reg] = rule
                 else:
-                    pc = func_start + fre_start_raw
-                cfa_reg = fp_reg if cfa_base_reg_id else sp_reg
-                n = len(
-                    data_words
-                )  # actual words read (may be < dw_count on truncated data)
-                cfa_offset = data_words[0] if n >= 1 else 0
-                row = {"pc": pc, "cfa": getCFARule(cfa_reg, cfa_offset, None)}
+                    # default FDE: [cfa, (ra), (fp)] where RA is fixed by
+                    # the ABI if the header has a fixed RA offset, then
+                    # FP is the second one #
+                    cfa_reg = sp_reg if base_reg_id else fp_reg
+                    row = {
+                        "pc": pc,
+                        "cfa": getCFARule(cfa_reg, words[0], None),
+                    }
 
-                # RA is data_words[1]; fall back to section-wide fixed offset.
-                # Use RegisterRule.OFFSET ("OFFSET") so FuncPerfMgr offType check passes. #
-                if n >= 2:
-                    row[ra_reg] = makeRegRule(REG_OFFSET, data_words[1])
-                elif cfa_fixed_ra_offset:
-                    row[ra_reg] = makeRegRule(REG_OFFSET, cfa_fixed_ra_offset)
+                    ra_off = fixed_ra
+                    if not ra_off and n >= 2:
+                        ra_off = words[1]
+                    if ra_off:
+                        row[ra_reg] = makeRegRule(REG_OFFSET, ra_off)
 
-                # FP is data_words[2]; fall back to section-wide fixed offset #
-                if n >= 3:
-                    row[fp_reg] = makeRegRule(REG_OFFSET, data_words[2])
-                elif cfa_fixed_fp_offset:
-                    row[fp_reg] = makeRegRule(REG_OFFSET, cfa_fixed_fp_offset)
+                    fp_off = fixed_fp
+                    fp_idx = 1 if fixed_ra else 2
+                    if not fp_off and n > fp_idx:
+                        fp_off = words[fp_idx]
+                    if fp_off:
+                        row[fp_reg] = makeRegRule(REG_OFFSET, fp_off)
 
                 table.append(row)
+                if isMask:
+                    starts.append(fre_start)
 
                 if printable:
                     # CFA expression: CFA = <reg> +/- <offset> #
-                    cfa_rname = reg_name.get(cfa_reg, "r%d" % cfa_reg)
-                    cfa_str = "CFA=%s%+d" % (cfa_rname, cfa_offset)
-                    # RA / FP expressions #
+                    cfa = row["cfa"]
+                    if not cfa:
+                        cfa_str = "RA undefined" if n == 0 else "CFA=?"
+                    elif cfa[ElfAnalyzer.CFARule.EXPR]:
+                        cfa_str = "CFA=expr"
+                    else:
+                        cfa_str = "CFA=%s%+d" % (
+                            reg_name.get(
+                                cfa[ElfAnalyzer.CFARule.REG],
+                                "r%d" % cfa[ElfAnalyzer.CFARule.REG],
+                            ),
+                            cfa[ElfAnalyzer.CFARule.OFFSET],
+                        )
                     extra = []
-                    ra_rule = row.get(ra_reg)
-                    if ra_rule:
-                        ra_rname = reg_name.get(ra_reg, "r%d" % ra_reg)
-                        extra.append("%s@CFA%+d" % (ra_rname, ra_rule[1]))
-                    fp_rule = row.get(fp_reg)
-                    if fp_rule and fp_reg != ra_reg:
-                        fp_rname = reg_name.get(fp_reg, "r%d" % fp_reg)
-                        extra.append("%s@CFA%+d" % (fp_rname, fp_rule[1]))
-                    printer(
+                    for reg in (ra_reg, fp_reg):
+                        rule = row.get(reg)
+                        if not rule:
+                            continue
+                        rname = reg_name.get(reg, "r%d" % reg)
+                        if rule[0] == REG_OFFSET:
+                            extra.append("%s@CFA%+d" % (rname, rule[1]))
+                        elif rule[0] == REG_VAL_OFFSET:
+                            extra.append("%s=CFA%+d" % (rname, rule[1]))
+                        else:
+                            extra.append("%s=expr" % rname)
+                    out.append(
                         "       +%04x  %-14s  %s"
-                        % (fre_start_raw, cfa_str, "  ".join(extra))
+                        % (fre_start, cfa_str, "  ".join(extra))
                     )
 
-            if func_start > 0 and table:
-                cfaIndex.append(func_start)
-                if "NODEBUGCOMP" not in SysMgr.environList:
-                    cfaTable[func_start] = UtilMgr.compObj(table)
-                else:
-                    cfaTable[func_start] = table
-                nrFDE += 1
+            if isMask and table:
+                table = _unrollMask(
+                    i, table, starts, func_start, func_size, rep_size
+                )
+                if table is None:
+                    return False
 
-        cfaIndex.sort()
-        self.attr["dwarf"]["general"]["nrFDE"] = nrFDE
+            if func_start > 0 and table:
+                newIndex.append(func_start)
+                newTable[func_start] = (
+                    UtilMgr.compObj(table) if compEnable else table
+                )
+
+        # nothing usable, let the caller fall back to other frame info #
+        if not newIndex:
+            return _fail("it has no usable FDE")
+
+        # the section image is not needed anymore, so release it before
+        # the results are committed to lower the peak memory #
+        data = None
+
+        self.attr.setdefault("dwarf", {})
+        self.attr["dwarf"].setdefault("CFAIndex", [])
+        self.attr["dwarf"].setdefault("CFATable", {})
+        self.attr["dwarf"].setdefault("general", {})
+
+        # adopt the new containers if nothing is stored yet to avoid
+        # holding a second copy of them while merging #
+        newIndex.sort()
+        if self.attr["dwarf"]["CFAIndex"]:
+            cfaIndex = self.attr["dwarf"]["CFAIndex"]
+            cfaIndex.extend(newIndex)
+            cfaIndex.sort()
+        else:
+            self.attr["dwarf"]["CFAIndex"] = newIndex
+        if self.attr["dwarf"]["CFATable"]:
+            self.attr["dwarf"]["CFATable"].update(newTable)
+        else:
+            self.attr["dwarf"]["CFATable"] = newTable
+        self.attr["dwarf"]["general"]["nrFDE"] = len(newIndex)
         self.attr["dwarf"]["general"]["nrCIE"] = 0
 
         if printable:
-            printer(
-                "\n%s\n< Total FDE: %s >\n%s"
-                % (oneLineLoc, UtilMgr.convNum(nrFDE), twoLineLoc)
+            out.append(
+                "\n%s\n< Total FDE: %s (skipped: %s) >\n%s"
+                % (
+                    oneLineLoc,
+                    UtilMgr.convNum(len(newIndex)),
+                    UtilMgr.convNum(nrSkipFDE),
+                    twoLineLoc,
+                )
             )
+            for line in out:
+                printer(line)
+
+        return True
 
     def getString(self, strtable, start=0, retlen=False):
         if not strtable:
@@ -209771,11 +210146,46 @@ Section header string table index: %d
 
         # check frame section #
         sectionHeader = self.attr["sectionHeader"]
+        sframeDone = False
         if (
-            ".sframe" in sectionHeader
+            SysMgr.dwarfEnable
+            and e_shsframe >= 0
+            and ".sframe" in sectionHeader
             and sectionHeader[".sframe"]["type"] != "NOBITS"
+            # NOSFRAME always wins over SFRAME #
             and "NOSFRAME" not in SysMgr.environList
+            # honor TARGETSECT like the other frame sections so that
+            # the build-id lookup pass does not parse it needlessly #
+            and _isValidSect(".sframe")
         ):
+            # .eh_frame is the default; .sframe is used only when requested
+            # by SFRAME or when there is no other frame section at all #
+            useSframe = "SFRAME" in SysMgr.environList
+            if not useSframe:
+                useSframe = True
+                for fname in (".eh_frame", ".debug_frame", ".zdebug_frame"):
+                    if (
+                        fname in sectionHeader
+                        and sectionHeader[fname]["type"] != "NOBITS"
+                    ):
+                        useSframe = False
+                        break
+                if useSframe:
+                    SysMgr.printInfo(
+                        "use .sframe for '%s' because it has no .eh_frame "
+                        "and .debug_frame (-q NOSFRAME to disable)" % self.path
+                    )
+
+            # unsupported or broken .sframe falls back to the sections below #
+            if useSframe:
+                sframeDone = self.parseSFrame(
+                    fd,
+                    e_shoff + e_shentsize * e_shsframe,
+                    debug=debug,
+                    printer=printer if debug else None,
+                )
+
+        if sframeDone:
             frameSectName = "sframe"
             e_shframe = -1
         elif (
@@ -209802,83 +210212,71 @@ Section header string table index: %d
 
         # parse frame section based on detected type #
         self.attr["dwarfsymTable"] = {}
-        if (
-            SysMgr.dwarfEnable
-            and frameSectName == "sframe"
-            and e_shsframe >= 0
-        ):
-            self.parseSFrame(
-                fd,
-                e_shoff + e_shentsize * e_shsframe,
-                debug=debug,
-                printer=printer if debug else None,
-            )
-        elif SysMgr.dwarfEnable and e_shframe >= 0 and frameSectName:
 
-            def _getEncType(encoding):
-                if encoding == ENC_FLAGS["DW_EH_PE_omit"]:
-                    SysMgr.printErr(
-                        "failed to decode initial location for FDE"
-                    )
-                    return None, None, None
+        # these are shared by .eh_frame and .eh_frame_hdr, so they must be
+        # defined even if the frame section is .sframe or .debug_frame #
+        def _getEncType(encoding):
+            if encoding == ENC_FLAGS["DW_EH_PE_omit"]:
+                SysMgr.printErr("failed to decode initial location for FDE")
+                return None, None, None
 
-                basicEnc = encoding & 0x0F
-                encMod = encoding & 0xF0
+            basicEnc = encoding & 0x0F
+            encMod = encoding & 0xF0
 
-                DW_EH_ENCODING_MAP = ElfAnalyzer.DW_EH_ENCODING_MAP
-                if basicEnc in DW_EH_ENCODING_MAP:
-                    encFormat = DW_EH_ENCODING_MAP[basicEnc]
+            DW_EH_ENCODING_MAP = ElfAnalyzer.DW_EH_ENCODING_MAP
+            if basicEnc in DW_EH_ENCODING_MAP:
+                encFormat = DW_EH_ENCODING_MAP[basicEnc]
+            else:
+                encFormat = None
+
+            return basicEnc, encMod, encFormat
+
+        def _decodeAddr(addr, shaddr, offset, encoding):
+            if encoding == ENC_FLAGS["DW_EH_PE_absptr"]:
+                pass
+            elif encoding == ENC_FLAGS["DW_EH_PE_pcrel"]:
+                addr += shaddr + offset
+            elif encoding == ENC_FLAGS["DW_EH_PE_datarel"]:
+                addr += shaddr
+            else:
+                SysMgr.printWarn("failed to recognize modifier %x" % encoding)
+                raise ValueError("unknown modifier 0x%x" % encoding)
+            return addr
+
+        def _decodeData(encFormat, fd):
+            if encFormat == "DW_EH_PE_sdata4":
+                val = struct.unpack("i", fd.read(4))[0]
+            elif encFormat == "DW_EH_PE_sdata8":
+                val = struct.unpack("q", fd.read(8))[0]
+            elif encFormat == "DW_EH_PE_sdata2":
+                val = struct.unpack("h", fd.read(2))[0]
+            elif encFormat in ("DW_EH_PE_uleb128", "DW_EH_PE_sleb128"):
+                data = UtilMgr.readLEB128(fd)
+                data = data.decode("latin-1")
+                if encFormat == "DW_EH_PE_uleb128":
+                    val, nsize = UtilMgr.decodeULEB128(data)
                 else:
-                    encFormat = None
-
-                return basicEnc, encMod, encFormat
-
-            def _decodeAddr(addr, shaddr, offset, encoding):
-                if encoding == ENC_FLAGS["DW_EH_PE_absptr"]:
-                    pass
-                elif encoding == ENC_FLAGS["DW_EH_PE_pcrel"]:
-                    addr += shaddr + offset
-                elif encoding == ENC_FLAGS["DW_EH_PE_datarel"]:
-                    addr += shaddr
-                else:
-                    SysMgr.printWarn(
-                        "failed to recognize modifier %x" % encoding
-                    )
-                    raise ValueError("unknown modifier 0x%x" % encoding)
-                return addr
-
-            def _decodeData(encFormat, fd):
-                if encFormat == "DW_EH_PE_sdata4":
-                    val = struct.unpack("i", fd.read(4))[0]
-                elif encFormat == "DW_EH_PE_sdata8":
-                    val = struct.unpack("q", fd.read(8))[0]
-                elif encFormat == "DW_EH_PE_sdata2":
-                    val = struct.unpack("h", fd.read(2))[0]
-                elif encFormat in ("DW_EH_PE_uleb128", "DW_EH_PE_sleb128"):
-                    data = UtilMgr.readLEB128(fd)
-                    data = data.decode("latin-1")
-                    if encFormat == "DW_EH_PE_uleb128":
-                        val, nsize = UtilMgr.decodeULEB128(data)
-                    else:
-                        val, nsize = UtilMgr.decodeSLEB128(data)
-                elif encFormat == "DW_EH_PE_absptr":
-                    if self.is32Bit:
-                        val = struct.unpack("I", fd.read(4))[0]
-                    else:
-                        val = struct.unpack("Q", fd.read(8))[0]
-                elif encFormat == "DW_EH_PE_udata4":
+                    val, nsize = UtilMgr.decodeSLEB128(data)
+            elif encFormat == "DW_EH_PE_absptr":
+                if self.is32Bit:
                     val = struct.unpack("I", fd.read(4))[0]
-                elif encFormat == "DW_EH_PE_udata8":
-                    val = struct.unpack("Q", fd.read(8))[0]
-                elif encFormat == "DW_EH_PE_udata2":
-                    val = struct.unpack("H", fd.read(2))[0]
                 else:
-                    SysMgr.printWarn(
-                        "failed to recognize basic encoding %s" % encFormat
-                    )
-                    raise ValueError("unknown basic encoding %s" % encFormat)
+                    val = struct.unpack("Q", fd.read(8))[0]
+            elif encFormat == "DW_EH_PE_udata4":
+                val = struct.unpack("I", fd.read(4))[0]
+            elif encFormat == "DW_EH_PE_udata8":
+                val = struct.unpack("Q", fd.read(8))[0]
+            elif encFormat == "DW_EH_PE_udata2":
+                val = struct.unpack("H", fd.read(2))[0]
+            else:
+                SysMgr.printWarn(
+                    "failed to recognize basic encoding %s" % encFormat
+                )
+                raise ValueError("unknown basic encoding %s" % encFormat)
 
-                return val
+            return val
+
+        if SysMgr.dwarfEnable and e_shframe >= 0 and frameSectName:
 
             def _getAugData(string, table, pos, size):
                 if size == 0:
