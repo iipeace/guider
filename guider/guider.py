@@ -9749,22 +9749,26 @@ class UtilMgr(object):
 
     @staticmethod
     def convUnit2Sec(data, verb=True):
-        if str(data).isdigit():
-            ret = long(data)
-        elif data.upper().endswith("MS"):
-            ret = long(data[:-2]) / 1000.0
-        elif data.upper().endswith("US"):
-            ret = long(data[:-2]) / 1000000.0
-        elif data.upper().endswith("NS"):
-            ret = long(data[:-2]) / 1000000000.0
-        elif data.upper().endswith("PS"):
-            ret = long(data[:-2]) / 1000000000000.0
-        else:
-            ret = 0
+        s = str(data).strip()
+        if s.isdigit():
+            return long(s)
+
+        upper = s.upper()
+        try:
+            for suffix, scale in (
+                ("MS", 1000.0),
+                ("US", 1000000.0),
+                ("NS", 1000000000.0),
+                ("PS", 1000000000000.0),
+                ("S", 1.0),
+            ):
+                if upper.endswith(suffix):
+                    return float(s[: -len(suffix)]) / scale
+            return float(s)
+        except (ValueError, TypeError):
             if verb:
                 SysMgr.printErr("failed to convert '%s' to seconds" % data)
-
-        return ret
+            return 0
 
     @staticmethod
     def convUnit2Size(value, verb=True):
@@ -14556,7 +14560,7 @@ class NetworkMgr(object):
                 ret = sock.recv(3)
                 if ret is None:
                     continue
-                elif ret is False:
+                elif not ret:
                     raise Exception("no response")
                 else:
                     break
@@ -14576,7 +14580,7 @@ class NetworkMgr(object):
                         if ret is None:
                             time.sleep(0.001)
                             continue
-                        elif ret is False:
+                        elif not ret:
                             raise Exception("no response")
                         else:
                             break
@@ -14590,7 +14594,7 @@ class NetworkMgr(object):
                 if ret is None:
                     time.sleep(0.001)
                     continue
-                elif ret is False:
+                elif not ret:
                     raise Exception("no response")
                 else:
                     break
@@ -18160,6 +18164,9 @@ class Ext4Analyzer(object):
                         raw_data, offset, platform64=self.volume.platform64
                     )
 
+                    if dirent.rec_len <= 0:
+                        break
+
                     if dirent.file_type != InodeType.CHECKSUM:
                         yield (
                             decode_name(dirent.name),
@@ -18559,6 +18566,8 @@ class Ext4Analyzer(object):
         if filters is None:
             filters = []
 
+        visitedDirs = set()
+
         def _traverseItems(self, start, path, filters, verb):
             if start:
                 if isinstance(start, str):
@@ -18572,6 +18581,12 @@ class Ext4Analyzer(object):
             else:
                 start = self.volume.root
                 path = "/"
+
+            startInodeIdx = getattr(start, "inode_idx", None)
+            if startInodeIdx is not None:
+                if startInodeIdx in visitedDirs:
+                    return
+                visitedDirs.add(startInodeIdx)
 
             UtilMgr.printProgress()
 
@@ -35292,6 +35307,9 @@ class LLMMgr(object):
             If caching is enabled and server supports it, caches the system prompt
             """
             with self._lock:
+                sendTemperature = (
+                    temperature is not None or self.temperatureExplicit
+                )
                 if temperature is None:
                     temperature = self.temperature
                 requests_mod = SysMgr.getPkg("requests", isExit=False)
@@ -35333,10 +35351,11 @@ class LLMMgr(object):
                 payload = {
                     "model": self.model,
                     "max_tokens": maxTokens,
-                    "temperature": temperature,
                     "messages": messages,
                     "stream": useStream,
                 }
+                if sendTemperature:
+                    payload["temperature"] = temperature
 
                 """ Add system prompt as top-level field (Claude API requirement) - unless it was already injected above
                 as a cached message turn, since sending it both ways would double the token cost and defeat the point of
@@ -35464,6 +35483,9 @@ class LLMMgr(object):
             If caching is enabled and server supports it, caches conversation prefix
             """
             with self._lock:
+                sendTemperature = (
+                    temperature is not None or self.temperatureExplicit
+                )
                 if temperature is None:
                     temperature = self.temperature
                 requests_mod = SysMgr.getPkg("requests", isExit=False)
@@ -35486,10 +35508,11 @@ class LLMMgr(object):
                 payload = {
                     "model": self.model,
                     "max_tokens": maxTokens,
-                    "temperature": temperature,
                     "messages": messages,
                     "stream": useStream,
                 }
+                if sendTemperature:
+                    payload["temperature"] = temperature
 
                 # Add system prompt as top-level field (Claude API requirement)
                 if self.cacheSystemPrompt:
@@ -35764,6 +35787,9 @@ class LLMMgr(object):
             Gemini uses implicit caching automatically when systemInstruction is provided
             """
             with self._lock:
+                sendTemperature = (
+                    temperature is not None or self.temperatureExplicit
+                )
                 if temperature is None:
                     temperature = self.temperature
 
@@ -35779,8 +35805,9 @@ class LLMMgr(object):
                     "contents": [
                         {"role": "user", "parts": [{"text": fullPrompt}]}
                     ],
-                    "generationConfig": {"temperature": temperature},
                 }
+                if sendTemperature:
+                    payload["generationConfig"] = {"temperature": temperature}
 
                 """ send whenever a system prompt is set, regardless of caching - Gemini's REST systemInstruction field
                 has nothing to do with response caching, and gating it behind enableCache (default False) silently
@@ -35928,6 +35955,9 @@ class LLMMgr(object):
             Gemini implicitly caches systemInstruction across requests
             """
             with self._lock:
+                sendTemperature = (
+                    temperature is not None or self.temperatureExplicit
+                )
                 if temperature is None:
                     temperature = self.temperature
 
@@ -35943,8 +35973,9 @@ class LLMMgr(object):
 
                 payload = {
                     "contents": self.history + [userMsg],
-                    "generationConfig": {"temperature": temperature},
                 }
+                if sendTemperature:
+                    payload["generationConfig"] = {"temperature": temperature}
 
                 # see the identical comment in analyze() above - send
                 # whenever set, regardless of caching #
@@ -36231,6 +36262,9 @@ class LLMMgr(object):
             OpenAI uses implicit caching automatically for gpt-4o+ models
             """
             with self._lock:
+                sendTemperature = (
+                    temperature is not None or self.temperatureExplicit
+                )
                 if temperature is None:
                     temperature = self.temperature
 
@@ -36260,10 +36294,11 @@ class LLMMgr(object):
 
                 payload = {
                     "max_tokens": maxTokens,
-                    "temperature": temperature,
                     "stream": useStream,
                     "messages": messages,
                 }
+                if sendTemperature:
+                    payload["temperature"] = temperature
                 if useStream:
                     # This is an OpenAI-compatible endpoint: usage is only
                     # included in a stream chunk when explicitly requested.
@@ -36365,6 +36400,9 @@ class LLMMgr(object):
             OpenAI implicitly caches system prompts across requests
             """
             with self._lock:
+                sendTemperature = (
+                    temperature is not None or self.temperatureExplicit
+                )
                 if temperature is None:
                     temperature = self.temperature
 
@@ -36395,10 +36433,11 @@ class LLMMgr(object):
 
                 payload = {
                     "max_tokens": maxTokens,
-                    "temperature": temperature,
                     "stream": useStream,
                     "messages": messages,
                 }
+                if sendTemperature:
+                    payload["temperature"] = temperature
                 if useStream:
                     # This is an OpenAI-compatible endpoint: usage is only
                     # included in a stream chunk when explicitly requested.
@@ -38122,13 +38161,22 @@ class LLMMgr(object):
 
             def _msgText(msg):
                 """Extract the real text from a history entry, unwrapping
-                the list-of-content-block shape some providers use (e.g.
-                Claude's cache_control-tagged messages) instead of
-                stringifying the raw structure - shared by "history" and
+                the list-of-content-block shape (Claude cache_control) and
+                Gemini's parts list instead of returning empty text or
+                stringifying raw structures - shared by "history" and
                 "search" below so they stay consistent."""
-                content = msg.get("content", "")
+                content = msg.get("content")
+                if content is None:
+                    content = msg.get("parts", "")
                 if isinstance(content, list):
-                    return content[0].get("text", "") if content else ""
+                    pieces = []
+                    for item in content:
+                        if isinstance(item, dict):
+                            if not item.get("thought"):
+                                pieces.append(item.get("text", ""))
+                        elif isinstance(item, str):
+                            pieces.append(item)
+                    return "".join(pieces)
                 elif not isinstance(content, str):
                     return str(content)
                 return content
@@ -38816,6 +38864,11 @@ class LLMMgr(object):
             model = _resolvedKwargs.get("model")
             enableCache = LLMMgr._resolveCache(configSettings)
             temperature = LLMMgr._resolveTemperature(configSettings)
+            systemPrompt = (
+                LLMMgr._getEnvironValue("LLMSYSTEM")
+                or configSettings.get("system")
+                or os.getenv("LLM_SYSTEM")
+            )
 
             if not provider:
                 SysMgr.printErr("no LLM provider available")
@@ -38836,6 +38889,7 @@ class LLMMgr(object):
                 enableCache=enableCache,
                 temperature=temperature,
                 dataSource=None,
+                systemPrompt=systemPrompt,
             )
             sys.exit(exitCode)
 
@@ -38974,6 +39028,24 @@ class LLMMgr(object):
             int: 0=success, 1=error
         """
         try:
+            # Filter data by LLMKEYS if specified
+            llmKeys = LLMMgr._getEnvironValue("LLMKEYS")
+            if llmKeys and data and isinstance(data, dict):
+                keys = [k.strip() for k in llmKeys.split(":")]
+                filteredData = {k: data[k] for k in keys if k in data}
+
+                if filteredData:
+                    data = filteredData
+                    SysMgr.printInfo(
+                        "filtered to {0} key(s): {1}".format(
+                            UtilMgr.convNum(len(filteredData)),
+                            ", ".join(filteredData.keys()),
+                        )
+                    )
+                else:
+                    SysMgr.printErr("no valid keys found in LLMKEYS")
+                    return 1
+
             configSettings = LLMMgr._loadConfigSettings()
             provider, _resolvedKwargs = LLMMgr._resolveAskProvider(
                 {}, configSettings
@@ -40960,7 +41032,8 @@ class AndroidMgr(object):
                 r"(MEMORY_USED|PAGECACHE_OVERFLOW|MALLOC_SIZE):\s+(\d+)"
             ),
             "databases": re.compile(
-                r"\s*(\d+)\s+(\d+)\s*(\d*)\s*(\d+)/(\d+)/(\d+)\s+(.*)"
+                r"^\s*(\d+)\s+(\d+)(?:\s+(\d+))?\s+(\d+)/(\d+)/(\d+)\s+(.*)$",
+                re.M,
             ),
         }
 
@@ -68948,6 +69021,8 @@ Commands:
             return False
 
         pid = SysMgr.getTids(target, isThread=False)
+        if not pid:
+            return False
         if len(pid) > 1:
             SysMgr.printWarn(
                 "no support android app check for multiple processes [%s]"
@@ -68957,7 +69032,7 @@ Commands:
             return False
 
         exe = SysMgr.getExeName(pid[0])
-        return exe and "app_process" in exe.rsplit("/", 1)[1]
+        return bool(exe and "app_process" in os.path.basename(exe))
 
     @staticmethod
     def isKernelTask(pid):
@@ -99846,8 +99921,9 @@ Key Value List:
 
     @staticmethod
     def convCIDR(addr):
-        if addr in SysMgr.ipAddrCache:
-            return SysMgr.ipAddrCache[addr]
+        origAddr = addr
+        if origAddr in SysMgr.ipAddrCache:
+            return SysMgr.ipAddrCache[origAddr]
 
         addrList = []
 
@@ -99866,7 +99942,7 @@ Key Value List:
 
             retval = ".".join(addrList)
 
-        SysMgr.ipAddrCache[addr] = retval
+        SysMgr.ipAddrCache[origAddr] = retval
 
         return retval
 
@@ -104378,7 +104454,7 @@ Key Value List:
             except:
                 pass
 
-        def _onUpstream(netObj, value, response, sync=True):
+        def _onUpstream(connObj, value, response, sync=True):
             if not agentList:
                 connObj.send("NO_SERV_AGENT")
                 return
@@ -106922,28 +106998,28 @@ Key Value List:
     def doPrintSdFile():
         def _getAttr(fpath):
             try:
-                fd = open(fpath, "r")
+                with open(fpath, "r") as fd:
+                    lines = fd.readlines()
             except SystemExit:
                 sys.exit(0)
             except:
                 SysMgr.printOpenErr(fpath)
-                return
-
-            lines = fd.readlines()
+                return None
 
             attrList = {}
             for line in lines:
+                rawLine = line.rstrip("\r\n")
                 try:
-                    if line == "\n" or line.startswith(("#", "[")):
+                    if not rawLine or rawLine.startswith(("#", "[")):
                         continue
 
-                    name, value = line[:-1].split("=", 1)
+                    name, value = rawLine.split("=", 1)
                     attrList[name.strip()] = value.strip()
                 except SystemExit:
                     sys.exit(0)
                 except:
                     SysMgr.printWarn(
-                        "failed to parse line '%s'" % line[:-1], reason=True
+                        "failed to parse line '%s'" % rawLine, reason=True
                     )
 
             return attrList
@@ -106984,8 +107060,11 @@ Key Value List:
                     if os.path.islink(fpath):
                         continue
 
-                    busServiceList[node] = _getAttr(fpath)
-                    busServiceList[node]["path"] = fpath
+                    attrs = _getAttr(fpath)
+                    if attrs is None:
+                        continue
+                    attrs["path"] = fpath
+                    busServiceList[node] = attrs
 
         if not busServiceList and not filteredList:
             SysMgr.printErr("no service info")
@@ -115241,10 +115320,17 @@ Key Value List:
     @staticmethod
     def doExec():
         def _customxrange(start, end, step):
+            if step == 0:
+                return
             r = start
-            while r < end:
-                yield r
-                r += step
+            if step > 0:
+                while r < end:
+                    yield r
+                    r += step
+            else:
+                while r > end:
+                    yield r
+                    r += step
 
         def _exeCmd(cmd, seq=1, repeat=1):
             subprocess = SysMgr.getPkg("subprocess")
@@ -121521,11 +121607,12 @@ Key Value List:
 
         try:
             subprocess_pkg = SysMgr.getPkg("subprocess")
-            subprocess_pkg.Popen(
+            p = subprocess_pkg.Popen(
                 ["stty", "sane"],
                 stdout=subprocess_pkg.DEVNULL,
                 stderr=subprocess_pkg.DEVNULL,
             )
+            p.wait()
         except SystemExit:
             sys.exit(0)
         except:
@@ -121533,11 +121620,12 @@ Key Value List:
 
         try:
             subprocess_pkg = SysMgr.getPkg("subprocess")
-            subprocess_pkg.Popen(
+            p = subprocess_pkg.Popen(
                 ["stty", SysMgr.ttyData],
                 stdout=subprocess_pkg.DEVNULL,
                 stderr=subprocess_pkg.DEVNULL,
             )
+            p.wait()
         except SystemExit:
             sys.exit(0)
         except:
@@ -200265,7 +200353,13 @@ class EventAnalyzer(object):
                 len(eventData[key]["summary"]),
             )
             for idx, n in enumerate(
-                sorted(eventData[key]["summary"], key=lambda slist: slist[0])
+                sorted(
+                    eventData[key]["summary"],
+                    key=lambda slist: (
+                        slist[0] is not None,
+                        "" if slist[0] is None else str(slist[0]),
+                    ),
+                )
             ):
                 if idx == 0:
                     msg = head
@@ -203155,6 +203249,8 @@ class DexAnalyzer(object):
         sep = self._sep()
         aidl_classes = []
         for cls in classes:
+            if self.pubOnly and not (cls["flags"] & 0x5):
+                continue
             is_binder = (
                 "android.os.IInterface" in cls["interfaces"]
                 or cls["super"] == "android.os.Binder"
@@ -232664,6 +232760,7 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                         paths = collection.get_paths()
                         x_data = []
                         y_data = []
+                        matching_plot_data = None
 
                         if len(paths) > 0:
                             vertices = paths[0].vertices
@@ -232673,7 +232770,6 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
 
                                 # Try to find matching line plot in already-processed plot_data
                                 # Need flexible matching because labels may differ slightly
-                                matching_plot_data = None
                                 plot_base = (
                                     plot_name.split(" - ")[0]
                                     .split("[")[0]
@@ -262649,6 +262745,13 @@ function isAutoNamedPlot(name) {{
         except:
             userLen = None
 
+        isValidStr = UtilMgr.isValidStr
+        userFilter = SysMgr.environList.get("USERFILTER")
+        etcIncFilter = SysMgr.environList.get("ETCINCFILTER", [])
+        etcExcFilter = SysMgr.environList.get("ETCEXCFILTER", [])
+        cgIncFilter = SysMgr.environList.get("CGINCFILTER", [])
+        cgExcFilter = SysMgr.environList.get("CGEXCFILTER", [])
+
         procCnt = 0
         for tid in sorted(list(map(long, taskList))):
             if SysMgr.checkCutCond():
@@ -262830,13 +262933,13 @@ function isAutoNamedPlot(name) {{
                 sid = "-"
 
             try:
-                if tid in self.procData and "user" in self.procData[tid]:
-                    user = self.procData[tid]["user"]
+                if idx in self.procData and "user" in self.procData[idx]:
+                    user = self.procData[idx]["user"]
                 elif (
-                    tid in self.prevProcData
-                    and "user" in self.prevProcData[tid]
+                    idx in self.prevProcData
+                    and "user" in self.prevProcData[idx]
                 ):
-                    user = self.prevProcData[tid]["user"]
+                    user = self.prevProcData[idx]["user"]
                 else:
                     if not value["status"]:
                         self.saveProcStatusData(
@@ -262852,6 +262955,24 @@ function isAutoNamedPlot(name) {{
                 sys.exit(0)
             except:
                 user = "-"
+
+            if userFilter and not isValidStr(user, userFilter):
+                jsonData.pop(idx, None)
+                continue
+            if etcIncFilter and not isValidStr(etc, etcIncFilter):
+                jsonData.pop(idx, None)
+                continue
+            elif etcExcFilter and isValidStr(etc, etcExcFilter):
+                jsonData.pop(idx, None)
+                continue
+            if SysMgr.cgroupRootEnable and (cgIncFilter or cgExcFilter):
+                cgRoot = value.get("cgroupRoot", "")
+                if cgIncFilter and not isValidStr(cgRoot, cgIncFilter):
+                    jsonData.pop(idx, None)
+                    continue
+                elif cgExcFilter and isValidStr(cgRoot, cgExcFilter):
+                    jsonData.pop(idx, None)
+                    continue
 
             # print thread information #
             ret = SysMgr.addPrint(
