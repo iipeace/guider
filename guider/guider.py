@@ -1356,6 +1356,10 @@ class ConfigMgr(object):
         "NT_386_TLS": 0x200,
         "NT_386_IOPERM": 0x201,
         "NT_X86_XSTATE": 0x202,
+        # RISC-V extended state (Linux 6.5+) #
+        "NT_RISCV_CSR": 0x900,
+        "NT_RISCV_VECTOR": 0x901,
+        "NT_RISCV_TAGGED_ADDR_CTRL": 0x902,
         # GNU ELF property note (CET, BTI, IBT, etc.) #
         "NT_GNU_PROPERTY": 5,
     }
@@ -3025,6 +3029,24 @@ class ConfigMgr(object):
             ),
         ),
         "restart_syscall": ("long", ()),
+        "riscv_flush_icache": (
+            "long",
+            (
+                ("uintptr_t", "start"),
+                ("uintptr_t", "end"),
+                ("unsigned long", "flags"),
+            ),
+        ),
+        "riscv_hwprobe": (
+            "long",
+            (
+                ("struct riscv_hwprobe *", "pairs"),
+                ("size_t", "pair_count"),
+                ("size_t", "cpu_count"),
+                ("unsigned long *", "cpus"),
+                ("unsigned int", "flags"),
+            ),
+        ),
         "rmdir": ("long", (("const char *", "pathname"),)),
         "rseq": (
             "long",
@@ -5489,8 +5511,8 @@ class ConfigMgr(object):
     )
 
     SYSCALL_RISCV64 = list(SYSCALL_64)
-    SYSCALL_RISCV64[258] = "riscv_hwprobe"
-    SYSCALL_RISCV64[259] = "riscv_flush_icache"
+    SYSCALL_RISCV64[258] = "sys_riscv_hwprobe"
+    SYSCALL_RISCV64[259] = "sys_riscv_flush_icache"
 
     sysList = []
 
@@ -5620,40 +5642,45 @@ class ConfigMgr(object):
         "fsw",
     ]
 
-    REGS_RISCV64 = [
-        "pc",
-        "ra",
-        "sp",
-        "gp",
-        "tp",
-        "t0",
-        "t1",
-        "t2",
-        "s0",
-        "s1",
-        "a0",
-        "a1",
-        "a2",
-        "a3",
-        "a4",
-        "a5",
-        "a6",
-        "a7",
-        "s2",
-        "s3",
-        "s4",
-        "s5",
-        "s6",
-        "s7",
-        "s8",
-        "s9",
-        "s10",
-        "s11",
-        "t3",
-        "t4",
-        "t5",
-        "t6",
-    ]
+    REGS_RISCV64 = (
+        [
+            "pc",
+            "ra",
+            "sp",
+            "gp",
+            "tp",
+            "t0",
+            "t1",
+            "t2",
+            "s0",
+            "s1",
+            "a0",
+            "a1",
+            "a2",
+            "a3",
+            "a4",
+            "a5",
+            "a6",
+            "a7",
+            "s2",
+            "s3",
+            "s4",
+            "s5",
+            "s6",
+            "s7",
+            "s8",
+            "s9",
+            "s10",
+            "s11",
+            "t3",
+            "t4",
+            "t5",
+            "t6",
+        ]
+        + ["f%d" % idx for idx in xrange(32)]
+        + ["<none>" for idx in xrange(64, 96, 1)]
+        + ["v%d" % idx for idx in xrange(32)]
+    )
 
     REGS_ARM = ["r%d" % idx for idx in xrange(16)]
 
@@ -87350,8 +87377,10 @@ Key Value List:
                 SysMgr.arch = "x64"
             elif arch.startswith(("i386", "i686")) or arch == "x86":
                 SysMgr.arch = "x86"
-            elif arch.startswith("riscv"):
+            elif arch == "riscv64":
                 SysMgr.arch = "riscv64"
+            elif arch.startswith("riscv"):
+                SysMgr.arch = arch
             else:
                 SysMgr.arch = arch
         except SystemExit:
@@ -126359,6 +126388,263 @@ Key Value List:
 
         SysMgr.infoBufferPrint(twoLineLoc)
 
+    @staticmethod
+    def parseRiscvIsa(isaStr):
+        """Parse a canonical RISC-V ISA string (e.g. rv64imafdc_zba_zbb_zbs_v or
+        versioned ELF attribute rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_v1p0_zba1p0).
+
+        Returns dict with base, xlen, std_exts, multi_exts, and inferred RVA profile.
+        """
+        if not isaStr or not isinstance(isaStr, str):
+            return {}
+        s = isaStr.strip().lower()
+        m = re.match(r"^(rv(32|64|128))([ieg])(.*)$", s)
+        if not m:
+            return {}
+        rvPrefix = m.group(1)
+        xlen = int(m.group(2))
+        baseCh = m.group(3)
+        rest = m.group(4)
+
+        multiExts = {}
+        if baseCh == "g":
+            base = rvPrefix + "i"
+            stdExts = ["i", "m", "a", "f", "d"]
+            extSet = set(stdExts) | {"zicsr", "zifencei"}
+            multiExts["zicsr"] = ""
+            multiExts["zifencei"] = ""
+        else:
+            base = rvPrefix + baseCh
+            stdExts = [baseCh]
+            extSet = set(stdExts)
+
+        # Split underscore-separated extension tokens; the first chunk may hold
+        # concatenated single-letter standard extensions (with optional <M>p<m>).
+        parts = rest.split("_") if rest else []
+        if parts and parts[0]:
+            first = parts[0]
+            # Strip leading version attached to base 'i'/'e' (e.g. '2p1')
+            first = re.sub(r"^\d+p\d+", "", first)
+            # Expand 'g' shorthand (imafd + zicsr + zifencei)
+            pos = 0
+            while pos < len(first):
+                ch = first[pos]
+                if not ch.isalpha():
+                    pos += 1
+                    continue
+                if ch in ("z", "s", "x"):
+                    # Multi-letter extension without underscore separator
+                    tail = first[pos:]
+                    vm = re.match(r"^([a-z][a-z0-9]*?)(\d+p\d+)?$", tail)
+                    if vm:
+                        ename = vm.group(1)
+                        multiExts[ename] = vm.group(2) or ""
+                        extSet.add(ename)
+                    break
+                pos += 1
+                vm = re.match(r"^(\d+p\d+)", first[pos:])
+                if vm:
+                    pos += len(vm.group(1))
+                if ch == "g":
+                    for gch in ("i", "m", "a", "f", "d"):
+                        if gch not in extSet:
+                            stdExts.append(gch)
+                            extSet.add(gch)
+                    for gz in ("zicsr", "zifencei"):
+                        multiExts.setdefault(gz, "")
+                        extSet.add(gz)
+                elif ch not in extSet:
+                    stdExts.append(ch)
+                    extSet.add(ch)
+
+        for tok in parts[1:]:
+            if not tok:
+                continue
+            vm = re.match(r"^([a-z][a-z0-9]*?)(\d+p\d+)?$", tok)
+            if not vm:
+                continue
+            ename = vm.group(1)
+            ever = vm.group(2) or ""
+            if len(ename) == 1:
+                if ename not in extSet:
+                    stdExts.append(ename)
+                    extSet.add(ename)
+            else:
+                multiExts[ename] = ever
+                extSet.add(ename)
+
+        # Expand ratified composite extensions for profile matching:
+        # - 'b' (ratified 2024, GCC 14+ / Linux 6.10+) == zba + zbb + zbs
+        # - 'zca' + 'zcd' on RV64 (with 'd') implies 'c'
+        if "b" in extSet:
+            extSet.update(("zba", "zbb", "zbs"))
+        if xlen == 64 and "zca" in extSet and "zcd" in extSet and "d" in extSet:
+            extSet.add("c")
+
+        # Infer RISC-V RVA Application Profile compatibility (64-bit) #
+        profile = base.upper()
+        if xlen == 64:
+            rva20 = {"i", "m", "a", "f", "d", "c"}
+            rva22 = rva20 | {
+                "zba",
+                "zbb",
+                "zbs",
+                "zicbom",
+                "zicbop",
+                "zicboz",
+                "zihintpause",
+                "zfhmin",
+                "zkt",
+            }
+            rva23 = rva22 | {"v", "zicond", "zcb", "zvbb", "zfa", "zihintntl"}
+            if rva23.issubset(extSet):
+                profile = "RVA23U64"
+            elif rva22.issubset(extSet):
+                profile = "RVA22U64"
+            elif rva20.issubset(extSet):
+                profile = "RVA20U64 (RV64GC)"
+            elif {"i", "m", "a", "f", "d"}.issubset(extSet):
+                profile = "RV64G"
+
+        return {
+            "base": base,
+            "xlen": xlen,
+            "std_exts": stdExts,
+            "multi_exts": multiExts,
+            "profile": profile,
+        }
+
+    @staticmethod
+    def _decodeRiscvHwprobeExt0(val):
+        """Decode Linux RISCV_HWPROBE_KEY_IMA_EXT_0 bitmask to extension names."""
+        extBits = (
+            (1 << 0, "fd"),
+            (1 << 1, "c"),
+            (1 << 2, "v"),
+            (1 << 3, "zba"),
+            (1 << 4, "zbb"),
+            (1 << 5, "zbs"),
+            (1 << 6, "zicboz"),
+            (1 << 7, "zbc"),
+            (1 << 8, "zbkb"),
+            (1 << 9, "zbkc"),
+            (1 << 10, "zbkx"),
+            (1 << 11, "zknd"),
+            (1 << 12, "zkne"),
+            (1 << 13, "zknh"),
+            (1 << 14, "zksed"),
+            (1 << 15, "zksh"),
+            (1 << 16, "zkt"),
+            (1 << 17, "zvbb"),
+            (1 << 18, "zvbc"),
+            (1 << 19, "zvkb"),
+            (1 << 20, "zvkg"),
+            (1 << 21, "zvkned"),
+            (1 << 22, "zvknha"),
+            (1 << 23, "zvknhb"),
+            (1 << 24, "zvksed"),
+            (1 << 25, "zvksh"),
+            (1 << 26, "zvkt"),
+            (1 << 27, "zfh"),
+            (1 << 28, "zfhmin"),
+            (1 << 29, "zihintntl"),
+            (1 << 30, "zvfh"),
+            (1 << 31, "zvfhmin"),
+            (1 << 32, "zfa"),
+            (1 << 33, "ztso"),
+            (1 << 34, "zacas"),
+            (1 << 35, "zicond"),
+            (1 << 36, "zihintpause"),
+            (1 << 37, "zve32x"),
+            (1 << 38, "zve32f"),
+            (1 << 39, "zve64x"),
+            (1 << 40, "zve64f"),
+            (1 << 41, "zve64d"),
+            (1 << 42, "zimop"),
+            (1 << 43, "zca"),
+            (1 << 44, "zcb"),
+            (1 << 45, "zcd"),
+            (1 << 46, "zcf"),
+            (1 << 47, "zcmop"),
+            (1 << 48, "zawrs"),
+            (1 << 49, "supm"),
+            (1 << 50, "zicbom"),
+            (1 << 51, "zicbop"),
+        )
+        return [name for bit, name in extBits if val & bit]
+
+    @staticmethod
+    def getRiscvHwprobe():
+        """Query Linux 6.4+ riscv_hwprobe(258) syscall for official RISC-V HW info."""
+        if SysMgr.getArch() != "riscv64" or not SysMgr.isLinux:
+            return {}
+        try:
+            import ctypes as _ct
+
+            if not SysMgr.libcObj:
+                SysMgr.loadLibcObj(exit=False)
+            libc = SysMgr.libcObj
+            if not libc:
+                return {}
+
+            class _RiscvHwprobePair(_ct.Structure):
+                _fields_ = [("key", _ct.c_int64), ("value", _ct.c_uint64)]
+
+            keys = (0, 1, 2, 3, 4, 5, 6, 9, 10)
+            arr = (_RiscvHwprobePair * len(keys))()
+            for i, k in enumerate(keys):
+                arr[i].key = k
+                arr[i].value = 0
+
+            libc.syscall.restype = _ct.c_long
+            ret = int(
+                libc.syscall(
+                    _ct.c_long(258),
+                    _ct.byref(arr),
+                    _ct.c_size_t(len(keys)),
+                    _ct.c_size_t(0),
+                    _ct.c_void_p(0),
+                    _ct.c_uint(0),
+                )
+            )
+            if ret != 0:
+                return {}
+
+            raw = {int(p.key): int(p.value) for p in arr if p.key >= 0}
+            info = {}
+            if 0 in raw:
+                info["mvendorid"] = hex(raw[0])
+            if 1 in raw:
+                info["marchid"] = hex(raw[1])
+            if 2 in raw:
+                info["mimpid"] = hex(raw[2])
+            if 4 in raw:
+                info["extensions"] = SysMgr._decodeRiscvHwprobeExt0(raw[4])
+            if 6 in raw and raw[6]:
+                info["zicboz_block_size"] = raw[6]
+            if 10 in raw and raw[10]:
+                info["zicbom_block_size"] = raw[10]
+            misPerfMap = {
+                0: "unknown",
+                1: "emulated",
+                2: "slow",
+                3: "fast",
+                4: "unsupported",
+            }
+            if 9 in raw:
+                info["misaligned_perf"] = misPerfMap.get(
+                    raw[9] & 0xFF, str(raw[9])
+                )
+            elif 5 in raw:
+                info["misaligned_perf"] = misPerfMap.get(
+                    raw[5] & 0x7, str(raw[5])
+                )
+            return info
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return {}
+
     def printCpuInfo(self):
         if not self.cpuData:
             return
@@ -126367,12 +126653,40 @@ Key Value List:
             return
 
         for l in self.cpuData:
-            m = re.match(r"(?P<type>.*):\s+(?P<val>.*)", l)
+            m = re.match(r"(?P<type>[^:]+):\s*(?P<val>.*)", l)
             if not m:
                 continue
 
             d = m.groupdict()
-            self.cpuInfo[d["type"][0 : len(d["type"]) - 1]] = d["val"]
+            key = d["type"].strip()
+            val = d["val"].strip()
+            if key:
+                self.cpuInfo[key] = val
+
+        # RISC-V vendor JEDEC ID lookup #
+        rvVendors = {
+            0x0: "QEMU/Generic",
+            0x029: "Microsemi",
+            0x31E: "Andes",
+            0x40B: "StarFive",
+            0x489: "SiFive",
+            0x5B7: "T-Head",
+            0x61F: "Ventana",
+            0x67E: "Rivos",
+            0x710: "SpacemiT",
+            0x71F: "Tenstorrent",
+        }
+
+        rvIsaStr = self.cpuInfo.get("hart isa") or self.cpuInfo.get("isa", "")
+        rvParsed = SysMgr.parseRiscvIsa(rvIsaStr) if rvIsaStr else {}
+        rvHwprobe = (
+            SysMgr.getRiscvHwprobe() if SysMgr.getArch() == "riscv64" else {}
+        )
+        rvHwExts = (
+            ",".join(rvHwprobe["extensions"])
+            if rvHwprobe.get("extensions")
+            else ""
+        )
 
         if SysMgr.jsonEnable:
             SysMgr.jsonData.setdefault("general", {})
@@ -126382,13 +126696,25 @@ Key Value List:
             jsonData = {}
 
         itemLen = 20
-        for i in ("vendor_id", "model name", "address sizes"):
+        for i in (
+            "vendor_id",
+            "model name",
+            "address sizes",
+            "uarch",
+            "isa",
+            "hart isa",
+            "mmu",
+        ):
             if i not in self.cpuInfo:
                 continue
             itemLen = max(itemLen, len(self.cpuInfo[i]))
+        if rvParsed.get("profile"):
+            itemLen = max(itemLen, len(rvParsed["profile"]))
+        if rvHwExts:
+            itemLen = max(itemLen, min(80, len(rvHwExts)))
 
         lineLen = itemLen + 23
-        twoLineLoc = twoLine[:lineLen]
+        twoLineLoc = "=" * lineLen
 
         SysMgr.infoBufferPrint("\n[System CPU Info]")
         SysMgr.infoBufferPrint(twoLineLoc)
@@ -126456,6 +126782,73 @@ Key Value List:
                 jsonData["model"] = self.cpuInfo["model name"]
         except:
             pass
+
+        # RISC-V specific /proc/cpuinfo & riscv_hwprobe fields #
+        if "uarch" in self.cpuInfo:
+            SysMgr.infoBufferPrint(
+                "{0:20} {1:<{ilen}} |".format(
+                    "uArch", self.cpuInfo["uarch"], ilen=itemLen
+                )
+            )
+            if SysMgr.jsonEnable:
+                jsonData["uarch"] = self.cpuInfo["uarch"]
+
+        if rvIsaStr:
+            SysMgr.infoBufferPrint(
+                "{0:20} {1:<{ilen}} |".format("ISA", rvIsaStr, ilen=itemLen)
+            )
+            if SysMgr.jsonEnable:
+                jsonData["isa"] = rvIsaStr
+
+        if rvParsed.get("profile"):
+            SysMgr.infoBufferPrint(
+                "{0:20} {1:<{ilen}} |".format(
+                    "Profile", rvParsed["profile"], ilen=itemLen
+                )
+            )
+            if SysMgr.jsonEnable:
+                jsonData["profile"] = rvParsed["profile"]
+
+        if "mmu" in self.cpuInfo:
+            SysMgr.infoBufferPrint(
+                "{0:20} {1:<{ilen}} |".format(
+                    "MMU", self.cpuInfo["mmu"], ilen=itemLen
+                )
+            )
+            if SysMgr.jsonEnable:
+                jsonData["mmu"] = self.cpuInfo["mmu"]
+
+        mvidRaw = self.cpuInfo.get("mvendorid") or rvHwprobe.get("mvendorid")
+        if mvidRaw:
+            try:
+                vidInt = int(mvidRaw, 0)
+                vname = rvVendors.get(vidInt)
+                vdisp = "%s (%s)" % (mvidRaw, vname) if vname else mvidRaw
+            except:
+                vdisp = mvidRaw
+            SysMgr.infoBufferPrint(
+                "{0:20} {1:<{ilen}} |".format("VendorID", vdisp, ilen=itemLen)
+            )
+            if SysMgr.jsonEnable:
+                jsonData["mvendorid"] = vdisp
+
+        for label, key in (("ArchID", "marchid"), ("ImpID", "mimpid")):
+            val = self.cpuInfo.get(key) or rvHwprobe.get(key)
+            if val:
+                SysMgr.infoBufferPrint(
+                    "{0:20} {1:<{ilen}} |".format(label, val, ilen=itemLen)
+                )
+                if SysMgr.jsonEnable:
+                    jsonData[key] = val
+
+        if rvHwExts:
+            SysMgr.infoBufferPrint(
+                "{0:20} {1:<{ilen}} |".format(
+                    "HWProbe", rvHwExts, ilen=itemLen
+                )
+            )
+            if SysMgr.jsonEnable:
+                jsonData["hwprobe"] = rvHwprobe
 
         try:
             SysMgr.infoBufferPrint(
@@ -130242,8 +130635,12 @@ class FuncPerfMgr(object):
             # r0-r14 → DWARF 0-14, PC (r15) → DWARF 14 (overwrites LR entry)
             FuncPerfMgr._PERF_TO_DWARF = tuple(range(15)) + (14,)
         elif mach.startswith("riscv"):
-            """RISC-V 64-bit: PC(0) + x1-x31 = 32 perf regs DWARF: x0-x31 map directly to DWARF regs 0-31
-            PERF_REG_RISCV_PC=0, SP=x2=2, RA=x1=1, FP=x8/s0=8"""
+            """RISC-V: PC(0) + x1-x31 = 32 perf regs.
+            DWARF: x0-x31 map to DWARF regs 0-31 (x0 is hardwired 0),
+            SP=x2=2, RA=x1=1, FP=x8/s0=8.
+            Map perf PC (index 0) -> DWARF slot 1 (RA) so Frame 0 uses actual
+            PC; real RA (perf index 1) is preserved in first_lr, and DWARF
+            slot 0 (x0) remains 0."""
             FuncPerfMgr._PERF_REGS_MASK = 0xFFFFFFFF  # bits 0-31
             FuncPerfMgr._PERF_N_REGS = 32
             FuncPerfMgr._PERF_SP_IDX = 2  # PERF_REG_RISCV_SP (x2)
@@ -130251,13 +130648,14 @@ class FuncPerfMgr(object):
             FuncPerfMgr._PERF_FP_IDX = (
                 8  # PERF_REG_RISCV_S0 (x8/s0 = frame pointer)
             )
-            FuncPerfMgr._PERF_PTR_SIZE = 8
+            FuncPerfMgr._PERF_PTR_SIZE = 4 if mach == "riscv32" else 8
             FuncPerfMgr._PERF_HAS_REGS = True
             FuncPerfMgr._PERF_SP_DWARF = 2  # x2/sp
             FuncPerfMgr._PERF_RA_DWARF = 1  # x1/ra
             FuncPerfMgr._PERF_FP_DWARF = 8  # x8/s0
-            # perf reg index == DWARF register number (direct mapping)
-            FuncPerfMgr._PERF_TO_DWARF = tuple(range(32))
+            # perf 0 (PC) -> DWARF 1 (RA), perf 1 (RA) -> -1 (saved in first_lr),
+            # perf 2..31 (x2..x31) -> DWARF 2..31; DWARF 0 (x0) stays 0
+            FuncPerfMgr._PERF_TO_DWARF = (1, -1) + tuple(range(2, 32))
         else:
             # unsupported arch: fall back to kernel callchain only (no DWARF unwind)
             FuncPerfMgr._PERF_REGS_MASK = 0
@@ -132136,11 +132534,13 @@ class FuncPerfMgr(object):
             -1
         ]  # mutable for closure; opened lazily on first out-of-snapshot read
 
+        _ptr_fmt = "<I" if PTR_SIZE == 4 else "<Q"
+
         def read_stack(addr):
             off = addr - stack_sp
-            if 0 <= off <= len(stack_bytes) - 8:
+            if 0 <= off <= len(stack_bytes) - PTR_SIZE:
                 try:
-                    return struct.unpack_from("<Q", stack_bytes, off)[0]
+                    return struct.unpack_from(_ptr_fmt, stack_bytes, off)[0]
                 except Exception:
                     pass
             """ Address outside the 32KB perf snapshot – fall back to /proc/PID/mem. The process is still running, so
@@ -132149,9 +132549,9 @@ class FuncPerfMgr(object):
                 try:
                     if _mem_fd[0] < 0:
                         _mem_fd[0] = os.open("/proc/%d/mem" % pid, os.O_RDONLY)
-                    data = os.pread(_mem_fd[0], 8, addr)
-                    if data and len(data) == 8:
-                        return struct.unpack_from("<Q", data)[0]
+                    data = os.pread(_mem_fd[0], PTR_SIZE, addr)
+                    if data and len(data) == PTR_SIZE:
+                        return struct.unpack_from(_ptr_fmt, data)[0]
                 except Exception:
                     if _mem_fd[0] >= 0:
                         try:
@@ -132170,16 +132570,18 @@ class FuncPerfMgr(object):
         frames = []
         prev_cfa = 0
 
-        """ AArch64: the PC overwrote the DWARF 30 slot above, so the real LR (x30) is kept here. It is the return address
-        of the first frame wherever that frame has not saved it yet (leaf function, prologue, epilogue, PLT stub). """
+        """ AArch64/RISC-V: PC overwrote the DWARF RA slot (30 on AArch64, 1 on RISC-V), so the real LR/RA is kept here.
+        It is the return address of the first frame wherever that frame has not saved it yet (leaf function, prologue,
+        epilogue, PLT stub). """
+        is_riscv_fp = RIP_DWARF == 1 and RFP_DWARF == 8
         first_lr = 0
         pcIsSlot = (
-            RIP_DWARF == 30
-            and len(perf_regs) > 30
+            RIP_DWARF in (1, 30)
+            and len(perf_regs) > RIP_DWARF
             and _PERF_TO_DWARF[FuncPerfMgr._PERF_IP_IDX] == RIP_DWARF
         )
         if pcIsSlot:
-            first_lr = perf_regs[30]
+            first_lr = perf_regs[RIP_DWARF]
             if first_lr < 0x1000:
                 first_lr = 0
 
@@ -132237,15 +132639,21 @@ class FuncPerfMgr(object):
                         else 0
                     )
                     if fp and fp > 0x1000:
-                        saved_fp = read_stack(fp)
-                        ret_ip = read_stack(fp + PTR_SIZE)
+                        if is_riscv_fp:
+                            saved_fp = read_stack(fp - 2 * PTR_SIZE)
+                            ret_ip = read_stack(fp - PTR_SIZE)
+                            caller_sp = fp
+                        else:
+                            saved_fp = read_stack(fp)
+                            ret_ip = read_stack(fp + PTR_SIZE)
+                            caller_sp = fp + 2 * PTR_SIZE
                         if (
                             ret_ip
                             and ret_ip > 0x1000
                             and (not saved_fp or saved_fp > fp)
                         ):
                             dwarf_regs[RIP_DWARF] = ret_ip
-                            dwarf_regs[RSP_DWARF] = fp + 2 * PTR_SIZE
+                            dwarf_regs[RSP_DWARF] = caller_sp
                             # a null saved FP ends the chain: keeping the old FP would read the same record again #
                             dwarf_regs[RFP_DWARF] = saved_fp if saved_fp else 0
                             continue
@@ -132374,7 +132782,8 @@ class FuncPerfMgr(object):
             # CFA + arg, VAL_OFFSET is CFA + arg itself, EXPRESSION and
             # VAL_EXPRESSION evaluate, REGISTER copies another register)
             rip_rule = rule.get(RIP_DWARF)
-            if rip_rule:
+            sameValType = ElfAnalyzer.RegisterRule.SAME_VALUE
+            if rip_rule and rip_rule[0] != sameValType:
                 try:
                     if RIP_DWARF in recovered:
                         ret_ip = new_regs[RIP_DWARF]
@@ -132390,12 +132799,16 @@ class FuncPerfMgr(object):
                 except Exception:
                     pass
             elif first_lr and len(frames) == 1:
-                """No rule for the return address in the first frame means LR still holds it (frameless leaf,
-                before the prologue saved it, or after the epilogue restored it); the FP chain would skip the
-                caller."""
+                """No rule (or SAME_VALUE) for the return address in the first frame means LR/RA still holds it
+                (frameless leaf, before prologue saved it, or after epilogue restored it); the FP chain would skip
+                the caller."""
                 ret_ip = first_lr
                 # AArch64 PAC: strip top 16-bit signature when RA_SIGN_STATE=1
-                if (ret_ip >> 48) and rule.get("ra_sign_state", 0):
+                if (
+                    RIP_DWARF == 30
+                    and (ret_ip >> 48)
+                    and rule.get("ra_sign_state", 0)
+                ):
                     ret_ip &= 0x0000FFFFFFFFFFFF
                 new_regs[RIP_DWARF] = ret_ip
                 new_regs[RSP_DWARF] = cfa
@@ -132406,15 +132819,21 @@ class FuncPerfMgr(object):
             # Try FP chain as a last resort before giving up this frame.
             fp = dwarf_regs[RFP_DWARF] if RFP_DWARF < len(dwarf_regs) else 0
             if fp and fp > 0x1000:
-                saved_fp = read_stack(fp)
-                ret_ip_fp = read_stack(fp + PTR_SIZE)
+                if is_riscv_fp:
+                    saved_fp = read_stack(fp - 2 * PTR_SIZE)
+                    ret_ip_fp = read_stack(fp - PTR_SIZE)
+                    caller_sp = fp
+                else:
+                    saved_fp = read_stack(fp)
+                    ret_ip_fp = read_stack(fp + PTR_SIZE)
+                    caller_sp = fp + 2 * PTR_SIZE
                 if (
                     ret_ip_fp
                     and ret_ip_fp > 0x1000
                     and (not saved_fp or saved_fp > fp)
                 ):
                     dwarf_regs[RIP_DWARF] = ret_ip_fp
-                    dwarf_regs[RSP_DWARF] = fp + 2 * PTR_SIZE
+                    dwarf_regs[RSP_DWARF] = caller_sp
                     # a null saved FP ends the chain: keeping the old FP would read the same record again #
                     dwarf_regs[RFP_DWARF] = saved_fp if saved_fp else 0
                     continue
@@ -132466,11 +132885,19 @@ class FuncPerfMgr(object):
         if ip and ip > 0x1000:
             frames.append(ip)
 
+        is_riscv_fp = (
+            FuncPerfMgr._PERF_RA_DWARF == 1 and FuncPerfMgr._PERF_FP_DWARF == 8
+        )
         for _ in range(max_frames - 1):
             if not fp or fp < 0x1000:
                 break
-            saved_fp = read_ptr(fp)
-            ret_addr = read_ptr(fp + ptr_size)
+            if is_riscv_fp:
+                # RISC-V psABI: [FP - 2*ptr_size]=saved_FP, [FP - ptr_size]=saved_RA #
+                saved_fp = read_ptr(fp - 2 * ptr_size)
+                ret_addr = read_ptr(fp - ptr_size)
+            else:
+                saved_fp = read_ptr(fp)
+                ret_addr = read_ptr(fp + ptr_size)
             if not ret_addr or ret_addr < 0x1000:
                 break
             if saved_fp and saved_fp <= fp:
@@ -136073,6 +136500,33 @@ class BpfMgr(object):
         return nr
 
     @staticmethod
+    def _ptRegsArgOffsets(arch=None):
+        """Return tuple of pt_regs byte offsets for kprobe/uprobe args 0..5.
+
+        - aarch64: x0..x5 -> (0, 8, 16, 24, 32, 40)
+        - riscv64: a0..a5 -> (80, 88, 96, 104, 112, 120)
+        - x86_64:  rdi, rsi, rdx, rcx, r8, r9 -> (112, 104, 96, 88, 72, 64)
+        """
+        if not arch:
+            arch = SysMgr.getArch()
+        if arch == "aarch64":
+            return (0, 8, 16, 24, 32, 40)
+        elif arch == "riscv64":
+            return (80, 88, 96, 104, 112, 120)
+        return (112, 104, 96, 88, 72, 64)
+
+    @staticmethod
+    def _ptRegsArgOffset(idx, arch=None):
+        return BpfMgr._ptRegsArgOffsets(arch)[idx]
+
+    @staticmethod
+    def _ptRegsRetOffset(arch=None):
+        """Return pt_regs byte offset for function return value (x0=0, a0/rax=80)."""
+        if not arch:
+            arch = SysMgr.getArch()
+        return 0 if arch == "aarch64" else 80
+
+    @staticmethod
     def makeGetTs(microseconds=False):
         """Return a _get_ts() callable: uptime float string if -q UPTIME, else HH:MM:SS.xxx"""
         if "UPTIME" in SysMgr.environList:
@@ -137221,7 +137675,10 @@ class BpfMgr(object):
         try:
             PERF_TYPE_BREAKPOINT = 5
             HW_BREAKPOINT_X = 4  # execute
-            HW_BREAKPOINT_LEN_4 = 4
+            _bp_arch = SysMgr.getArch()
+            HW_BREAKPOINT_LEN = (
+                4 if _bp_arch in ("aarch64", "arm", "riscv64") else 8
+            )
 
             perfEvents = SysMgr.getPerfEventList()
             cpu_list = BpfMgr._getOnlineCpus()
@@ -137237,7 +137694,7 @@ class BpfMgr(object):
                 struct.pack_into("<I", attr, 48, 1)  # wakeup_events=1
                 struct.pack_into("<I", attr, 52, HW_BREAKPOINT_X)  # bp_type
                 struct.pack_into("<Q", attr, 56, address)  # bp_addr
-                struct.pack_into("<Q", attr, 64, HW_BREAKPOINT_LEN_4)  # bp_len
+                struct.pack_into("<Q", attr, 64, HW_BREAKPOINT_LEN)  # bp_len
                 attr_arr = (c_uint8 * 128)(*attr)
 
                 fd = int(
@@ -137304,8 +137761,10 @@ class BpfMgr(object):
         try:
             PERF_TYPE_BREAKPOINT = 5
             HW_BREAKPOINT_X = 4  # execute
-            HW_BREAKPOINT_LEN_8 = (
-                8  # 8-byte length required for EXEC on x86_64/arm64
+            # ARM/ARM64/RISC-V use 4-byte instruction width; x86_64 uses 8-byte sizeof(long)
+            _bp_arch = SysMgr.getArch()
+            HW_BREAKPOINT_LEN = (
+                4 if _bp_arch in ("aarch64", "arm", "riscv64") else 8
             )
 
             perfEvents = SysMgr.getPerfEventList()
@@ -137321,7 +137780,7 @@ class BpfMgr(object):
             struct.pack_into("<I", attr, 48, 1)  # wakeup_events = 1
             struct.pack_into("<I", attr, 52, HW_BREAKPOINT_X)  # bp_type
             struct.pack_into("<Q", attr, 56, addr_va)  # bp_addr
-            struct.pack_into("<Q", attr, 64, HW_BREAKPOINT_LEN_8)  # bp_len
+            struct.pack_into("<Q", attr, 64, HW_BREAKPOINT_LEN)  # bp_len
             attr_arr = (c_uint8 * 128)(*attr)
 
             fd = int(
@@ -138909,14 +139368,7 @@ class BpfMgr(object):
         # R8 = ctx (saved at start); R9 = bucket; uses fp-96 for u32 bucket key.
         hist_insns = b""
         if USE_HIST:
-            arch = SysMgr.getArch()
-            if arch == "aarch64":
-                _hist_ctx_off = hist_arg_n * 8
-            elif arch == "riscv64":
-                _hist_ctx_off = 80 + hist_arg_n * 8
-            else:
-                _hist_x64_offs = (112, 104, 96, 88, 72)  # rdi,rsi,rdx,rcx,r8
-                _hist_ctx_off = _hist_x64_offs[hist_arg_n]
+            _hist_ctx_off = BpfMgr._ptRegsArgOffset(hist_arg_n)
             hist_insns += bi(0x79, R8, R8, _hist_ctx_off, 0)  # R8 = ARGn value
             hist_insns += bi(0xB7, R9, 0, 0, 0)  # R9 = 0 (bucket)
             for _sh in (32, 16, 8, 4, 2, 1):
@@ -139404,20 +139856,9 @@ class BpfMgr(object):
             _base = list(tp_arg_offsets) + [(8, 8)] * 5
             arg_offsets = tuple(_base[:5])  # each entry: (ctx_off, field_size)
         else:
-            arch = SysMgr.getArch()
-            if arch == "aarch64":
-                arg_offsets = ((0, 8), (8, 8), (16, 8), (24, 8), (32, 8))
-            elif arch == "riscv64":
-                # RISC-V a0-a4: pt_regs offsets 80,88,96,104,112
-                arg_offsets = ((80, 8), (88, 8), (96, 8), (104, 8), (112, 8))
-            else:
-                arg_offsets = (
-                    (112, 8),
-                    (104, 8),
-                    (96, 8),
-                    (88, 8),
-                    (72, 8),
-                )  # rdi,rsi,rdx,rcx,r8
+            arg_offsets = tuple(
+                (off, 8) for off in BpfMgr._ptRegsArgOffsets()[:5]
+            )
 
         USE_STRINGS = bool(
             str_arg_mask | str_uarg_mask | path_arg_mask | ptrstr_arg_mask
@@ -140017,13 +140458,7 @@ class BpfMgr(object):
         FID = ConfigMgr.BPF_FUNC_ID
 
         # Return value register offset in pt_regs (kretprobe ctx)
-        arch = SysMgr.getArch()
-        if arch == "aarch64":
-            ret_off = 0  # x0
-        elif arch == "riscv64":
-            ret_off = 80  # a0
-        else:
-            ret_off = 80  # rax (x86_64)
+        ret_off = BpfMgr._ptRegsRetOffset()
 
         # Payload at fp-(104+KS+US) (96+KS+US B); key at fp-8 (separate)
         PB = -(104 + KS + US)  # payload base offset from fp
@@ -140220,13 +140655,7 @@ class BpfMgr(object):
         BPF_LDX_MEM_W = 0x61  # load u32 from memory (zero-extends to u64)
 
         # arg3 (ShadowFrame*) pt_regs offset per architecture
-        arch = SysMgr.getArch()
-        if arch == "aarch64":
-            SF_OFF = 16  # x2
-        elif arch == "riscv64":
-            SF_OFF = 96  # a2
-        else:
-            SF_OFF = 96  # rdx (x86_64)
+        SF_OFF = BpfMgr._ptRegsArgOffset(2)
 
         # BPF stack offsets (all negative from fp=R10)
         # Key is dex_method_index_ (4 bytes) at ArtMethod+12.
@@ -140408,8 +140837,9 @@ class BpfMgr(object):
         insns += bi(0x7A, R10, 0, A4_OFF, 0)  # payload arg4 = 0
         insns += bi(0x7A, R10, 0, A5_OFF, 0)  # payload arg5 = 0
 
-        # Read ArtMethod* from x0 = ctx+0
-        insns += bi(BPF_LDX_MEM_DW, R7, R6, 0, 0)  # R7 = ArtMethod*
+        # Read ArtMethod* from arg0 (x0=ctx+0 on aarch64, a0=ctx+80 on riscv64, rdi=ctx+112 on x86_64)
+        arg0_off = BpfMgr._ptRegsArgOffset(0)
+        insns += bi(BPF_LDX_MEM_DW, R7, R6, arg0_off, 0)  # R7 = ArtMethod*
         insns += bi(0x7B, R10, R7, A1_OFF, 0)  # payload arg1 = ArtMethod*
         insns += bi(0x7A, R10, 0, A2_OFF, 0)  # payload arg2 = 0
         insns += bi(0x7A, R10, 0, A3_OFF, 0)  # payload arg3 = 0 (placeholder)
@@ -142885,13 +143315,7 @@ class BpfMgr(object):
         R0, R1, R2, R3, R4, R6, R7, R10 = 0, 1, 2, 3, 4, 6, 7, 10
         FID = ConfigMgr.BPF_FUNC_ID
 
-        arch = SysMgr.getArch()
-        if arch == "aarch64":
-            _aoffs = (0, 8, 16, 24, 32)
-        elif arch == "riscv64":
-            _aoffs = (80, 88, 96, 104, 112)
-        else:
-            _aoffs = (112, 104, 96, 88, 72)
+        _aoffs = BpfMgr._ptRegsArgOffsets()[:5]
 
         # BPF jmp opcodes: jump to EXIT when condition is NOT satisfied
         # bt(>): fail if <=thr → JSLE 0xD5
@@ -142996,13 +143420,7 @@ class BpfMgr(object):
         R0, R1, R2, R3, R4, R6, R7, R10 = 0, 1, 2, 3, 4, 6, 7, 10
         FID = ConfigMgr.BPF_FUNC_ID
 
-        arch = SysMgr.getArch()
-        if arch == "aarch64":
-            _aoffs = (0, 8, 16, 24, 32)
-        elif arch == "riscv64":
-            _aoffs = (80, 88, 96, 104, 112)
-        else:
-            _aoffs = (112, 104, 96, 88, 72)
+        _aoffs = BpfMgr._ptRegsArgOffsets()[:5]
 
         _op_jmp = {"bt": 0xD5, "lt": 0x75, "eq": 0x55, "ne": 0x15}
 
@@ -143069,7 +143487,7 @@ class BpfMgr(object):
         R0, R1, R2, R3, R4, R6, R7, R9, R10 = 0, 1, 2, 3, 4, 6, 7, 9, 10
         FID = ConfigMgr.BPF_FUNC_ID
 
-        ax_off = 0 if SysMgr.getArch() == "aarch64" else 80
+        ax_off = BpfMgr._ptRegsRetOffset()
 
         _op_jmp = {"bt": 0xD5, "lt": 0x75, "eq": 0x55, "ne": 0x15}
 
@@ -143726,11 +144144,7 @@ class BpfMgr(object):
         FID = ConfigMgr.BPF_FUNC_ID
         BPF_STX_MEM_DW = 0x7B
         BPF_STX_MEM_W = 0x63
-        di_off = (
-            0
-            if SysMgr.arch == "aarch64"
-            else (80 if SysMgr.arch == "riscv64" else 112)
-        )  # 1st arg offset in pt_regs
+        di_off = BpfMgr._ptRegsArgOffset(0)  # 1st arg offset in pt_regs
 
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)  # R6 = ctx
@@ -143811,9 +144225,7 @@ class BpfMgr(object):
         BPF_LDX_MEM_W = 0x61
         BPF_STX_MEM_DW = 0x7B
         BPF_STX_MEM_W = 0x63
-        ax_off = (
-            0 if SysMgr.arch == "aarch64" else 80
-        )  # return value offset in pt_regs
+        ax_off = BpfMgr._ptRegsRetOffset()  # return value offset in pt_regs
 
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)  # R6 = ctx
@@ -143920,11 +144332,7 @@ class BpfMgr(object):
         LM = BpfMgr.buildLoadMapFd
         R0, R1, R2, R3, R7, R9, R10 = 0, 1, 2, 3, 7, 9, 10
         FID = ConfigMgr.BPF_FUNC_ID
-        di_off = (
-            0
-            if SysMgr.arch == "aarch64"
-            else (80 if SysMgr.arch == "riscv64" else 112)
-        )
+        di_off = BpfMgr._ptRegsArgOffset(0)
 
         insns = b""
         insns += bi(0xBF, R9, R1, 0, 0)  # R9 = ctx (pt_regs*)
@@ -146101,8 +146509,7 @@ class BpfMgr(object):
             10,
         )
         FID = ConfigMgr.BPF_FUNC_ID
-        arch = SysMgr.getArch()
-        di_off = 0 if arch == "aarch64" else (80 if arch == "riscv64" else 112)
+        di_off = BpfMgr._ptRegsArgOffset(0)
 
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)  # R6 = ctx
@@ -146172,9 +146579,8 @@ class BpfMgr(object):
             10,
         )
         FID = ConfigMgr.BPF_FUNC_ID
-        arch = SysMgr.getArch()
-        di_off = 0 if arch == "aarch64" else (80 if arch == "riscv64" else 112)
-        si_off = 8 if arch == "aarch64" else (88 if arch == "riscv64" else 104)
+        di_off = BpfMgr._ptRegsArgOffset(0)
+        si_off = BpfMgr._ptRegsArgOffset(1)
 
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)
@@ -146258,9 +146664,8 @@ class BpfMgr(object):
             10,
         )
         FID = ConfigMgr.BPF_FUNC_ID
-        arch = SysMgr.getArch()
-        di_off = 0 if arch == "aarch64" else (80 if arch == "riscv64" else 112)
-        si_off = 8 if arch == "aarch64" else (88 if arch == "riscv64" else 104)
+        di_off = BpfMgr._ptRegsArgOffset(0)
+        si_off = BpfMgr._ptRegsArgOffset(1)
 
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)
@@ -146408,8 +146813,7 @@ class BpfMgr(object):
             10,
         )
         FID = ConfigMgr.BPF_FUNC_ID
-        arch = SysMgr.getArch()
-        si_off = 8 if arch == "aarch64" else (88 if arch == "riscv64" else 104)
+        si_off = BpfMgr._ptRegsArgOffset(1)
 
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)
@@ -146477,8 +146881,7 @@ class BpfMgr(object):
             10,
         )
         FID = ConfigMgr.BPF_FUNC_ID
-        arch = SysMgr.getArch()
-        ax_off = 0 if arch == "aarch64" else 80
+        ax_off = BpfMgr._ptRegsRetOffset()
 
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)
@@ -146642,8 +147045,7 @@ class BpfMgr(object):
             10,
         )
         FID = ConfigMgr.BPF_FUNC_ID
-        arch = SysMgr.getArch()
-        ax_off = 0 if arch == "aarch64" else 80
+        ax_off = BpfMgr._ptRegsRetOffset()
 
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)
@@ -146808,8 +147210,7 @@ class BpfMgr(object):
             10,
         )
         FID = ConfigMgr.BPF_FUNC_ID
-        arch = SysMgr.getArch()
-        di_off = 0 if arch == "aarch64" else (80 if arch == "riscv64" else 112)
+        di_off = BpfMgr._ptRegsArgOffset(0)
 
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)
@@ -148316,6 +148717,14 @@ class BpfMgr(object):
         if not val_buf:
             return []
         frames = []
+        # valid user-space VA range:
+        #   x86-64 / AArch64: 0x1000 ~ 0x00007fffffffffff
+        #   RISC-V Sv57:      0x1000 ~ 0x00ffffffffffffff
+        max_va = (
+            0x00FFFFFFFFFFFFFF
+            if SysMgr.getArch() == "riscv64"
+            else 0x00007FFFFFFFFFFF
+        )
         for i in range(max_depth):
             # graceful TCP STOP: bail mid-resolution so a slow/long stack
             # doesn't delay the cooperative drawflame shutdown #
@@ -148327,9 +148736,7 @@ class BpfMgr(object):
             ip = struct.unpack_from("<Q", val_buf, off)[0]
             if ip == 0:
                 break
-            # valid user-space VA range (x86-64 / AArch64): 0x1000 ~ 0x00007fffffffffff
-            # addresses outside this range mean the stack chain is broken
-            if ip < 0x1000 or ip > 0x00007FFFFFFFFFFF:
+            if ip < 0x1000 or ip > max_va:
                 break
             try:
                 sym, dso = FuncPerfMgr._lookupUserSym(
@@ -150028,6 +150435,15 @@ class BpfMgr(object):
                 search_paths = [
                     "/lib/aarch64-linux-gnu/",
                     "/usr/lib/aarch64-linux-gnu/",
+                    "/lib/",
+                    "/usr/lib/",
+                ]
+            elif arch == "riscv64":
+                search_paths = [
+                    "/lib/riscv64-linux-gnu/",
+                    "/usr/lib/riscv64-linux-gnu/",
+                    "/lib64/lp64d/",
+                    "/usr/lib64/lp64d/",
                     "/lib/",
                     "/usr/lib/",
                 ]
@@ -157238,13 +157654,11 @@ class BpfMgr(object):
           reply = arg3
 
         ARM64 pt_regs: x0@0, x1@8, x2@16, x3@24
+        RISC-V pt_regs: a0@80, a1@88, a2@96, a3@104
         x86_64 pt_regs: rdi@112, rsi@104, rdx@96, rcx@88
         """
-        arch = SysMgr.getArch()
-        if "aarch64" in arch or "arm64" in arch:
-            return {"tr": 16, "reply": 24}
-        else:  # x86_64 default
-            return {"tr": 96, "reply": 88}
+        offs = BpfMgr._ptRegsArgOffsets()
+        return {"tr": offs[2], "reply": offs[3]}
 
     @staticmethod
     def _getFutexArgOffset():
@@ -157253,13 +157667,7 @@ class BpfMgr(object):
         futex_wait(u32 __user *uaddr, ...) - arg0.
         ARM64 pt_regs: x0@0. RISC-V pt_regs: a0@80. x86_64 pt_regs: rdi@112.
         """
-        arch = SysMgr.getArch()
-        if arch == "aarch64":
-            return 0
-        elif arch == "riscv64":
-            return 80
-        else:  # x86_64 default (rdi)
-            return 112
+        return BpfMgr._ptRegsArgOffset(0)
 
     @staticmethod
     def genBinderIfaceKprobeProg(iface_tmp_map_fd, arg_offsets):
@@ -162803,11 +163211,7 @@ class BpfMgr(object):
         LM = BpfMgr.buildLoadMapFd
         R0, R1, R2, R3, R4, R6, R7, R9, R10 = 0, 1, 2, 3, 4, 6, 7, 9, 10
         FID = ConfigMgr.BPF_FUNC_ID
-        si_off = (
-            8
-            if SysMgr.arch == "aarch64"
-            else (88 if SysMgr.arch == "riscv64" else 104)
-        )  # 2nd arg offset in pt_regs
+        si_off = BpfMgr._ptRegsArgOffset(1)  # 2nd arg offset in pt_regs
 
         insns = b""
         insns += bi(0xBF, R9, R1, 0, 0)  # R9 = ctx (pt_regs*)
@@ -162857,11 +163261,7 @@ class BpfMgr(object):
         LM = BpfMgr.buildLoadMapFd
         R0, R1, R2, R3, R7, R9, R10 = 0, 1, 2, 3, 7, 9, 10
         FID = ConfigMgr.BPF_FUNC_ID
-        di_off = (
-            0
-            if SysMgr.arch == "aarch64"
-            else (80 if SysMgr.arch == "riscv64" else 112)
-        )  # 1st arg offset in pt_regs
+        di_off = BpfMgr._ptRegsArgOffset(0)  # 1st arg offset in pt_regs
 
         insns = b""
         insns += bi(0xBF, R9, R1, 0, 0)  # R9 = ctx (pt_regs*)
@@ -182729,6 +183129,25 @@ class Debugger(object):
         return user_regs_struct()
 
     def getFpItemRegs(self, ftype, num):
+        if self.arch == "riscv64":
+            # RISC-V LP64F/LP64D psABI: FP argument registers are fa0..fa7 = f10..f17 #
+            if num < 0 or num >= 8:
+                return None
+            try:
+                raw = int(self.fpregs.f[10 + num])
+                if ftype == "float":
+                    # RISC-V D-extension NaN-boxes 32-bit floats in low 32 bits #
+                    return struct.unpack(
+                        "<f", struct.pack("<I", raw & 0xFFFFFFFF)
+                    )[0]
+                elif ftype in ("double", "long double"):
+                    return struct.unpack("<d", struct.pack("<Q", raw))[0]
+                return None
+            except SystemExit:
+                sys.exit(0)
+            except:
+                return None
+
         try:
             ftype = {
                 "float": c_float,
@@ -182857,15 +183276,194 @@ class Debugger(object):
             self.readPyFrame = self.readPyFrame64
             self.readPyState = self.readPyState64
 
+        self.brkInstCompact = None
         if self.arch in ("aarch64", "arm"):
             self.brkInst = b"\xfe\xde\xff\xe7"
             self.prevInstOffset = 0
         elif self.arch == "riscv64":
-            self.brkInst = b"\x73\x00\x10\x00"
-            self.prevInstOffset = 1
+            self.brkInst = b"\x73\x00\x10\x00"  # 32-bit ebreak (0x00100073)
+            self.brkInstCompact = b"\x02\x90"  # 16-bit c.ebreak (0x9002)
+            self.prevInstOffset = 0
         else:
             self.brkInst = b"\xcc"
             self.prevInstOffset = 1
+
+    def _isBrkInst(self, data):
+        if not data:
+            return False
+        if data.startswith(self.brkInst):
+            return True
+        if self.brkInstCompact and data.startswith(self.brkInstCompact):
+            return True
+        return False
+
+    def _getBrkInstForOrig(self, origWord, size=1):
+        if (
+            self.arch == "riscv64"
+            and self.brkInstCompact
+            and origWord
+            and (origWord[0] & 0x3) != 0x3
+        ):
+            base = self.brkInstCompact
+        else:
+            base = self.brkInst
+        return base if size == 1 else base * size
+
+    @staticmethod
+    def _riscvSignExt(val, bits):
+        sign = 1 << (bits - 1)
+        return val - (1 << bits) if (val & sign) else val
+
+    def _riscvGetReg(self, idx):
+        if idx <= 0 or idx >= 32:
+            return 0
+        return int(getattr(self.regs, ConfigMgr.REGS_RISCV64[idx], 0))
+
+    def _riscvNextPc(self, pc, instBytes):
+        """Decode RV64GC instruction at pc and return the next PC for software single-step."""
+        if not instBytes or len(instBytes) < 2:
+            return pc + 4
+        mask64 = 0xFFFFFFFFFFFFFFFF
+        insn16 = struct.unpack_from("<H", instBytes, 0)[0]
+
+        # 16-bit RVC compressed instruction: bits[1:0] != 0b11 #
+        if (insn16 & 0x3) != 0x3:
+            quad = insn16 & 0x3
+            funct3 = (insn16 >> 13) & 0x7
+            if quad == 0x1:
+                if funct3 == 0x5:  # C.J
+                    imm = (
+                        (((insn16 >> 12) & 0x1) << 11)
+                        | (((insn16 >> 11) & 0x1) << 4)
+                        | (((insn16 >> 9) & 0x3) << 8)
+                        | (((insn16 >> 8) & 0x1) << 10)
+                        | (((insn16 >> 7) & 0x1) << 6)
+                        | (((insn16 >> 6) & 0x1) << 7)
+                        | (((insn16 >> 3) & 0x7) << 1)
+                        | (((insn16 >> 2) & 0x1) << 5)
+                    )
+                    return (pc + self._riscvSignExt(imm, 12)) & mask64
+                elif funct3 in (0x6, 0x7):  # C.BEQZ / C.BNEZ
+                    rs1 = 8 + ((insn16 >> 7) & 0x7)
+                    val = self._riscvGetReg(rs1) & mask64
+                    taken = (val == 0) if funct3 == 0x6 else (val != 0)
+                    if taken:
+                        imm = (
+                            (((insn16 >> 12) & 0x1) << 8)
+                            | (((insn16 >> 10) & 0x3) << 3)
+                            | (((insn16 >> 5) & 0x3) << 6)
+                            | (((insn16 >> 3) & 0x3) << 1)
+                            | (((insn16 >> 2) & 0x1) << 5)
+                        )
+                        return (pc + self._riscvSignExt(imm, 9)) & mask64
+            elif quad == 0x2:
+                if funct3 == 0x4:  # C.JR / C.JALR
+                    rs1 = (insn16 >> 7) & 0x1F
+                    rs2 = (insn16 >> 2) & 0x1F
+                    if rs2 == 0 and rs1 != 0:
+                        return (self._riscvGetReg(rs1) & ~1) & mask64
+            return (pc + 2) & mask64
+
+        # 32-bit standard RV64I instruction #
+        if len(instBytes) < 4:
+            return (pc + 4) & mask64
+        insn = struct.unpack_from("<I", instBytes, 0)[0]
+        opcode = insn & 0x7F
+        if opcode == 0x6F:  # JAL
+            imm = (
+                (((insn >> 31) & 0x1) << 20)
+                | (((insn >> 21) & 0x3FF) << 1)
+                | (((insn >> 20) & 0x1) << 11)
+                | (((insn >> 12) & 0xFF) << 12)
+            )
+            return (pc + self._riscvSignExt(imm, 21)) & mask64
+        elif opcode == 0x67 and ((insn >> 12) & 0x7) == 0:  # JALR
+            rs1 = (insn >> 15) & 0x1F
+            imm = self._riscvSignExt((insn >> 20) & 0xFFF, 12)
+            return ((self._riscvGetReg(rs1) + imm) & ~1) & mask64
+        elif opcode == 0x63:  # B-type conditional branches
+            funct3 = (insn >> 12) & 0x7
+            v1 = self._riscvGetReg((insn >> 15) & 0x1F) & mask64
+            v2 = self._riscvGetReg((insn >> 20) & 0x1F) & mask64
+            sv1 = self._riscvSignExt(v1, 64)
+            sv2 = self._riscvSignExt(v2, 64)
+            taken = False
+            if funct3 == 0x0:  # BEQ
+                taken = v1 == v2
+            elif funct3 == 0x1:  # BNE
+                taken = v1 != v2
+            elif funct3 == 0x4:  # BLT
+                taken = sv1 < sv2
+            elif funct3 == 0x5:  # BGE
+                taken = sv1 >= sv2
+            elif funct3 == 0x6:  # BLTU
+                taken = v1 < v2
+            elif funct3 == 0x7:  # BGEU
+                taken = v1 >= v2
+            if taken:
+                imm = (
+                    (((insn >> 31) & 0x1) << 12)
+                    | (((insn >> 25) & 0x3F) << 5)
+                    | (((insn >> 8) & 0xF) << 1)
+                    | (((insn >> 7) & 0x1) << 11)
+                )
+                return (pc + self._riscvSignExt(imm, 13)) & mask64
+        return (pc + 4) & mask64
+
+    def _riscvSingleStep(self, addr):
+        """Software single-step for Linux RISC-V (PTRACE_SINGLESTEP is unsupported)."""
+        instBytes = self.readMem(addr, 4)
+        nextPc = self._riscvNextPc(addr, instBytes)
+
+        # Atomic LR/SC guard: stepping between lr.{w,d} and sc.{w,d} clears the
+        # hart reservation and causes an infinite retry loop. Skip past matching SC.
+        if instBytes and len(instBytes) >= 4:
+            firstInsn = struct.unpack_from("<I", instBytes, 0)[0]
+            if (firstInsn & 0x7F) == 0x2F and ((firstInsn >> 27) & 0x1F) == 0x02:
+                scanPc = addr + 4
+                for _ in range(16):
+                    sBytes = self.readMem(scanPc, 4)
+                    if not sBytes or len(sBytes) < 2:
+                        break
+                    s16 = struct.unpack_from("<H", sBytes, 0)[0]
+                    if (s16 & 0x3) != 0x3:
+                        scanPc += 2
+                        continue
+                    if len(sBytes) < 4:
+                        break
+                    s32 = struct.unpack_from("<I", sBytes, 0)[0]
+                    if (s32 & 0x7F) == 0x2F and ((s32 >> 27) & 0x1F) == 0x03:
+                        nextPc = scanPc + 4
+                        break
+                    scanPc += 4
+
+        if not nextPc or nextPc == addr or nextPc < 0x1000:
+            self.cont()
+            self.stop()
+            return self.waitpid()
+
+        # If another active breakpoint is already at nextPc, just continue to it #
+        if nextPc in self.bpList and self.bpList[nextPc].get("set"):
+            self.cont()
+            return self.waitpid()
+
+        nextOrig = self.readMem(nextPc, 4)
+        if not nextOrig:
+            self.cont()
+            self.stop()
+            return self.waitpid()
+
+        stepBrk = self._getBrkInstForOrig(nextOrig)
+        if self.writeMem(nextPc, stepBrk, skipCheck=True) < 0:
+            self.cont()
+            self.stop()
+            return self.waitpid()
+
+        try:
+            self.cont()
+            return self.waitpid()
+        finally:
+            self.writeMem(nextPc, nextOrig[: len(stepBrk)], skipCheck=True)
 
     def __init__(self, pid=None, execCmd=None, attach=True, mode=None):
         self.pthreadid = 0
@@ -183865,15 +184463,26 @@ typedef struct {
                 regs.r9,
             )
         elif arch == "riscv64":
-            ret = (
-                regs.a0,
-                regs.a1,
-                regs.a2,
-                regs.a3,
-                regs.a4,
-                regs.a5,
-                regs.a6,
-            )
+            if syscall:
+                ret = (
+                    regs.a0,
+                    regs.a1,
+                    regs.a2,
+                    regs.a3,
+                    regs.a4,
+                    regs.a5,
+                )
+            else:
+                ret = (
+                    regs.a0,
+                    regs.a1,
+                    regs.a2,
+                    regs.a3,
+                    regs.a4,
+                    regs.a5,
+                    regs.a6,
+                    regs.a7,
+                )
         elif arch == "arm":
             ret = (
                 regs.r0,
@@ -185884,8 +186493,12 @@ typedef struct {
         else:
             lock = False
 
-        if savedData and not savedData.startswith(self.brkInst):
-            self.writeMem(addr, savedData, skipCheck=True)
+        if savedData and not self._isBrkInst(savedData):
+            if self.arch == "riscv64":
+                bpInst = self.bpList[addr].get("brkInst", self.brkInst)
+                self.writeMem(addr, savedData[: len(bpInst)], skipCheck=True)
+            else:
+                self.writeMem(addr, savedData, skipCheck=True)
 
         if lock:
             self.unlock(nrLock)
@@ -186782,7 +187395,7 @@ typedef struct {
 
             if not origWord:
                 return False
-            elif origWord.startswith(self.brkInst):
+            elif self._isBrkInst(origWord):
                 SysMgr.printWarn(
                     (
                         "failed to inject a breakpoint to %s(%s) for %s "
@@ -186828,8 +187441,11 @@ typedef struct {
                     SysMgr.collectSystemPerfData()
                     self.perfFds = SysMgr.initProcPerfEvents(self.pid)
 
+            inst = self._getBrkInstForOrig(origWord, size)
+
             self.bpList[addr] = {
                 "data": origWord,
+                "brkInst": inst,
                 "number": len(self.bpList),
                 "symbol": sym,
                 "reins": reins,
@@ -186843,10 +187459,11 @@ typedef struct {
             if self.forked:
                 self.bpNewList[addr] = self.bpList[addr]
 
-        if size == 1:
-            inst = self.brkInst
-        else:
-            inst = self.brkInst * size
+        inst = (
+            self.bpList[addr].get("brkInst")
+            if size == 1
+            else None
+        ) or self._getBrkInstForOrig(origWord, size)
 
         if not sym:
             sym = self.bpList[addr]["symbol"]
@@ -187488,6 +188105,9 @@ typedef struct {
                     self.regs.x16 &= rval  # pylint: disable=no-member
         elif self.arch == "riscv64":
             self.setLR(0)
+            # RISC-V psABI requires 16-byte aligned SP on function entry #
+            if self.sp & 0xF:
+                self.setSP(self.sp & ~0xF)
         elif self.arch == "x64":
             wordSize = self.wordSize
             newSP = self.sp
@@ -191781,6 +192401,33 @@ typedef struct {
             if brief:
                 SysMgr.addPrint("%s\n%s\n" % (regstr, regstrline), force=True)
 
+            if self.arch == "riscv64":
+                vstate = self.getVecRegs()
+                if vstate:
+                    SysMgr.addPrint(
+                        "%13s: VLEN=%d vl=%d vstart=%d vtype=0x%x (%s) vcsr=0x%x\n"
+                        % (
+                            "RVV",
+                            vstate["vlen_bits"],
+                            vstate["vl"],
+                            vstate["vstart"],
+                            vstate["vtype"],
+                            vstate["vtype_decoded"]["summary"],
+                            vstate["vcsr"],
+                        ),
+                        force=True,
+                    )
+                    if "VREG" in SysMgr.environList:
+                        for idx in range(32):
+                            vname = "v%d" % idx
+                            rawv = vstate["regs"].get(vname)
+                            if rawv:
+                                SysMgr.addPrint(
+                                    "%13s: 0x%s\n"
+                                    % (vname, rawv[::-1].hex()),
+                                    force=True,
+                                )
+
         if sig and "NOSIG" not in SysMgr.environList:
             try:
                 signame = ConfigMgr.SIG_LIST[long(self.lastSig)]
@@ -192848,17 +193495,22 @@ typedef struct {
                 elif cur:
                     if typeName in ("float", "double", "long double"):
                         if not updateFpRegs:
-                            if self.getFpRegs() != 0:
-                                sys.exit(-1)
-                            updateFpRegs = True
-                        # TODO: handle long double (16 bytes) #
-                        paramVal = self.getFpItemRegs(typeName, fpRegNum)
+                            if self.getFpRegs() == 0:
+                                updateFpRegs = True
+                            else:
+                                updateFpRegs = -1
+                        if updateFpRegs is True:
+                            # TODO: handle long double (16 bytes) #
+                            val = self.getFpItemRegs(typeName, fpRegNum)
+                            paramVal = val if val is not None else "??"
                         fpRegNum += 1
                     else:
-                        paramVal = self.readArgs()[genRegNum]
+                        _args = self.readArgs()
+                        if _args and genRegNum < len(_args):
+                            paramVal = _args[genRegNum]
+                            if isAddr:
+                                paramVal = hex(paramVal)
                         genRegNum += 1
-                        if isAddr:
-                            paramVal = hex(paramVal)
                 elif "loc" in abbrev[item]:
                     # sec_offset #
                     # TODO: handle this attribute #
@@ -193002,11 +193654,23 @@ typedef struct {
 
         cfaInfo = rule["cfa"]
         if cfaInfo[exprIdx]:
-            return _getRetAddr()
-        reg = self.archRegList[cfaInfo[regIdx]]
-        regval = getattr(self.regs, reg)
-        offset = cfaInfo[offsetIdx]
-        cfa = regval + offset
+            dwarfRegs = [getattr(self.regs, r, 0) for r in self.archRegList]
+            if self.arch == "riscv64" and dwarfRegs:
+                dwarfRegs[0] = 0  # x0 is hardwired zero in DWARF
+            cfa, ok = FuncPerfMgr._evalDWOP(
+                cfaInfo[exprIdx],
+                0,
+                dwarfRegs,
+                getattr(self, "wordSize", 8),
+                readMem,
+            )
+            if not ok or not cfa:
+                return _getRetAddr()
+        else:
+            reg = self.archRegList[cfaInfo[regIdx]]
+            regval = getattr(self.regs, reg)
+            offset = cfaInfo[offsetIdx]
+            cfa = regval + offset
 
         if Debugger.envFlags["PRINTARG"]:
             paramList = self.getParamsInfo(dwarf, vaddr, faddr, cfa, cur)
@@ -193050,6 +193714,8 @@ typedef struct {
                     dwarfRegs = [
                         getattr(self.regs, r, 0) for r in self.archRegList
                     ]
+                    if self.arch == "riscv64" and dwarfRegs:
+                        dwarfRegs[0] = 0  # x0 is hardwired zero in DWARF
                     rval, ok = FuncPerfMgr._evalDWOP(
                         offset,
                         cfa,
@@ -193073,8 +193739,12 @@ typedef struct {
             except:
                 pass
 
-        # get CFA offset for return address #
-        pcIdx = ConfigMgr.pcRegIndex[SysMgr.arch]
+        # get CFA offset for return address (RISC-V DWARF RA column is 1=ra) #
+        pcIdx = (
+            1
+            if self.arch == "riscv64"
+            else ConfigMgr.pcRegIndex[SysMgr.arch]
+        )
 
         self.updateNamedRegs()
         self.setSP(cfa)
@@ -193274,19 +193944,22 @@ typedef struct {
         return self.convAddrList(btList)
 
     def getBacktrace_RISCV64(self, limit=32, cur=False, dumpStack=False):
-        # SV48 Virtual Addressing for RISCV64 #
-        nextFp = self.fp & 0xFFFFFFFFFFFF
-        nextLr = self.lr & 0xFFFFFFFFFFFF
+        # Sv39/Sv48/Sv57 user-space VA mask (56-bit max user VA) #
+        vaMask = 0x00FFFFFFFFFFFFFF
+        nextFp = self.fp & vaMask
+        nextLr = self.lr & vaMask
 
-        if nextLr:
+        # skip invalid initial LR (below mmap_min_addr = 0x10000) #
+        if nextLr and nextLr >= 0x10000:
             btList = [nextLr]
         else:
             btList = []
 
-        if cur:
+        if cur and self.pc:
             btList.insert(0, self.pc)
 
         savedLr = nextLr
+        prevFp = 0
 
         if dumpStack:
             self.getStack()
@@ -193298,37 +193971,45 @@ typedef struct {
                 break
             elif nextLr & 0x1 or nextFp & 0x1:
                 break
+            elif nextFp & 0xF:
+                # FP must be 16-byte aligned per RISC-V psABI #
+                break
+            elif prevFp and nextFp <= prevFp:
+                # FP must strictly increase toward outer frames #
+                break
 
             try:
-                nextAddr = nextFp + ConfigMgr.wordSize
-                if nextAddr < self.startAddr:
+                # RISC-V psABI frame layout (-fno-omit-frame-pointer):
+                #   [fp - 8]  = saved ra
+                #   [fp - 16] = saved s0/fp #
+                raAddr = nextFp - ConfigMgr.wordSize
+                fpAddr = nextFp - (2 * ConfigMgr.wordSize)
+                if fpAddr < self.startAddr:
                     break
-                elif dumpStack:
-                    nextLr = self.getWordFromStack(nextAddr)
+                if dumpStack:
+                    nextLr = self.getWordFromStack(raAddr)
+                    prevFp = nextFp
+                    nextFp = self.getWordFromStack(fpAddr)
                 else:
-                    nextLr = self.readWord(nextAddr)
+                    nextLr = self.readWord(raAddr)
+                    prevFp = nextFp
+                    nextFp = self.readWord(fpAddr)
 
-                if nextFp < self.startAddr:
-                    break
-                elif dumpStack:
-                    nextFp = self.getWordFromStack(nextFp)
-                else:
-                    nextFp = self.readWord(nextFp)
-
-                # SV48 Virtual Addressing for RISCV64 #
-                nextLr &= 0xFFFFFFFFFFFF
-                nextFp &= 0xFFFFFFFFFFFF
-
-                if nextFp <= 0:
-                    break
+                nextLr &= vaMask
+                nextFp &= vaMask
             except SystemExit:
                 sys.exit(0)
             except:
                 break
 
             if savedLr != nextLr:
+                if nextLr < 0x10000:
+                    break
                 btList.append(nextLr)
                 savedLr = nextLr
+
+            if nextFp <= 0:
+                break
 
         return self.convAddrList(btList)
 
@@ -193999,10 +194680,13 @@ typedef struct {
             if self.arch == "arm":
                 self.cont()
                 self.stop()
+                ret = self.waitpid()
+            elif self.arch == "riscv64":
+                ret = self._riscvSingleStep(addr)
             else:
                 ret = self.ptrace(self.singlestepCmd)
+                ret = self.waitpid()
 
-            ret = self.waitpid()
             self.checkStat(ret, reason="of injection failure")
 
         self.injectBp(addr, sym, fname=fname, reins=reins)
@@ -197948,7 +198632,7 @@ typedef struct {
 
     def setRetBp(self, sym, fname, cmd=None):
         try:
-            if self.arch in ("aarch64", "arm"):
+            if self.arch in ("aarch64", "arm", "riscv64"):
                 pos = self.lr
             else:
                 pos = self.getBacktrace(limit=2, cur=False)[0][0]
@@ -198567,7 +199251,11 @@ typedef struct {
                 have been written. """
                 for _bpAddr, _bpData in list(self.bpList.items()):
                     if _bpData.get("set"):
-                        self.writeMem(_bpAddr, self.brkInst, skipCheck=True)
+                        self.writeMem(
+                            _bpAddr,
+                            _bpData.get("brkInst", self.brkInst),
+                            skipCheck=True,
+                        )
 
                 stat = self.getStatList(status=True)
                 if not stat:
@@ -198720,7 +199408,7 @@ typedef struct {
             else:
                 origWord = instance.readMem(addr)
 
-            if origWord and origWord.startswith(instance.brkInst):
+            if origWord and instance._isBrkInst(origWord):
                 ret = instance.getSymbolInfo(addr)
                 fname = ret[1]
                 offset = long(ret[2], 16)
@@ -199797,18 +200485,22 @@ typedef struct {
         except SystemExit:
             sys.exit(0)
         except:
-            self.supportSetRegset = False
-
-            if newObj:
-                addr = addressof(newObj)
-            elif temp:
-                addr = addressof(self.tempRegs)
+            if self.arch in ("riscv64", "aarch64"):
+                # RISC-V/AArch64 have no legacy PTRACE_SETREGS #
+                ret = -1
             else:
-                addr = addressof(self.regs)
+                self.supportSetRegset = False
 
-            cmd = self.setregsCmd
+                if newObj:
+                    addr = addressof(newObj)
+                elif temp:
+                    addr = addressof(self.tempRegs)
+                else:
+                    addr = addressof(self.regs)
 
-            ret = self.ptrace(cmd, 0, addr)
+                cmd = self.setregsCmd
+
+                ret = self.ptrace(cmd, 0, addr)
 
         if ret >= 0:
             return True
@@ -199866,17 +200558,23 @@ typedef struct {
         except SystemExit:
             sys.exit(0)
         except:
-            self.supportGetRegset = False
-
-            if new:
-                addr = addressof(newObj)
-            elif temp:
-                addr = addressof(self.tempFpRegs)
+            if self.arch in ("riscv64", "aarch64"):
+                # RISC-V/AArch64 have no legacy PTRACE_GETFPREGS; failure here
+                # (e.g. soft-float RV64IMAC or lazy FP ENODATA) must NOT disable
+                # PTRACE_GETREGSET for general-purpose NT_PRSTATUS reads.
+                ret = -1
             else:
-                addr = addressof(self.fpregs)
+                self.supportGetRegset = False
 
-            cmd = self.getfpregsCmd
-            ret = self.ptrace(cmd, 0, addr)
+                if new:
+                    addr = addressof(newObj)
+                elif temp:
+                    addr = addressof(self.tempFpRegs)
+                else:
+                    addr = addressof(self.fpregs)
+
+                cmd = self.getfpregsCmd
+                ret = self.ptrace(cmd, 0, addr)
 
         if ret != 0:
             if not self.isAlive():
@@ -199897,6 +200595,88 @@ typedef struct {
             return newObj
         else:
             return ret
+
+    @staticmethod
+    def decodeRiscvVtype(vtype):
+        """Decode RISC-V Vector vtype CSR into human-readable fields."""
+        lmulMap = {
+            0: "m1",
+            1: "m2",
+            2: "m4",
+            3: "m8",
+            5: "mf8",
+            6: "mf4",
+            7: "mf2",
+        }
+        vill = (vtype >> 63) & 0x1
+        vma = (vtype >> 7) & 0x1
+        vta = (vtype >> 6) & 0x1
+        vsewBits = (vtype >> 3) & 0x7
+        vsew = (8 << vsewBits) if vsewBits <= 3 else 0
+        vlmul = lmulMap.get(vtype & 0x7, "reserved")
+        return {
+            "vill": vill,
+            "vma": vma,
+            "vta": vta,
+            "vsew": vsew,
+            "vlmul": vlmul,
+            "summary": (
+                "vill"
+                if vill
+                else "e%d,%s,%s,%s"
+                % (vsew, vlmul, "ta" if vta else "tu", "ma" if vma else "mu")
+            ),
+        }
+
+    @staticmethod
+    def _parseRiscvVecRegset(buf):
+        """Parse Linux __riscv_v_regset_state buffer (NT_RISCV_VECTOR)."""
+        hdrSize = 40  # 5 * u64: vstart, vl, vtype, vcsr, vlenb
+        if not buf or len(buf) < hdrSize:
+            return None
+        vstart, vl, vtype, vcsr, vlenb = struct.unpack_from("<5Q", buf, 0)
+        regs = {}
+        if vlenb > 0 and len(buf) >= hdrSize + 32 * vlenb:
+            for idx in range(32):
+                off = hdrSize + idx * vlenb
+                regs["v%d" % idx] = bytes(buf[off : off + vlenb])
+        return {
+            "vstart": vstart,
+            "vl": vl,
+            "vtype": vtype,
+            "vtype_decoded": Debugger.decodeRiscvVtype(vtype),
+            "vcsr": vcsr,
+            "vlenb": vlenb,
+            "vlen_bits": vlenb * 8,
+            "regs": regs,
+        }
+
+    def getVecRegs(self, maxVlenb=512):
+        """Read RISC-V Vector (RVV 1.0) register state via PTRACE_GETREGSET(NT_RISCV_VECTOR)."""
+        if self.arch != "riscv64" or not self.supportGetRegset:
+            return None
+        ntVec = ConfigMgr.NT_TYPE.get("NT_RISCV_VECTOR", 0x901)
+        bufSize = 40 + 32 * maxVlenb
+        buf = (c_ubyte * bufSize)()
+        iov = self.getIovec(buf)
+        ret = self.ptrace(self.getregsetCmd, ntVec, addressof(iov))
+        if ret != 0 or iov.iov_len < 40:
+            return None
+        return Debugger._parseRiscvVecRegset(bytes(buf[: iov.iov_len]))
+
+    def getRiscvCsrRegs(self):
+        """Read RISC-V CSR regset via PTRACE_GETREGSET(NT_RISCV_CSR)."""
+        if self.arch != "riscv64" or not self.supportGetRegset:
+            return None
+        ntCsr = ConfigMgr.NT_TYPE.get("NT_RISCV_CSR", 0x900)
+        # struct __riscv_extra_ext_header / __riscv_v_ext_state / __riscv_ctx_hdr (minimum u64 * 4)
+        buf = (c_uint64 * 8)()
+        iov = self.getIovec(buf)
+        ret = self.ptrace(self.getregsetCmd, ntCsr, addressof(iov))
+        if ret != 0 or iov.iov_len < 8:
+            return None
+        cnt = iov.iov_len // 8
+        return [int(buf[i]) for i in range(cnt)]
 
     def getRegs(self, temp=False, new=False):
         if new:
@@ -199922,17 +200702,21 @@ typedef struct {
         except SystemExit:
             sys.exit(0)
         except:
-            self.supportGetRegset = False
-
-            if new:
-                addr = addressof(newObj)
-            elif temp:
-                addr = addressof(self.tempRegs)
+            if self.arch in ("riscv64", "aarch64"):
+                # RISC-V/AArch64 have no legacy PTRACE_GETREGS #
+                ret = -1
             else:
-                addr = addressof(self.regs)
+                self.supportGetRegset = False
 
-            cmd = self.getregsCmd
-            ret = self.ptrace(cmd, 0, addr)
+                if new:
+                    addr = addressof(newObj)
+                elif temp:
+                    addr = addressof(self.tempRegs)
+                else:
+                    addr = addressof(self.regs)
+
+                cmd = self.getregsCmd
+                ret = self.ptrace(cmd, 0, addr)
 
         if ret != 0:
             if not self.isAlive():
@@ -204049,6 +204833,7 @@ class ElfAnalyzer(object):
         9: "R_RISCV_TLS_DTPREL64",
         10: "R_RISCV_TLS_TPREL32",
         11: "R_RISCV_TLS_TPREL64",
+        12: "R_RISCV_TLSDESC",
         16: "R_RISCV_BRANCH",
         17: "R_RISCV_JAL",
         18: "R_RISCV_CALL",
@@ -204088,7 +204873,7 @@ class ElfAnalyzer(object):
         52: "R_RISCV_SUB6",
         53: "R_RISCV_SET6",
         54: "R_RISCV_SET8",
-        55: "R_RISCV_SET1",
+        55: "R_RISCV_SET16",
         56: "R_RISCV_SET32",
         57: "R_RISCV_32_PCREL",
         58: "R_RISCV_IRELATIVE",
@@ -204099,6 +204884,7 @@ class ElfAnalyzer(object):
         63: "R_RISCV_TLSDESC_LOAD_LO12",
         64: "R_RISCV_TLSDESC_ADD_LO12",
         65: "R_RISCV_TLSDESC_CALL",
+        191: "R_RISCV_VENDOR",
     }
 
     EI_MACHINE_TYPE = {
@@ -205118,8 +205904,8 @@ class ElfAnalyzer(object):
     SFRAME_MAX_MASK_ROWS = 65536
     # defined flags per version: V3 dropped SFRAME_F_FRAME_POINTER #
     SFRAME_VER_FLAGS = {1: 0x7, 2: 0x7, 3: 0x5}
-    # little-endian ABIs defined by the spec: AArch64-LE, AMD64 #
-    SFRAME_SUPPORTED_ABIS = (2, 3)
+    # little-endian ABIs defined by the spec: AArch64-LE, AMD64, RISC-V-LE #
+    SFRAME_SUPPORTED_ABIS = (2, 3, 5)
     # DWARF register numbers per arch for SFrame unwinding #
     SFRAME_ARCH_REGS = {
         1: {"sp": 31, "fp": 29, "ra": 30},  # AArch64 BE
@@ -207035,6 +207821,104 @@ class ElfAnalyzer(object):
         return decompressed, len(decompressed)
 
     @staticmethod
+    def _resolveDwarfRegName(regList, regNum, isRiscv=False):
+        """Resolve a DWARF register number safely, including RISC-V CSR numbers (4096..8191)."""
+        if regList and 0 <= regNum < len(regList):
+            return regList[regNum]
+        if isRiscv and 4096 <= regNum <= 8191:
+            csrMap = {
+                0x003: "fcsr",
+                0x008: "vstart",
+                0x009: "vxsat",
+                0x00A: "vxrm",
+                0x00F: "vcsr",
+                0xC20: "vl",
+                0xC21: "vtype",
+                0xC22: "vlenb",
+            }
+            csr = regNum - 4096
+            return csrMap.get(csr, "csr%x" % csr)
+        return "r%d" % regNum
+
+    @staticmethod
+    def _decodeRiscvFlags(e_flags):
+        """Decode RISC-V ELF e_flags (EF_RISCV_*) into human-readable list."""
+        flags = []
+        if e_flags & 0x0001:
+            flags.append("RVC")
+        floatAbi = (e_flags & 0x0006) >> 1
+        floatNames = {
+            0: "soft-float ABI",
+            1: "single-float ABI",
+            2: "double-float ABI",
+            3: "quad-float ABI",
+        }
+        flags.append(floatNames[floatAbi])
+        if e_flags & 0x0008:
+            flags.append("RVE")
+        if e_flags & 0x0010:
+            flags.append("TSO")
+        return flags
+
+    @staticmethod
+    def _parseGnuProperties(desc, is32Bit=False, e_machine=""):
+        """Parse NT_GNU_PROPERTY_TYPE_0 descriptor entries (including RISC-V CFI Zicfilp/Zicfiss)."""
+        if not desc or len(desc) < 8:
+            return []
+        align = 4 if is32Bit else 8
+        pos = 0
+        dlen = len(desc)
+        props = []
+        isRiscv = e_machine.startswith("RISC-V")
+        isArm64 = "AARCH64" in e_machine.upper()
+        while pos + 8 <= dlen:
+            pr_type, pr_datasz = struct.unpack_from("<II", desc, pos)
+            pos += 8
+            if pos + pr_datasz > dlen:
+                break
+            pdata = desc[pos : pos + pr_datasz]
+            pos += pr_datasz
+            rem = pos % align
+            if rem:
+                pos += align - rem
+            if pr_type == 0xC0000000 and pr_datasz >= 4:
+                val = struct.unpack_from("<I", pdata, 0)[0]
+                if isRiscv:
+                    feats = []
+                    if val & 0x1:
+                        feats.append("ZICFILP")
+                    if val & 0x2:
+                        feats.append("ZICFISS")
+                    props.append(
+                        "RISC-V feature: %s"
+                        % (", ".join(feats) if feats else hex(val))
+                    )
+                elif isArm64:
+                    feats = []
+                    if val & 0x1:
+                        feats.append("BTI")
+                    if val & 0x2:
+                        feats.append("PAC")
+                    if val & 0x4:
+                        feats.append("GCS")
+                    props.append(
+                        "AArch64 feature: %s"
+                        % (", ".join(feats) if feats else hex(val))
+                    )
+            elif pr_type == 0xC0000002 and pr_datasz >= 4:
+                val = struct.unpack_from("<I", pdata, 0)[0]
+                feats = []
+                if val & 0x1:
+                    feats.append("IBT")
+                if val & 0x2:
+                    feats.append("SHSTK")
+                props.append(
+                    "x86 feature: %s"
+                    % (", ".join(feats) if feats else hex(val))
+                )
+        return props
+
+    @staticmethod
     def _parseRiscvAttributes(data):
         """Parse .riscv.attributes section content (RISC-V psABI Tag definitions)"""
 
@@ -207066,51 +207950,72 @@ class ElfAnalyzer(object):
         if len(data) < 6 or data[0] != 0x41:
             return result
 
-        # read first sub-section (vendor sub-section)
+        # iterate vendor sub-sections (psABI allows multiple vendor blocks)
         pos = 1
-        sub_size = struct.unpack_from("<I", data, pos)[0]
-        if sub_size < 5 or 1 + sub_size > len(data):
-            return result
-        sub_end = pos + sub_size
-        pos += 4
-
-        # read vendor name (NUL-terminated)
-        nul = data.find(b"\x00", pos)
-        if nul < 0 or nul >= sub_end:
-            return result
-        result["vendor"] = data[pos:nul].decode("ascii", errors="replace")
-        pos = nul + 1
-
-        # read File attribute group (tag=1)
-        if pos >= sub_end:
-            return result
-        tag, pos = read_uleb128(data, pos)
-        if tag != 1 or pos + 4 > len(data):
-            return result
-
-        # group size includes: tag(1) + size(4) + content
-        attr_size = struct.unpack_from("<I", data, pos)[0]
-        attr_end = min(pos - 1 + attr_size, sub_end)
-        pos += 4
-
-        # parse tag/value pairs
+        dlen = len(data)
         tags = {}
-        while pos < attr_end:
-            t, pos = read_uleb128(data, pos)
-            if t not in RISCV_TAGS:
-                break  # unknown tag: stop to avoid position corruption
-            name, kind = RISCV_TAGS[t]
-            if kind == "str":
-                nul = data.find(b"\x00", pos)
-                if nul < 0 or nul > attr_end:
+        while pos + 4 <= dlen:
+            sub_size = struct.unpack_from("<I", data, pos)[0]
+            if sub_size < 5 or pos + sub_size > dlen:
+                break
+            sub_end = pos + sub_size
+            cur = pos + 4
+
+            # read vendor name (NUL-terminated)
+            nul = data.find(b"\x00", cur, sub_end)
+            if nul < 0:
+                break
+            vendor = data[cur:nul].decode("ascii", errors="replace")
+            cur = nul + 1
+
+            if vendor != "riscv":
+                pos = sub_end
+                continue
+
+            result["vendor"] = vendor
+
+            # scan attribute groups inside "riscv" subsection for Tag_File (1)
+            while cur < sub_end:
+                g_start = cur
+                tag, cur = read_uleb128(data, cur)
+                if cur + 4 > sub_end:
                     break
-                tags[name] = data[pos:nul].decode("ascii", errors="replace")
-                pos = nul + 1
-            else:
-                tags[name], pos = read_uleb128(data, pos)
+                attr_size = struct.unpack_from("<I", data, cur)[0]
+                if attr_size < 5 or g_start + attr_size > sub_end:
+                    break
+                attr_end = g_start + attr_size
+                cur += 4
+
+                if tag != 1:
+                    cur = attr_end
+                    continue
+
+                # parse tag/value pairs (psABI: even tag = ULEB128 int, odd tag = NTBS str)
+                while cur < attr_end:
+                    t, cur = read_uleb128(data, cur)
+                    if t in RISCV_TAGS:
+                        name, kind = RISCV_TAGS[t]
+                    else:
+                        name, kind = None, ("str" if (t & 1) else "int")
+                    if kind == "str":
+                        nul2 = data.find(b"\x00", cur, attr_end)
+                        if nul2 < 0:
+                            break
+                        val = data[cur:nul2].decode("ascii", errors="replace")
+                        cur = nul2 + 1
+                    else:
+                        val, cur = read_uleb128(data, cur)
+                    if name:
+                        tags[name] = val
+                cur = attr_end
+            break
 
         if tags:
             result["tags"] = tags
+            if "Tag_RISCV_arch" in tags:
+                parsedIsa = SysMgr.parseRiscvIsa(tags["Tag_RISCV_arch"])
+                if parsedIsa:
+                    result["parsedIsa"] = parsedIsa
 
         return result
 
@@ -207443,6 +208348,7 @@ class ElfAnalyzer(object):
         REG_NAME = {
             2: {31: "SP", 29: "FP", 30: "LR"},
             3: {7: "SP", 6: "FP", 16: "RA"},
+            5: {2: "SP", 8: "FP", 1: "RA"},
         }
         HDR_SIZE = 28  # preamble(4) + abi,fp,ra,auxlen(4) + 5 * u32 #
 
@@ -208793,7 +209699,9 @@ class ElfAnalyzer(object):
             ElfAnalyzer.RELOC_TYPE = ElfAnalyzer.RELOC_TYPE_x86
             regList = ConfigMgr.REGS_X86
         elif e_machine.startswith("RISC-V"):
+            ElfAnalyzer.PT_TYPE.update({0x70000003: "RISCV_ATTRIBUTES"})
             ElfAnalyzer.SH_TYPE.update({0x70000003: "ATTRIBUTES"})
+            ElfAnalyzer.DT_TYPE.update({0x70000001: "RISCV_VARIANT_CC"})
             ElfAnalyzer.RELOC_TYPE = ElfAnalyzer.RELOC_TYPE_RISCV64
             regList = ConfigMgr.REGS_RISCV64
         else:
@@ -208860,6 +209768,11 @@ class ElfAnalyzer(object):
         self.attr["elfHeader"]["phoff"] = e_phoff
         self.attr["elfHeader"]["shoff"] = e_shoff
         self.attr["elfHeader"]["flags"] = e_flags
+        e_flags_str = "0x%02x" % e_flags
+        if e_machine.startswith("RISC-V"):
+            rvFlags = ElfAnalyzer._decodeRiscvFlags(e_flags)
+            self.attr["elfHeader"]["flagsDesc"] = rvFlags
+            e_flags_str = "0x%02x (%s)" % (e_flags, ", ".join(rvFlags))
         self.attr["elfHeader"]["ehsize"] = e_ehsize
         self.attr["elfHeader"]["phentsize"] = e_phentsize
         self.attr["elfHeader"]["shnum"] = e_shnum
@@ -208886,7 +209799,7 @@ ABI Version:                       %s
 Entry point address:               0x%x
 Start of program headers:          %d (bytes into file)
 Start of section headers:          %d (bytes into file)
-Flags:                             0x%02x
+Flags:                             %s
 Size of this header:               %d (bytes)
 Size of program header:            %d (bytes)
 Number of program headers:         %d
@@ -208909,7 +209822,7 @@ Section header string table index: %d
                     e_entry,
                     e_phoff,
                     e_shoff,
-                    e_flags,
+                    e_flags_str,
                     e_ehsize,
                     e_phentsize,
                     e_shnum,
@@ -210791,6 +211704,8 @@ Section header string table index: %d
                 myObj["regOrder"] = ElfAnalyzer.regCacheList[regOrders]
 
             def _makeCFATable(self, entry, offset, regList, prt=False):
+                isRiscvReg = regList is ConfigMgr.REGS_RISCV64
+
                 def _getCFARule(cfa):
                     regIdx = ElfAnalyzer.CFARule.REG
                     offsetIdx = ElfAnalyzer.CFARule.OFFSET
@@ -210799,7 +211714,10 @@ Section header string table index: %d
                     if cfa[exprIdx]:
                         return "exp"
                     else:
-                        return "%s%+d" % (regList[cfa[regIdx]], cfa[offsetIdx])
+                        rname = ElfAnalyzer._resolveDwarfRegName(
+                            regList, cfa[regIdx], isRiscv=isRiscvReg
+                        )
+                        return "%s%+d" % (rname, cfa[offsetIdx])
 
                 def _getRegRule(reg):
                     typeIdx = ElfAnalyzer.RegisterRule.TYPE
@@ -210810,7 +211728,9 @@ Section header string table index: %d
                     if reg[typeIdx] in ("OFFSET", "VAL_OFFSET"):
                         s += "%+d" % reg[argIdx]
                     elif reg[typeIdx] == "REGISTER":
-                        s += regList[reg[argIdx]]
+                        s += ElfAnalyzer._resolveDwarfRegName(
+                            regList, reg[argIdx], isRiscv=isRiscvReg
+                        )
 
                     return s
 
@@ -210848,14 +211768,10 @@ Section header string table index: %d
                 s = str(self.cfaTableTitle)
 
                 for regnum in regOrder:
-                    try:
-                        s += str(regList[regnum]).ljust(6)
-                    except SystemExit:
-                        sys.exit(0)
-                    except:
-                        SysMgr.printWarn(
-                            "failed to get register name", reason=True
-                        )
+                    rname = ElfAnalyzer._resolveDwarfRegName(
+                        regList, regnum, isRiscv=isRiscvReg
+                    )
+                    s += str(rname).ljust(6)
 
                 s += "ra".ljust(6) + "\n"
                 regOrder.append(rar)
@@ -211005,16 +211921,12 @@ Section header string table index: %d
                 return "(" + " ".join(parts) + ")"
 
             def _printCFIs(cfi, cie=None, pc=None, regList=None):
+                isRiscvReg = regList is ConfigMgr.REGS_RISCV64
+
                 def _convRegName(arg, regList):
-                    try:
-                        return regList[arg]
-                    except SystemExit:
-                        sys.exit(0)
-                    except:
-                        SysMgr.printWarn(
-                            "failed to get register name", reason=True
-                        )
-                        return None
+                    return ElfAnalyzer._resolveDwarfRegName(
+                        regList, arg, isRiscv=isRiscvReg
+                    )
 
                 s = ""
                 for inst in cfi:
@@ -211912,6 +212824,9 @@ Section header string table index: %d
                 )
                 if "vendor" in parsed:
                     printer("  vendor: %s" % parsed["vendor"])
+                unalignedMap = {0: "no", 1: "yes"}
+                atomicMap = {0: "unknown", 16: "A6C", 32: "A6S", 48: "A7"}
+                x3Map = {0: "unknown", 1: "gp", 2: "raw", 3: "tmp"}
                 for tag_name, tag_val in tags.items():
                     if tag_name == "Tag_RISCV_priv_spec":
                         printer(
@@ -211928,10 +212843,48 @@ Section header string table index: %d
                         "Tag_RISCV_priv_spec_revision",
                     ):
                         pass  # printed together with Tag_RISCV_priv_spec
+                    elif tag_name == "Tag_RISCV_unaligned_access":
+                        printer(
+                            "  %s: %s (%s)"
+                            % (
+                                tag_name,
+                                tag_val,
+                                unalignedMap.get(tag_val, "unknown"),
+                            )
+                        )
+                    elif tag_name == "Tag_RISCV_atomic_abi":
+                        printer(
+                            "  %s: %s (%s)"
+                            % (
+                                tag_name,
+                                tag_val,
+                                atomicMap.get(tag_val, "unknown"),
+                            )
+                        )
+                    elif tag_name == "Tag_RISCV_x3_reg_usage":
+                        printer(
+                            "  %s: %s (%s)"
+                            % (
+                                tag_name,
+                                tag_val,
+                                x3Map.get(tag_val, "unknown"),
+                            )
+                        )
                     elif isinstance(tag_val, str):
                         printer('  %s: "%s"' % (tag_name, tag_val))
                     else:
                         printer("  %s: %s" % (tag_name, tag_val))
+                if "parsedIsa" in parsed:
+                    pIsa = parsed["parsedIsa"]
+                    printer(
+                        "  Profile: %s (base=%s, std=%s, ext=%d)"
+                        % (
+                            pIsa["profile"],
+                            pIsa["base"],
+                            "".join(pIsa["std_exts"]),
+                            len(pIsa["multi_exts"]),
+                        )
+                    )
                 printer(oneLineLoc)
 
             if parsed:
@@ -211983,13 +212936,24 @@ Section header string table index: %d
                     descstr = UtilMgr.convStr2Bytes(desc)
                 else:
                     origDescsz = descsz
+                    desc = b""
                     descstr = "N/A"
+
+                gnuProps = []
+                if name == "GNU" and ntype == 5 and desc:
+                    gnuProps = ElfAnalyzer._parseGnuProperties(
+                        desc, is32Bit=self.is32Bit, e_machine=e_machine
+                    )
+                    if gnuProps:
+                        self.attr["gnuProperties"] = gnuProps
 
                 if debug:
                     printer(
                         "%20s %16s [type:%x] %s"
                         % (name, hex(origDescsz), ntype, descstr)
                     )
+                    if gnuProps:
+                        printer("  Properties: %s" % "; ".join(gnuProps))
 
                 self.attr[shname.lstrip(".")] = {
                     "name": name,
@@ -250341,10 +251305,19 @@ function isAutoNamedPlot(name) {{
                     and self.wakeupData["valid"] > 0
                 ):
                     self.wakeupData["valid"] -= 1
-                elif SysMgr.arch not in ("aarch64", "riscv64") and nr in (
-                    SysMgr.getNrSyscall("sys_poll"),
-                    SysMgr.getNrSyscall("sys_select"),
-                    SysMgr.getNrSyscall("sys_epoll_wait"),
+                elif (
+                    SysMgr.arch not in ("aarch64", "riscv64")
+                    and nr
+                    in (
+                        SysMgr.getNrSyscall("sys_poll"),
+                        SysMgr.getNrSyscall("sys_select"),
+                        SysMgr.getNrSyscall("sys_epoll_wait"),
+                    )
+                ) or nr in (
+                    SysMgr.getNrSyscall("sys_ppoll"),
+                    SysMgr.getNrSyscall("sys_pselect6"),
+                    SysMgr.getNrSyscall("sys_epoll_pwait"),
+                    SysMgr.getNrSyscall("sys_epoll_pwait2"),
                 ):
                     if (
                         self.lastJob[core]["job"]
