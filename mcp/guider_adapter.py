@@ -103,6 +103,12 @@ _MAIN_ARG_PATH_COMMANDS = {
     "drawlat", "drawbug",
 }
 
+# Subset of _MAIN_ARG_PATH_COMMANDS whose main_arg is an OUTPUT directory
+# created/populated on disk (AndroidMgr.doBugRecord -> SysMgr.mkdirs(outPath)).
+# When run locally (without device_id/adb), these must resolve under /tmp/ just
+# like output_dir, rather than creating brand-new directories anywhere on host.
+_MAIN_ARG_WRITE_PATH_COMMANDS = {"bugrep", "bugrec"}
+
 # Commands whose main_arg embeds a path alongside a non-path field via a
 # colon (e.g. iotest's "read:/tmp/testfile") rather than being (or
 # comma-listing) the path(s) outright — comma-splitting the raw main_arg
@@ -220,6 +226,15 @@ _EXTRA_PATH_OPT_KEYS = {
     # destination directory is fully caller-controlled.
     "AUTODOWNLOAD",
 }
+
+# Subset of path-bearing -q options that WRITE files/binaries to disk rather
+# than reading an existing diagnostic file. These require _is_safe_write_path()
+# (strictly under /tmp/ after symlink resolution) instead of the looser
+# read-oriented _is_accessible_path().
+_WRITE_PATH_OPT_KEYS = {
+    "RALIST", "SAVESAMPLE", "SAVESAMPLEJSON", "AUTODOWNLOAD",
+}
+_WRITE_PATH_OPT_MARKERS = ("OUT", "SAVE", "DUMP", "REC", "LOG")
 
 # guider's -F image output format values (drawSubStr help block)
 _SAFE_DRAW_FORMAT = {"svg", "png", "pdf", "ps", "eps", "html"}
@@ -473,6 +488,17 @@ class GuiderAdapter:
             envelope["error"] = f"invalid device_id '{device_id}'"
             return envelope
 
+        # device_id is only routed via `adb -s <device_id> shell` for
+        # android_only commands. guider.py itself has NO -d <device_id>
+        # option — its -d flag is a "disable options" char-flag string, so
+        # passing a serial locally would silently toggle internal flags.
+        if device_id and not meta.get("android_only"):
+            envelope["error"] = (
+                f"device_id is only supported for android_only commands "
+                f"(command '{command}' runs locally)"
+            )
+            return envelope
+
         # reject input_file outright for commands that spawn it as a
         # process rather than reading it — see
         # _INPUT_FILE_SPAWNS_PROCESS_COMMANDS comment above; the ordinary
@@ -525,12 +551,23 @@ class GuiderAdapter:
         # main_arg is appended to argv unchecked in _build_common_args(),
         # so it would otherwise bypass _is_sensitive_path() entirely.
         if main_arg and command in _MAIN_ARG_PATH_COMMANDS:
+            is_adb = bool(meta.get("android_only") and device_id)
             for part in main_arg.split(","):
                 part = part.strip()
                 if not part:
                     continue
                 if self._is_sensitive_path(os.path.realpath(part)):
                     envelope["error"] = f"main_arg path is blocked for security reasons: {part}"
+                    return envelope
+                if (
+                    command in _MAIN_ARG_WRITE_PATH_COMMANDS
+                    and not is_adb
+                    and not self._is_safe_write_path(part)
+                ):
+                    envelope["error"] = (
+                        f"main_arg output path must resolve under /tmp/ when "
+                        f"running '{command}' locally: {part}"
+                    )
                     return envelope
 
         # For commands whose main_arg embeds a path next to a non-path field via a colon (iotest/fadvise/watch/
@@ -628,14 +665,17 @@ class GuiderAdapter:
             )
             return envelope
 
-        # validate output_dir (same allow-list as FILE/PATH/DIR -q values:
-        # /tmp/ or an already-existing path)
+        # validate output_dir — write destinations must resolve strictly
+        # under /tmp/ (symlinks escaping /tmp/ and existing non-/tmp/ system
+        # directories like /etc or /usr/local/bin are rejected).
         if output_dir:
-            real_out = os.path.realpath(output_dir)
-            if not self._is_accessible_path(output_dir):
-                envelope["error"] = f"output_dir not accessible: {output_dir}"
+            if not self._is_safe_write_path(output_dir):
+                envelope["error"] = (
+                    f"output_dir must resolve under /tmp/: {output_dir}"
+                )
                 return envelope
-            if real_out.startswith("/tmp/") and not os.path.exists(real_out):
+            real_out = os.path.realpath(output_dir)
+            if not os.path.exists(real_out):
                 try:
                     os.makedirs(real_out, exist_ok=True)
                 except OSError as exc:
@@ -644,6 +684,44 @@ class GuiderAdapter:
                     )
                     return envelope
             output_dir = real_out
+        elif command.startswith("draw"):
+            # Without -o, draw-family commands write derived graph files next to
+            # input_file / main_arg (UtilMgr.prepareForImageFile). Require an
+            # explicit /tmp/ output_dir whenever any input lives outside /tmp/.
+            # Exempt drawflame with SKIPSVG (used by visualize(..., report=True)
+            # which writes JSON to stdout and emits no graph file).
+            skip_image = (
+                command == "drawflame"
+                and any(
+                    o.split(":", 1)[0].strip().upper() == "SKIPSVG"
+                    for o in safe_opts
+                )
+            )
+            if not skip_image:
+                draw_inputs = list(input_files or [])
+                if input_file:
+                    draw_inputs.append(input_file)
+                if (
+                    main_arg
+                    and command != "drawconn"
+                    and command in _MAIN_ARG_PATH_COMMANDS
+                ):
+                    for _mp in main_arg.split(","):
+                        _mp = _mp.strip()
+                        if _mp:
+                            draw_inputs.append(_mp)
+                for _dp in draw_inputs:
+                    _nom_dir = os.path.dirname(os.path.abspath(_dp))
+                    _real_dir = os.path.dirname(os.path.realpath(_dp))
+                    if not (
+                        self._is_safe_write_path(_nom_dir)
+                        and self._is_safe_write_path(_real_dir)
+                    ):
+                        envelope["error"] = (
+                            "output_dir under /tmp/ is required when drawing from "
+                            f"an input outside /tmp/: {_dp}"
+                        )
+                        return envelope
 
         # stdout truncation limit (never below the default cap)
         out_limit = MAX_OUTPUT_BYTES
@@ -984,12 +1062,11 @@ class GuiderAdapter:
         if target_pid:
             args += ["-g", str(target_pid)]
 
-        # android device (for non-android_only commands that still use -d)
-        if device_id:
-            args += ["-d", device_id]
+        # NOTE: device_id is handled exclusively via `adb -s <device_id> shell`
+        # in _build_adb_cmd() for android_only commands; guider.py has no
+        # `-d <device_id>` option (its `-d` flag disables options by char).
 
-        # draw command options (guider's own -d "disable options" char-flag string
-        # is unrelated to the adapter's Android-device-serial -d above)
+        # draw command options
         if draw_format:
             args += ["-F", draw_format]
         if draw_layout:
@@ -1055,13 +1132,31 @@ class GuiderAdapter:
         return real.endswith(_SENSITIVE_PATH_SUFFIXES)
 
     @staticmethod
-    def _is_accessible_path(path: str) -> bool:
-        """Allow a path if it resolves under /tmp/ or already exists on disk.
+    def _is_safe_write_path(path: str) -> bool:
+        """Allow write destinations ONLY when they resolve strictly under /tmp/.
 
-        Shared predicate for output_dir validation and FILE/PATH/DIR -q option
-        values. realpath is used (not abspath) so symlinks are resolved before
-        the /tmp/ prefix check and existence check, matching the original
-        behavior of both call sites.
+        Prevents writing graphs, samples, readahead lists, bugreports, or
+        downloaded binaries into existing system/user directories (/etc,
+        /usr/local/bin, home dotfiles) or escaping /tmp via symlinks.
+        """
+        raw = path.strip()
+        if not raw:
+            return False
+        abs_path = os.path.abspath(raw)
+        real = os.path.realpath(raw)
+        if (
+            GuiderAdapter._is_sensitive_path(abs_path)
+            or GuiderAdapter._is_sensitive_path(real)
+        ):
+            return False
+        return real == "/tmp" or real.startswith("/tmp/")
+
+    @staticmethod
+    def _is_accessible_path(path: str) -> bool:
+        """Allow a read-oriented path if it resolves under /tmp/ or already exists on disk.
+
+        Used for read-only FILE/PATH/DIR -q option values. Write destinations
+        must use _is_safe_write_path() instead.
         """
         real = os.path.realpath(path)
         if GuiderAdapter._is_sensitive_path(real):
@@ -1101,12 +1196,24 @@ class GuiderAdapter:
                 continue
             # Check FILE/PATH/DIR values for path traversal (plus a few
             # known path-bearing keys whose name doesn't contain those
-            # substrings — see _EXTRA_PATH_OPT_KEYS)
-            if any(t in key for t in ("FILE", "PATH", "DIR")) or key in _EXTRA_PATH_OPT_KEYS:
+            # substrings — see _EXTRA_PATH_OPT_KEYS). Write-target options
+            # must resolve strictly under /tmp/ (_is_safe_write_path).
+            has_path_word = any(t in key for t in ("FILE", "PATH", "DIR"))
+            if has_path_word or key in _EXTRA_PATH_OPT_KEYS:
                 value_part = opt[len(key) + 1:] if ":" in opt else ""
                 if value_part:
-                    # Allow paths under /tmp/ or that already exist on disk
-                    if not self._is_accessible_path(value_part):
+                    is_write_opt = (
+                        key in _WRITE_PATH_OPT_KEYS
+                        or (
+                            has_path_word
+                            and any(m in key for m in _WRITE_PATH_OPT_MARKERS)
+                        )
+                    )
+                    if is_write_opt:
+                        if not self._is_safe_write_path(value_part):
+                            warnings.append(f"write path not under /tmp/: {opt}")
+                            continue
+                    elif not self._is_accessible_path(value_part):
                         warnings.append(f"path not accessible: {opt}")
                         continue
             safe.append(opt)
