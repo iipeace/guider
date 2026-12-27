@@ -184,6 +184,11 @@ _MAIN_ARG_SPAWNS_PROCESS_COMMANDS = {
     # when jsonEnable is set, so json_output=False reopens it for those two.
     "printdbus", "printdbusintro", "printdbusstat", "printdbussub",
     "printsdinfo", "printsdunit",
+    # FuncPerfMgr.doFuncPerf() Popen()s main_arg as the command to profile
+    # (sperf-style "guider fperf <cmd>"); the catalog only documents the
+    # attach form ("guider fperf -g <pid>"), so refuse the spawn form here
+    # and keep target_pid as the way to profile an existing process.
+    "fperf",
 }
 
 # req's main_arg format is "METHOD#..." with #-delimited
@@ -1001,11 +1006,13 @@ class GuiderAdapter:
         # The mitigation forces a safe option on (plain use reaches the path, so there is nothing to block); the
         # only cost is cross-process cache reuse, and each call is a fresh subprocess anyway.
         extra_opts = list(extra_opts) if extra_opts else []
-        if not any(
-            opt.split(":", 1)[0].strip().upper() == "NOELFCACHE"
-            for opt in extra_opts
-        ):
-            extra_opts.append("NOELFCACHE")
+        # Append unconditionally: a caller-supplied lookalike such as
+        # "NOELFCACHE :x" must not suppress the forced flag. The adapter
+        # used to strip the key before comparing, but guider.py's
+        # convList2Dict() does not, so that spelling reached the core as
+        # the unrecognized key "NOELFCACHE " and the cache stayed enabled.
+        # A duplicate exact NOELFCACHE is harmless (membership check).
+        extra_opts.append("NOELFCACHE")
 
         # extra -q options (already sanitised). guider.py's own SysMgr.parseOption()
         # rejects a SECOND occurrence of the same flag letter as "redundant use", so

@@ -3093,6 +3093,15 @@ BLOCKED_OPTS: set = {
     # without PCAPSAVE ("needs -q PCAPSAVE"), so it is stripped too, to leave a clear "blocked option" warning
     # instead of a run that errors out.
     "PCAPSAVE", "PCAPMAXMB",
+    # Child-guider monitor switches: GUIDERMON/TASKMON fork a nested
+    # guider top, GUIDERMONOPT/TASKMONOPT split on "|" into raw argv
+    # tokens for that child (any flag, e.g. -o<path> or -c<cmd>), and
+    # TASKMONOUT becomes the child's -o output path with no validation.
+    # None of that re-enters _filter_opts(), so the whole family is
+    # blocked. SYSMON (mkcache) and BDMON (bugrec) arm the same nested
+    # monitors and are blocked with them.
+    "GUIDERMON", "GUIDERMONOPT", "TASKMON", "TASKMONOPT", "TASKMONOUT",
+    "SYSMON", "BDMON",
 }
 
 
