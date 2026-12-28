@@ -254512,6 +254512,7 @@ function isAutoNamedPlot(name) {{
                 "iowait": getattr(cpuStat, "iowait", 0) * 100,
                 "irq": getattr(cpuStat, "irq", 0) * 100,
                 "softirq": getattr(cpuStat, "softirq", 0) * 100,
+                "steal": getattr(cpuStat, "steal", 0) * 100,
             }
 
         # CPU cores #
@@ -254529,6 +254530,7 @@ function isAutoNamedPlot(name) {{
             self.cpuData[idx]["iowait"] = getattr(cpu, "iowait", 0) * 100
             self.cpuData[idx]["irq"] = getattr(cpu, "irq", 0) * 100
             self.cpuData[idx]["softirq"] = getattr(cpu, "softirq", 0) * 100
+            self.cpuData[idx]["steal"] = getattr(cpu, "steal", 0) * 100
 
         # CPU events #
         cpuEvents = psutil.cpu_stats()
@@ -256826,7 +256828,7 @@ function isAutoNamedPlot(name) {{
 
         # get event count #
         nrVars = []
-        for var in ("ctxt", "intr", "softriq"):
+        for var in ("ctxt", "intr", "softirq"):
             try:
                 res = self.cpuData[var][var] - self.prevCpuData[var][var]
                 if res < 0:
@@ -256907,11 +256909,11 @@ function isAutoNamedPlot(name) {{
                     (nowData["idle"] - prevData["idle"]) / interval
                 )
 
+                coreStealUsage = 0
                 try:
                     coreStealUsage = long(
                         (nowData["steal"] - prevData["steal"]) / interval
                     )
-                    stealUsage += coreStealUsage
                 except SystemExit:
                     sys.exit(0)
                 except:
@@ -256928,6 +256930,7 @@ function isAutoNamedPlot(name) {{
                         + ioCoreUsage
                         + irqCoreUsage
                         + idleCoreUsage
+                        + coreStealUsage
                     )
                     if totalStat:
                         scale = 100 / float(totalStat)
@@ -256945,12 +256948,8 @@ function isAutoNamedPlot(name) {{
                 irqUsage += coreStats[idx]["irq"]
                 coreStats[idx]["idle"] = long(idleCoreUsage * scale)
                 idleUsage += coreStats[idx]["idle"]
-                try:
-                    coreStats[idx]["steal"] = coreStealUsage
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    coreStats[idx]["steal"] = 0
+                coreStats[idx]["steal"] = long(coreStealUsage * scale)
+                stealUsage += coreStats[idx]["steal"]
 
                 # check core filter #
                 if SysMgr.perCoreSet and idx not in SysMgr.perCoreSet:
@@ -256973,7 +256972,7 @@ function isAutoNamedPlot(name) {{
 
         # get total usage #
         if SysMgr.totalEnable or rawDelta:
-            totalUsage = userUsage + kerUsage + irqUsage
+            totalUsage = userUsage + kerUsage + irqUsage + stealUsage
         elif idleUsage < maxUsage:
             totalUsage = maxUsage - idleUsage - ioUsage
         else:
@@ -257438,7 +257437,10 @@ function isAutoNamedPlot(name) {{
                     # get total usage #
                     if SysMgr.totalEnable or rawDelta:
                         totalCoreUsage = (
-                            userCoreUsage + kerCoreUsage + irqCoreUsage
+                            userCoreUsage
+                            + kerCoreUsage
+                            + irqCoreUsage
+                            + stealCoreUsage
                         )
                     elif idleCoreUsage < 100:
                         totalCoreUsage = 100 - idleCoreUsage - ioCoreUsage
