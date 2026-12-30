@@ -7,7 +7,7 @@ __module__ = "guider"
 __credits__ = "Peace Lee"
 __license__ = "GPLv2"
 __version__ = "3.9.9"
-__revision__ = "261226"
+__revision__ = "261231"
 __maintainer__ = "Peace Lee"
 __email__ = "iipeace5@gmail.com"
 __repository__ = "https://github.com/iipeace/guider"
@@ -62621,7 +62621,8 @@ Commands:
         elif SysMgr.hasMainArg():
             value = SysMgr.getMainArgs(False, ":")
         elif SysMgr.inputParam:
-            value = SysMgr.inputParam
+            """-I gives a string, split it into the same list as the positional form"""
+            value = UtilMgr.cleanItem(SysMgr.inputParam.split(":"), False)
         else:
             SysMgr.printErr(
                 (
@@ -62684,7 +62685,8 @@ Commands:
         elif SysMgr.hasMainArg():
             value = SysMgr.getMainArgs(False, ":")
         elif SysMgr.inputParam:
-            value = SysMgr.inputParam
+            """-I gives a string, split it into the same list as the positional form"""
+            value = UtilMgr.cleanItem(SysMgr.inputParam.split(":"), False)
         else:
             SysMgr.printErr(
                 (
@@ -65135,8 +65137,14 @@ Commands:
 
             targetDir = SysMgr.getCgroup(sub, name, make, remove)
             if not targetDir:
-                cgroupPath = SysMgr.sysInstance.getCgroupPath()
-                if not os.path.exists(os.path.join(cgroupPath, sub)):
+                """getCgroupPath() returns {mount point: options}, the subsystem is mounted
+                when it is named in the last component of a mount point (same check as printCgroupList())
+                """
+                cgroupPath = SysMgr.sysInstance.getCgroupPath() or {}
+                if not any(
+                    rsub in path.rsplit("/", 1)[-1].split(",")
+                    for path in cgroupPath
+                ):
                     SysMgr.printErr("no %s cgroup subsystem" % sub)
                 else:
                     SysMgr.printErr(
@@ -66323,15 +66331,25 @@ Commands:
                             prog_insns = BpfMgr.genSimpleCountProg(
                                 cnt_fd, perpid_fd
                             )
-                            prog_fd = BpfMgr.loadProg(
-                                BpfMgr.BPF_PROG_TYPE_KPROBE,
-                                prog_insns,
-                                b"GPL",
-                                "thr_fc_%s" % func[:8],
-                            )
-                            if prog_fd < 0:
-                                raise Exception("loadProg failed")
-                            BpfMgr.attachKprobe(prog_fd, func)
+                            # the program does not read the ctx, so it is the same for fentry #
+                            if not (
+                                BpfMgr.wantFentry()
+                                and BpfMgr.attachFuncPair(
+                                    "threshold FUNCCOUNT",
+                                    func,
+                                    entry_gen=lambda n: prog_insns,
+                                    tag="thr_fc",
+                                )
+                            ):
+                                prog_fd = BpfMgr.loadProg(
+                                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                                    prog_insns,
+                                    b"GPL",
+                                    "thr_fc_%s" % func[:8],
+                                )
+                                if prog_fd < 0:
+                                    raise Exception("loadProg failed")
+                                BpfMgr.attachKprobe(prog_fd, func)
                             entries[func] = cnt_fd
                             _lbl = (
                                 "enabled"
@@ -66404,22 +66422,35 @@ Commands:
                             exit_insns = BpfMgr.genReturnLatProg(
                                 ts_fd, hist_fd, perpid_fd
                             )
-                            entry_fd = BpfMgr.loadProg(
-                                BpfMgr.BPF_PROG_TYPE_KPROBE,
-                                entry_insns,
-                                b"GPL",
-                                "thr_fl_e",
-                            )
-                            exit_fd = BpfMgr.loadProg(
-                                BpfMgr.BPF_PROG_TYPE_KPROBE,
-                                exit_insns,
-                                b"GPL",
-                                "thr_fl_x",
-                            )
-                            if entry_fd < 0 or exit_fd < 0:
-                                raise Exception("loadProg failed")
-                            BpfMgr.attachKprobe(entry_fd, func)
-                            BpfMgr.attachKprobe(exit_fd, func, retprobe=True)
+                            # the programs do not read the ctx, so they are the same for fentry/fexit #
+                            if not (
+                                BpfMgr.wantFentry()
+                                and BpfMgr.attachFuncPair(
+                                    "threshold FUNCLAT",
+                                    func,
+                                    entry_gen=lambda n: entry_insns,
+                                    exit_gen=lambda n: exit_insns,
+                                    tag="thr_fl",
+                                )
+                            ):
+                                entry_fd = BpfMgr.loadProg(
+                                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                                    entry_insns,
+                                    b"GPL",
+                                    "thr_fl_e",
+                                )
+                                exit_fd = BpfMgr.loadProg(
+                                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                                    exit_insns,
+                                    b"GPL",
+                                    "thr_fl_x",
+                                )
+                                if entry_fd < 0 or exit_fd < 0:
+                                    raise Exception("loadProg failed")
+                                BpfMgr.attachKprobe(entry_fd, func)
+                                BpfMgr.attachKprobe(
+                                    exit_fd, func, retprobe=True
+                                )
                             entries[func] = hist_fd
                             _lbl = (
                                 "enabled"
@@ -66488,43 +66519,84 @@ Commands:
                                 )
                                 if ts_fd < 0:
                                     raise Exception("createMap failed")
-                                entry_insns = BpfMgr.genFuncDataEntryProg(
-                                    ts_fd, arg_conds
+                                # the conditions read the arguments up to the highest index they use #
+                                _need_args = max(
+                                    [c[0] for c in arg_conds] or [0]
                                 )
-                                exit_insns = BpfMgr.genFuncDataExitProg(
-                                    ts_fd, cnt_fd, ret_conds, perpid_fd
-                                )
-                                entry_fd = BpfMgr.loadProg(
-                                    BpfMgr.BPF_PROG_TYPE_KPROBE,
-                                    entry_insns,
-                                    b"GPL",
-                                    "thr_fd_e",
-                                )
-                                exit_fd = BpfMgr.loadProg(
-                                    BpfMgr.BPF_PROG_TYPE_KPROBE,
-                                    exit_insns,
-                                    b"GPL",
-                                    "thr_fd_x",
-                                )
-                                if entry_fd < 0 or exit_fd < 0:
-                                    raise Exception("loadProg failed")
-                                BpfMgr.attachKprobe(entry_fd, func)
-                                BpfMgr.attachKprobe(
-                                    exit_fd, func, retprobe=True
-                                )
+                                if not (
+                                    BpfMgr.wantFentry()
+                                    and BpfMgr.attachFuncPair(
+                                        "threshold FUNCDATA",
+                                        func,
+                                        entry_gen=lambda n: BpfMgr.genFuncDataEntryProg(
+                                            ts_fd, arg_conds, trace=True
+                                        ),
+                                        exit_gen=lambda n: BpfMgr.genFuncDataExitProg(
+                                            ts_fd,
+                                            cnt_fd,
+                                            ret_conds,
+                                            perpid_fd,
+                                            ret_slot=n,
+                                        ),
+                                        min_nargs=_need_args or None,
+                                        tag="thr_fd",
+                                    )
+                                ):
+                                    entry_insns = BpfMgr.genFuncDataEntryProg(
+                                        ts_fd, arg_conds
+                                    )
+                                    exit_insns = BpfMgr.genFuncDataExitProg(
+                                        ts_fd, cnt_fd, ret_conds, perpid_fd
+                                    )
+                                    entry_fd = BpfMgr.loadProg(
+                                        BpfMgr.BPF_PROG_TYPE_KPROBE,
+                                        entry_insns,
+                                        b"GPL",
+                                        "thr_fd_e",
+                                    )
+                                    exit_fd = BpfMgr.loadProg(
+                                        BpfMgr.BPF_PROG_TYPE_KPROBE,
+                                        exit_insns,
+                                        b"GPL",
+                                        "thr_fd_x",
+                                    )
+                                    if entry_fd < 0 or exit_fd < 0:
+                                        raise Exception("loadProg failed")
+                                    BpfMgr.attachKprobe(entry_fd, func)
+                                    BpfMgr.attachKprobe(
+                                        exit_fd, func, retprobe=True
+                                    )
                             else:
-                                prog_insns = BpfMgr.genFuncDataArgOnlyProg(
-                                    cnt_fd, arg_conds, perpid_fd
+                                _need_args = max(
+                                    [c[0] for c in arg_conds] or [0]
                                 )
-                                prog_fd = BpfMgr.loadProg(
-                                    BpfMgr.BPF_PROG_TYPE_KPROBE,
-                                    prog_insns,
-                                    b"GPL",
-                                    "thr_fd_%s" % func[:8],
-                                )
-                                if prog_fd < 0:
-                                    raise Exception("loadProg failed")
-                                BpfMgr.attachKprobe(prog_fd, func)
+                                if not (
+                                    BpfMgr.wantFentry()
+                                    and BpfMgr.attachFuncPair(
+                                        "threshold FUNCDATA",
+                                        func,
+                                        entry_gen=lambda n: BpfMgr.genFuncDataArgOnlyProg(
+                                            cnt_fd,
+                                            arg_conds,
+                                            perpid_fd,
+                                            trace=True,
+                                        ),
+                                        min_nargs=_need_args or None,
+                                        tag="thr_fd",
+                                    )
+                                ):
+                                    prog_insns = BpfMgr.genFuncDataArgOnlyProg(
+                                        cnt_fd, arg_conds, perpid_fd
+                                    )
+                                    prog_fd = BpfMgr.loadProg(
+                                        BpfMgr.BPF_PROG_TYPE_KPROBE,
+                                        prog_insns,
+                                        b"GPL",
+                                        "thr_fd_%s" % func[:8],
+                                    )
+                                    if prog_fd < 0:
+                                        raise Exception("loadProg failed")
+                                    BpfMgr.attachKprobe(prog_fd, func)
                             entries[func] = cnt_fd
                             if perpid_fd >= 0:
                                 pid_entries[func] = perpid_fd
@@ -70996,7 +71068,7 @@ Usage:
                      CPUMIN:<pct> | CPUMAX:<pct>
                      MEMMIN:<MB> | MEMMAX:<MB> | AVAILMIN:<MB> | AVAILMAX:<MB>
           [threshold] NOTHRESHOLD | APPLYALL | UPDATETHRESHOLD:<path>
-                     SAVELMKLOG[:<N>]
+                     SAVELMKLOG[:<N>] | FENTRY (eBPF threshold FUNC* via fentry/fexit, kprobe fallback)
           [ai]       ASKAI[:<PROMPT>] | AIPERIODIC:<SEC> | LLMDRYRUN | ALLOWRUN
                      RUNTIMEOUT:<sec> (bound RUN's wait, unset = wait forever)
                      LLMPROVIDER:<NAME> | LLMMODEL:<NAME> | LLMRATELIMIT:<SEC>
@@ -75730,7 +75802,7 @@ Examples:
         # {0:1} {1:1} -q SWAPOUT:mediaserver
         # {0:1} {1:1} -g system_server -q SWAPOUT:system_server
 
-    - Show cmdline alongside comm (COMM / CMDLINE format; use CMDLINE:N to show last N chars)
+    - Show cmdline alongside comm (COMM | CMDLINE format; use CMDLINE:N to show last N chars)
         # {0:1} {1:1} -q CMDLINE
         # {0:1} {1:1} -q CMDLINE:20
 
@@ -76657,7 +76729,9 @@ Options:
     -q  ADDTHREADSTACK          show per-thread breakdown: COMM(PID)/COMM(TID)
                                 (default groups by process/TGID)
     -q  LAT                     measure latency histogram instead of call count
-                                (ns histogram with log2 buckets, entry+ret kprobes)
+                                (ns histogram with log2 buckets, entry+ret kprobes or fentry/fexit)
+    -q  FENTRY                  attach via BPF trampoline (fentry/fexit) instead of kprobe; falls back to kprobe
+                                per function if it is not in BTF or the kernel has no BPF trampoline; ARGnHIST needs n arguments
     -q  DRAWFLAME               auto-generate flamegraph SVG when monitoring ends
                                 (saved as guider.bpftop.svg in current directory)
                                 (requires -H; combine with ADDUSERSTACK for full stacks)
@@ -77321,6 +77395,8 @@ Options:
                                   range: -q "RETFILTER:<0"  (errors only)
     -q  TRACEPOINT              attach to tracepoint instead of kprobe
                                 argument must be "category/name" (e.g. binder/binder_transaction)
+    -q  FENTRY                  attach via BPF trampoline (fentry/fexit) instead of kprobe; falls back to kprobe
+                                per function if it is not in BTF; ARG1..ARG5 beyond the arguments of the function are 0
     -q  STRLEN:<N>              set string read limit per ARGnSTR/USTR/PTRSTR/FDPATH slot
                                 (default 120, rounded up to multiple of 8; min 8)
                                 max per slot auto-adjusted by number of active string args:
@@ -77360,6 +77436,7 @@ Options:
     -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
     -q  RINGPAGES:<N>           perf ring buffer size per CPU in pages, a power of two (default: 64);
                                 enlarge it when the 'events lost' warning appears
+    -q  INCLUDESELF             keep the calls made by guider itself, which are dropped in the kernel by default for a kernel function (kprobe/fentry)
 
 Notes:
     - Output columns: TIME | D | COMM(TID) | COMM(TGID) | [UID GID] | [CPU] | [ELAPSED] | [RET] | ARGS
@@ -78198,6 +78275,7 @@ Examples:
                         + _bpf_eab_opts
                         + """
     -q  ADDLOCKADDR             group by the futex address of the lock (with ADDUSERSTACK: stack of the longest waiter)
+    -q  FENTRY                  attach via BPF trampoline (fentry/fexit) instead of kprobe; falls back to kprobe if unavailable
     -q  PROCCOMMFILTER:<pat>    filter by process name (Python-level, wildcard supported)
     -q  DRAWFLAME               auto-generate flamegraph SVG (weight = ms blocked) when
                                 monitoring ends (saved as guider.bpflocktop.svg)
@@ -78212,6 +78290,7 @@ Examples:
                         + """
 Notes:
     - Attaches kprobe to futex_wait (entry + return)
+    - With -q FENTRY, kernel stacks start at do_futex (the caller of futex_wait) instead of futex_wait
     - glibc pthread_mutex, std::mutex, Java synchronized all converge on futex_wait
     - Distinguishes from bpfstacktop -q OFFCPU: shows only futex/lock waits (not epoll, disk I/O, etc.)
     - -g filters output to matching processes only (by comm name or PID)
@@ -78241,6 +78320,9 @@ Examples:
 
     - Auto-generate flamegraph SVG after monitoring ends
         # {0:1} {1:1} -R 30 -q ADDUSERSTACK,DRAWFLAME
+
+    - Attach via fentry/fexit (BPF trampoline) instead of kprobe
+        # {0:1} {1:1} -q FENTRY
                         """.format(
                         cmd, mode
                     )
@@ -78261,6 +78343,8 @@ Examples:
                                 useful for catching short-lived allocation storms (stop with Enter or -R;
                                 stdin is read only on a terminal, otherwise only -R stops it)
     -q  NOSUMMARY               suppress final summary when saving with -o or using ACCU
+    -q  FENTRY                  attach via BPF trampoline (fentry/fexit) instead of kprobe; falls back to kprobe
+                                for __kmalloc and kfree separately if one is not in BTF
     -q  DRAWFLAME               auto-generate flamegraph SVG (weight = bytes outstanding)
                                 from the final summary (saved as guider.bpfkleaktop.svg)
                                 (requires -o or -q ACCU, same as the final summary itself)
@@ -78270,7 +78354,7 @@ Examples:
                         + "    -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends\n"
                         + """
 Notes:
-    - Tracks outstanding (un-freed) kernel allocations via __kmalloc + kfree kprobes
+    - Tracks outstanding (un-freed) kernel allocations via __kmalloc + kfree kprobes (or fentry/fexit with -q FENTRY)
     - Groups by kernel stack; skips allocation helper frames (__kmalloc*, kmalloc*, kzalloc*, kmem_cache_alloc*)
     - ADDUSERSTACK also captures user-space call frames at allocation time
     - NrOutstanding: number of un-freed entries; TotalBytes: total outstanding bytes
@@ -78328,6 +78412,8 @@ Examples:
                                   if ADDUSERSTACK is also active, user stack frames follow after interface
                                   reads Parcel descriptor via kprobe binder_transaction(); keyed by caller TID
                                   method names from DEX parsing; cached in /data/local/tmp/.guider_txncache.json
+                                  with -q FENTRY: attached as fentry (needs binder_transaction with 4 or more
+                                  arguments in BTF), kprobe otherwise
 """
                         + _bpf_ai_opts
                         + "\n"
@@ -78337,7 +78423,7 @@ Examples:
     -q  BPFSTATS                print the run count, time and CPU% of the BPF programs of this command when it ends
 
 Notes:
-    - Attaches kprobe to binder_ioctl (entry + return) to measure caller-side blocking time
+    - Attaches kprobe (or fentry/fexit with -q FENTRY) to binder_ioctl (entry + return) to measure caller-side blocking time
     - Differs from bdtop: bdtop measures server-side processing time; bpfbinderlat measures
       how long the calling thread is blocked waiting for the Binder reply
     - Groups by COMM(TGID) process; each thread shown as COMM(TID) with ADDUSERSTACK chain
@@ -78405,6 +78491,8 @@ Options:
                                   format: FROM → TO [Interface::method] │ TYPE code:0xXXXX SIZE #TXN_ID
                                   method names resolved from DEX (framework/services/android.car JARs)
                                   results cached in /data/local/tmp/.guider_txncache.json
+                                  with -q FENTRY: attached as fentry (needs binder_transaction with 4 or more
+                                  arguments in BTF), kprobe otherwise
 """
                         + _bpf_kflt_opts
                         + "\n"
@@ -78490,6 +78578,8 @@ Options:
                                   useful for identifying what interface system_server or vold is serving
                                   note: one server may host many interfaces; this shows the last seen one
                                   for per-event interface/method streaming, use bpfbindersnoop -q SHOWINTERFACE
+                                  with -q FENTRY: attached as fentry (needs binder_transaction with 4 or more
+                                  arguments in BTF), kprobe otherwise
 """
                         + _bpf_ai_opts
                         + "\n"
@@ -78607,6 +78697,8 @@ Options:
                                 include, same convention as bpfsnoop's PROCCOMMFILTER)
     -q  DRAWFLAME               auto-generate flamegraph SVG (weight = drop count) when
                                 monitoring ends (saved as guider.bpfdroptop.svg)
+    -q  FENTRY                  attach via BPF trampoline (fentry/fexit) instead of kprobe; falls back to kprobe
+                                (sock_init_data/sk_free helpers only; the drop itself stays on the skb/kfree_skb tracepoint)
 """
                         + _bpf_stack_opts
                         + "\n"
@@ -78665,8 +78757,10 @@ Examples:
                         "\nOptions:\n"
                         + _bpf_iR
                         + """    -q  TRACKCONN               stream tcp_v4_connect latency events in real-time
-                                (attaches kprobe to tcp_v4_connect entry+return)
+                                (attaches kprobe to tcp_v4_connect entry+return, or fentry/fexit with -q FENTRY)
                                 shows: TIME COMM[TID/PID] connect_lat=Xms
+    -q  FENTRY                  attach via BPF trampoline (fentry/fexit) instead of kprobe; falls back to kprobe
+                                (TRACKCONN only: tcp_v4_connect entry+return as fentry/fexit)
     -q  UPTIME                  show uptime (seconds since boot) instead of HH:MM:SS (TRACKCONN mode)
     -q  CONTINUOUS:<SEC>[:<KEEP>]  keep re-running in <SEC>-second windows, rotating the
                                 output file each round (deletes oldest beyond <KEEP>);
@@ -79132,6 +79226,8 @@ Options:
     -q  ADDTASKSTACK            append comm[tid] as outermost frame (group by task/thread)
     -q  ADDATTRSTACK            append [HIT]/[MISS]/[DIRTY] label as bottommost frame
                                   (auto-enabled when 2+ event types are active)
+    -q  FENTRY                  attach via BPF trampoline (fentry/fexit) instead of kprobe; falls back to kprobe
+                                per event, using the first symbol of the list below that is in BTF
     -q  DRAWFLAME                auto-generate flamegraph SVG (weight = event count) when
                                   monitoring ends (requires -H; saved as guider.bpfcachetop.svg)
 """
@@ -79153,7 +79249,7 @@ Options:
 
 Notes:
     - Supported on Linux and Android (kernel 4.7+ with BPF kprobe support); requires root privilege
-    - Attaches kprobes to:
+    - Attaches kprobes (or fentry with -q FENTRY) to:
         HIT:   folio_mark_accessed / mark_page_accessed
         MISS:  folio_add_to_page_cache / __filemap_add_folio / filemap_add_folio /
                add_to_page_cache_lru  (auto-selected by kallsyms scan)
@@ -94542,7 +94638,17 @@ Key Value List:
                 return
 
         text = textwrap.fill("A", width=150)
-        fontSizeX, fontSizeY = imageFont.getsize(text)
+        """ getsize() is removed from FreeTypeFont in Pillow 10 (getbbox() replaces it), while the core font returned by
+        load_default().font still has it but returns ((width, height), (xoffset, yoffset)) there.
+        getsize() is used first when it exists, so the size is the same as before on an older Pillow """
+        if hasattr(imageFont, "getsize"):
+            fontSize = imageFont.getsize(text)
+            if isinstance(fontSize[0], tuple):
+                fontSize = fontSize[0]
+        else:
+            fontBox = imageFont.getbbox(text)
+            fontSize = (fontBox[2], fontBox[3])
+        fontSizeX, fontSizeY = fontSize
 
         if isinstance(lines, list):
             lines = "".join(lines)
@@ -95924,14 +96030,32 @@ Key Value List:
             SysMgr.loggingOpsInProgress = False
 
     @staticmethod
-    def printWarn(line, always=False, reason=False, newline=True, code=False):
+    def printWarn(
+        line,
+        always=False,
+        reason=False,
+        newline=True,
+        code=False,
+        jsonStderr=False,
+    ):
         # uncomment to print backtrace for debugging #
 
-        if (
-            not line
-            or not SysMgr.logEnable
-            or (not SysMgr.warnEnable and not always)
-        ):
+        if not line or (not SysMgr.warnEnable and not always):
+            return
+
+        if not SysMgr.logEnable:
+            """-J turns the log off to keep stdout clean, a warning that changes what the result means is
+            still written to the original stderr so that JSON consumers can see it (same as PcapMgr._note)
+            """
+            if jsonStderr and SysMgr.jsonEnable:
+                try:
+                    out = sys.__stderr__ or sys.stderr
+                    out.write("[WARN] %s%s\n" % (SysMgr.getProcInfo(), line))
+                    out.flush()
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    pass
             return
 
         if reason:
@@ -106381,6 +106505,8 @@ Key Value List:
         if SysMgr.inputParam:
             inputParam = SysMgr.inputParam.split(",")
             inputParam = UtilMgr.getFileList(inputParam)
+            """ getFileList() returns a list, one kernel config file is read """
+            inputParam = inputParam[0] if inputParam else SysMgr.inputParam
         elif os.path.exists("/proc/config.gz"):
             inputParam = "/proc/config.gz"
         else:
@@ -109609,6 +109735,10 @@ Key Value List:
         SysMgr.writeFile(filterPath, filterStr)
         SysMgr.printInfo("[Done]", prefix=False, title=False)
 
+        # remove the function filter applied by this command on exit #
+        if filterStr:
+            SysMgr.addExitFunc(_applyFuncFilter, [""])
+
         SysMgr.writeFile(knobPath, "1")
 
         totalStat = {}
@@ -109631,7 +109761,10 @@ Key Value List:
                 return
 
             for l in statList[2:]:
-                name, hit, total, _, avg, _, s2, _ = l.strip().split()
+                """Per line: 'name hit time us avg us s^2 us' (8 tokens), and newer kernels (7.x) append
+                'max us' (10 tokens). Only the first 8 tokens are used, so both layouts parse the same.
+                """
+                name, hit, total, _, avg, _, s2, _ = l.strip().split()[:8]
                 if name == "schedule":
                     continue
 
@@ -109813,6 +109946,10 @@ Key Value List:
             except:
                 SysMgr.printErr("failed to monitor kernel functions", True)
                 sys.exit(0)
+
+            # -R termination: ktop never armed the interval timer nor checked
+            # the repeat count, so -R was ignored and it ran until killed #
+            SysMgr.checkProgress()
 
             totalStat = {}
 
@@ -110154,7 +110291,16 @@ Key Value List:
                         if SysMgr.isNoChild():
                             break
 
-                        SysMgr.waitEvent(ignChldSig=False, block=False)
+                        """ stopHandler() of -J exits by sys.exit() inside the wait, which waitEvent() swallows
+                        unless exit is set: the loop would pause again with nothing left to wake it up. Leave the
+                        loop and reach the cleanup below, as the other modes do """
+                        try:
+                            SysMgr.waitEvent(
+                                ignChldSig=False, block=False, exit=True
+                            )
+                        except SystemExit:
+                            break
+
                         if SysMgr.condExit:
                             break
 
@@ -113826,9 +113972,7 @@ Key Value List:
 
             def _writeChunk(fobj, chunk=4096, sync=False, elapsed=False):
                 defaultData = (
-                    None
-                    if "RAND" in SysMgr.environList
-                    else (b"0" * chunk)
+                    None if "RAND" in SysMgr.environList else (b"0" * chunk)
                 )
                 while 1:
                     chunkData = _getChunk(chunk, defaultData)
@@ -126478,7 +126622,12 @@ Key Value List:
         # - 'zca' + 'zcd' on RV64 (with 'd') implies 'c'
         if "b" in extSet:
             extSet.update(("zba", "zbb", "zbs"))
-        if xlen == 64 and "zca" in extSet and "zcd" in extSet and "d" in extSet:
+        if (
+            xlen == 64
+            and "zca" in extSet
+            and "zcd" in extSet
+            and "d" in extSet
+        ):
             extSet.add("c")
 
         # Infer RISC-V RVA Application Profile compatibility (64-bit) #
@@ -136428,6 +136577,7 @@ class BpfMgr(object):
     _statsFd = -1  # BPF_ENABLE_STATS fd (only with -q BPFSTATS)
     _statsStart = 0  # time when the run time statistics were enabled
     _lostTotal = 0  # PERF_RECORD_LOST events counted by _iterRingBufferRecords
+    _lostFmtFds = set()  # perf fds opened with PERF_FORMAT_LOST
     _btWarned = False  # the 'BTFILTER needs the stacks' warning was printed
     _lostReported = False  # True when the caller reports lost events itself
     _ringPagesWarned = (
@@ -136448,9 +136598,22 @@ class BpfMgr(object):
     BPF_PROG_TYPE_TRACEPOINT = 5
     BPF_PROG_TYPE_PERF_EVENT = 7
     BPF_PROG_TYPE_LSM = 29
+    BPF_PROG_TYPE_TRACING = 26
 
     # BPF attach type for LSM hooks #
     BPF_LSM_MAC = 27
+
+    # BPF attach types for the BPF trampoline (fentry/fexit) #
+    BPF_TRACE_FENTRY = 24
+    BPF_TRACE_FEXIT = 25
+
+    # reason of the last loadProg() failure, '' if it succeeded #
+    _lastLoadErr = ""
+
+    # errno of the last failed attachTrace(), and whether the kernel was found not to support the BPF trampoline #
+    _lastAttachErrno = 0
+    _traceUnsupported = ""
+    _fallbackTold = ""  # the kernel-wide reason that was already reported #
 
     # XDP program type and action constants #
     BPF_PROG_TYPE_XDP = 6
@@ -136718,8 +136881,13 @@ class BpfMgr(object):
         name="",
         expected_attach_type=0,
         attach_btf_id=0,
+        quiet=False,
     ):
-        """Load a BPF program, return fd or -1 on error"""
+        """Load a BPF program, return fd or -1 on error
+
+        quiet=True does not print the failure (a caller that falls back to another program type reports it
+        itself); the reason is kept in BpfMgr._lastLoadErr either way."""
+        BpfMgr._lastLoadErr = ""
         try:
             # Allocate verifier log buffer #
             log_buf = (c_char * 65536)()
@@ -136776,9 +136944,11 @@ class BpfMgr(object):
                     bytes(log_buf).rstrip(b"\x00").decode(errors="replace")
                 )
                 if verifier_log:
-                    SysMgr.printErr(
+                    BpfMgr._lastLoadErr = (
                         "BPF verifier error:\n%s" % verifier_log[-4000:]
                     )
+                    if not quiet:
+                        SysMgr.printErr(BpfMgr._lastLoadErr)
                 else:
                     err = SysMgr.getLibcErrno()
                     import errno as _errno
@@ -136799,9 +136969,11 @@ class BpfMgr(object):
                         hint = " (BPF syscall not implemented, requires CONFIG_BPF_SYSCALL=y)"
                     elif err:
                         hint = " (errno %s)" % err
-                    SysMgr.printErr(
+                    BpfMgr._lastLoadErr = (
                         "failed to load BPF program '%s'%s" % (name, hint)
                     )
+                    if not quiet:
+                        SysMgr.printErr(BpfMgr._lastLoadErr)
                 return -1
             BpfMgr._openFds.append(fd)
             BpfMgr._loadedProgs.append((name or "bpfprog", fd))
@@ -136812,7 +136984,11 @@ class BpfMgr(object):
         except SystemExit:
             sys.exit(0)
         except:
-            SysMgr.printErr("failed to load BPF program", reason=True)
+            BpfMgr._lastLoadErr = "failed to load BPF program (%s)" % (
+                SysMgr.getErrMsg()
+            )
+            if not quiet:
+                SysMgr.printErr("failed to load BPF program", reason=True)
             return -1
 
     @staticmethod
@@ -136981,9 +137157,11 @@ class BpfMgr(object):
         warn_on_fail=True,
         warn_label="",
         default_pages=64,
+        lost_fmt=False,
     ):
         """Open per-CPU PERF_TYPE_SOFTWARE/BPF_OUTPUT perf events,
-        mmap ring buffers, and register fds in the BPF map"""
+        mmap ring buffers, and register fds in the BPF map. lost_fmt=True
+        opens them with PERF_FORMAT_LOST for _readPerfLost()"""
         ct = SysMgr.getPkg("ctypes")
         libc = SysMgr.libcObj
         libc.syscall.restype = ct.c_long
@@ -137032,6 +137210,9 @@ class BpfMgr(object):
         perf_fds = []
         mmap_bufs = []
 
+        _kver = SysMgr.getKernelVersion(number=True)
+        _can_lost_fmt = bool(lost_fmt and _kver and _kver >= (6, 0))
+
         for cpu in cpu_list:
             # perf_event_attr: SOFTWARE type, BPF_OUTPUT config #
             attr = bytearray(112)
@@ -137041,6 +137222,19 @@ class BpfMgr(object):
             struct.pack_into("<Q", attr, 16, 1)  # sample_period=1
             struct.pack_into("<Q", attr, 24, PERF_SAMPLE_RAW)
             struct.pack_into("<I", attr, 48, 1)  # wakeup_events=1
+            """ PERF_FORMAT_LOST (Linux >= 6.0) makes read(fd) return the number of events the kernel dropped for this
+            event even when no PERF_RECORD_LOST was written (a record needs a later event that fits in the ring), see
+            _readPerfLost(). It only changes what read() returns (the ring is only mmap'ed and polled). Older kernels
+            reject the unknown bit with EINVAL, so the open is retried without it """
+            _lost_fmt = False
+            if _can_lost_fmt:
+                _lost_fmt = True
+                struct.pack_into(
+                    "<Q",
+                    attr,
+                    32,
+                    ConfigMgr.PERF_EVENT_READ_FORMAT["PERF_FORMAT_LOST"],
+                )
             attr_arr = (ct.c_uint8 * 112)(*attr)
 
             fd = int(
@@ -137053,6 +137247,20 @@ class BpfMgr(object):
                     ct.c_long(0),
                 )
             )
+            if fd < 0 and _lost_fmt:
+                _lost_fmt = False
+                struct.pack_into("<Q", attr, 32, 0)
+                attr_arr = (ct.c_uint8 * 112)(*attr)
+                fd = int(
+                    libc.syscall(
+                        ct.c_long(nr_perf),
+                        attr_arr,
+                        ct.c_int(-1),
+                        ct.c_int(cpu),
+                        ct.c_int(-1),
+                        ct.c_long(0),
+                    )
+                )
             if fd < 0:
                 if warn_on_fail:
                     SysMgr.printWarn(
@@ -137110,9 +137318,71 @@ class BpfMgr(object):
                 struct.pack("<I", fd),
             )
             perf_fds.append(fd)
+            if _lost_fmt:
+                BpfMgr._lostFmtFds.add(fd)
+            else:
+                BpfMgr._lostFmtFds.discard(fd)
             mmap_bufs.append((buf_addr, page_size, n_data_pages * page_size))
 
         return perf_fds, mmap_bufs
+
+    @staticmethod
+    def _readPerfLost(perf_fds):
+        """Return the number of events the kernel dropped for the perf events of 'perf_fds' (PERF_FORMAT_LOST), or
+        None when no event reports it. It counts every dropped event, also the ones followed by a PERF_RECORD_LOST
+        record, and the ones at the tail of a burst that never got a record. Call it before the fds are closed.
+        read() returns {u64 value; u64 lost;}: only PERF_FORMAT_LOST is set, so 'lost' follows 'value' directly
+        """
+        total = None
+        for fd in perf_fds:
+            if fd not in BpfMgr._lostFmtFds:
+                continue
+            try:
+                buf = os.read(fd, 64)
+                if len(buf) >= 16:
+                    total = (total or 0) + struct.unpack_from("<Q", buf, 8)[0]
+            except Exception:
+                pass
+        return total
+
+    @staticmethod
+    def _reportPerfLost(perf_fds, label, records_warned=True):
+        """Print the events lost at the end of a run, including the ones at the tail of a burst that never got a
+        PERF_RECORD_LOST record. Call before closing perf_fds.
+        records_warned=True: the caller warned per record as they arrived (bpfsnoop), so only the part not already
+        counted from the records (BpfMgr._lostTotal) is new and no contradictory number is printed.
+        records_warned=False: the caller does not; detachAll() prints the record total at the end in the text mode
+        (not in -J). The kernel total includes it, so it is printed here once, instead, when it is larger
+        """
+        lost = BpfMgr._readPerfLost(perf_fds)
+        BpfMgr._lostFmtFds.difference_update(perf_fds)  # fd numbers get reused
+        if not lost:
+            return
+        seen = BpfMgr._lostTotal
+        if not records_warned:
+            if lost <= seen and not SysMgr.jsonEnable:
+                return  # detachAll() prints it
+            BpfMgr._lostTotal = (
+                0  # detachAll() must not print the smaller number too
+            )
+            seen = 0
+        if lost <= seen:
+            return
+        if seen:
+            SysMgr.printWarn(
+                "%s: %d events lost in total (%d more than the records above reported; "
+                "use -q RINGPAGES:<N> to enlarge the perf ring buffer)"
+                % (label, lost, lost - seen),
+                True,
+                jsonStderr=True,
+            )
+        else:
+            SysMgr.printWarn(
+                "%s: %d events lost (ring buffer overflow, "
+                "use -q RINGPAGES:<N> to enlarge it)" % (label, lost),
+                True,
+                jsonStderr=True,
+            )
 
     @staticmethod
     def _waitPerfFds(perf_fds, timeout=0.2):
@@ -137424,7 +137694,15 @@ class BpfMgr(object):
 
     @staticmethod
     def attachKprobe(prog_fd, func_name, retprobe=False):
-        """Attach BPF program to kprobe via direct perf PMU (no tracefs kprobe_events)"""
+        """Attach BPF program to kprobe via direct perf PMU (no tracefs kprobe_events)
+
+        Exactly ONE perf event (pid=-1, cpu=first online CPU) is opened. Every kprobe perf event is an independent
+        probe instance that runs the attached BPF program on each hit, so one event per CPU made the program run
+        nr_cpu times for every single call and inflated all counter-type results by nr_cpu. A single event with
+        pid=-1 fires once for a call made on ANY CPU (measured on a 7.4 x86 guest with 1/2/4 vCPUs; NOT verified on
+        6.1, 5.15 or arm64). The cpu argument only has to be an online CPU: opening on an offline one fails with
+        ENODEV, so the next online CPU is tried once, on ENODEV only (e.g. a CPU that went offline just now).
+        """
         try:
             # Read kprobe PMU type from sysfs (Linux 4.17+) #
             pmu_type_path = "/sys/bus/event_source/devices/kprobe/type"
@@ -137432,93 +137710,105 @@ class BpfMgr(object):
                 kprobe_pmu_type = int(f.read().strip())
 
             perfEvents = SysMgr.getPerfEventList()
-            cpu_list = BpfMgr._getOnlineCpus()
+            cpu_list = BpfMgr._getOnlineCpus() or [0]
             libc = SysMgr.libcObj
             libc.syscall.restype = c_long
 
-            # Keep function name buffer alive for all perf_event_open calls #
+            # Keep function name buffer alive for the perf_event_open call #
             func_buf = create_string_buffer(func_name.encode())
 
-            for cpu in cpu_list:
-                attr = bytearray(128)
-                struct.pack_into("<I", attr, 0, kprobe_pmu_type)  # PMU type
-                struct.pack_into("<I", attr, 4, 128)  # size
-                # config: bit 0 = PERF_PROBE_CONFIG_IS_RETPROBE #
-                struct.pack_into("<Q", attr, 8, 1 if retprobe else 0)  # config
-                struct.pack_into("<Q", attr, 16, 1)  # sample_period=1
-                struct.pack_into("<I", attr, 48, 1)  # wakeup_events=1
-                # kprobe_func (union at offset 56): pointer to function name string #
-                struct.pack_into("<Q", attr, 56, addressof(func_buf))
-                # probe_offset (union at offset 64): 0 = function entry #
-                struct.pack_into("<Q", attr, 64, 0)
-                attr_arr = (c_uint8 * 128)(*attr)
+            attr = bytearray(128)
+            struct.pack_into("<I", attr, 0, kprobe_pmu_type)  # PMU type
+            struct.pack_into("<I", attr, 4, 128)  # size
+            # config: bit 0 = PERF_PROBE_CONFIG_IS_RETPROBE #
+            struct.pack_into("<Q", attr, 8, 1 if retprobe else 0)  # config
+            struct.pack_into("<Q", attr, 16, 1)  # sample_period=1
+            struct.pack_into("<I", attr, 48, 1)  # wakeup_events=1
+            # kprobe_func (union at offset 56): pointer to function name string #
+            struct.pack_into("<Q", attr, 56, addressof(func_buf))
+            # probe_offset (union at offset 64): 0 = function entry #
+            struct.pack_into("<Q", attr, 64, 0)
+            attr_arr = (c_uint8 * 128)(*attr)
 
-                fd = int(
-                    libc.syscall(
-                        c_long(SysMgr.getNrSyscall("sys_perf_event_open")),
-                        attr_arr,
-                        c_int(-1),
-                        c_int(cpu),
-                        c_int(-1),
-                        c_long(0),
-                    )
+            cpu = cpu_list[0]
+            fd = int(
+                libc.syscall(
+                    c_long(SysMgr.getNrSyscall("sys_perf_event_open")),
+                    attr_arr,
+                    c_int(-1),
+                    c_int(cpu),
+                    c_int(-1),
+                    c_long(0),
                 )
-                if fd < 0:
-                    # Check if the function actually exists in kallsyms #
-                    FuncPerfMgr._loadKallsyms()
-                    known = any(
-                        name == func_name
+            )
+            if fd < 0 and len(cpu_list) > 1:
+                # the CPU may have gone offline after it was listed #
+                if SysMgr.getLibcErrno() == errno.ENODEV:
+                    cpu = cpu_list[1]
+                    fd = int(
+                        libc.syscall(
+                            c_long(SysMgr.getNrSyscall("sys_perf_event_open")),
+                            attr_arr,
+                            c_int(-1),
+                            c_int(cpu),
+                            c_int(-1),
+                            c_long(0),
+                        )
+                    )
+            if fd < 0:
+                # Check if the function actually exists in kallsyms #
+                FuncPerfMgr._loadKallsyms()
+                known = any(
+                    name == func_name
+                    for _, name in (FuncPerfMgr._kallsyms or [])
+                )
+                if known:
+                    hint = ""
+                else:
+                    similar = [
+                        name
                         for _, name in (FuncPerfMgr._kallsyms or [])
-                    )
-                    if known:
-                        hint = ""
+                        if name.startswith(func_name + ".")
+                    ]
+                    if similar:
+                        hint = (
+                            " (GCC-optimized as '%s'"
+                            " — try wildcard: '%s*')" % (similar[0], func_name)
+                        )
                     else:
-                        similar = [
-                            name
-                            for _, name in (FuncPerfMgr._kallsyms or [])
-                            if name.startswith(func_name + ".")
-                        ]
-                        if similar:
-                            hint = (
-                                " (GCC-optimized as '%s'"
-                                " — try wildcard: '%s*')"
-                                % (similar[0], func_name)
-                            )
-                        else:
-                            hint = (
-                                " (function not found in /proc/kallsyms"
-                                " — check kernel version or use wildcards to search)"
-                            )
-                    raise Exception(
-                        "perf_event_open(kprobe) failed for cpu=%d%s"
-                        % (cpu, hint)
-                    )
+                        hint = (
+                            " (function not found in /proc/kallsyms"
+                            " — check kernel version or use wildcards to search)"
+                        )
+                raise Exception(
+                    "perf_event_open(kprobe) failed for cpu=%d%s" % (cpu, hint)
+                )
 
-                if (
-                    libc.ioctl(
-                        c_int(fd),
-                        c_uint(perfEvents["PERF_EVENT_IOC_SET_BPF"]),
-                        c_uint(prog_fd),
-                    )
-                    < 0
-                ):
-                    os.close(fd)
-                    raise Exception(
-                        "PERF_EVENT_IOC_SET_BPF failed for cpu=%d" % cpu
-                    )
-                if (
-                    libc.ioctl(
-                        c_int(fd),
-                        c_uint(perfEvents["PERF_EVENT_IOC_ENABLE"]),
-                        c_int(0),
-                    )
-                    < 0
-                ):
-                    os.close(fd)
-                    raise Exception(
-                        "PERF_EVENT_IOC_ENABLE failed for cpu=%d" % cpu
-                    )
-                BpfMgr._openFds.append(fd)
+            if (
+                libc.ioctl(
+                    c_int(fd),
+                    c_uint(perfEvents["PERF_EVENT_IOC_SET_BPF"]),
+                    c_uint(prog_fd),
+                )
+                < 0
+            ):
+                os.close(fd)
+                raise Exception(
+                    "PERF_EVENT_IOC_SET_BPF failed for cpu=%d" % cpu
+                )
+            if (
+                libc.ioctl(
+                    c_int(fd),
+                    c_uint(perfEvents["PERF_EVENT_IOC_ENABLE"]),
+                    c_int(0),
+                )
+                < 0
+            ):
+                os.close(fd)
+                raise Exception(
+                    "PERF_EVENT_IOC_ENABLE failed for cpu=%d" % cpu
+                )
+            BpfMgr._openFds.append(fd)
 
             BpfMgr._kprobeNames.append(func_name)
         except SystemExit:
@@ -139297,9 +139587,15 @@ class BpfMgr(object):
         tid_ustk_cnt_map_fd=-1,
         hist_arg_n=None,
         hist_map_fd=-1,
+        trace=False,
+        stack_skip=0,
     ):
         """
         Kprobe count program: hash map[pid_tgid] = {count(u64), comm[16]}.
+
+        trace=True is for a fentry program, whose ctx is an array of u64 argument slots instead of a pt_regs: the
+        argument of ARGnHIST is then loaded from ctx + 8 * n. stack_skip=2 drops the BPF program and trampoline
+        frames of the kernel stack. The defaults generate the same program as before.
 
         Stack layout (grows downward from fp):
           fp- 8: key = pid_tgid (u64, 8 bytes)
@@ -139368,7 +139664,11 @@ class BpfMgr(object):
         # R8 = ctx (saved at start); R9 = bucket; uses fp-96 for u32 bucket key.
         hist_insns = b""
         if USE_HIST:
-            _hist_ctx_off = BpfMgr._ptRegsArgOffset(hist_arg_n)
+            _hist_ctx_off = (
+                8 * hist_arg_n
+                if trace
+                else BpfMgr._ptRegsArgOffset(hist_arg_n)
+            )
             hist_insns += bi(0x79, R8, R8, _hist_ctx_off, 0)  # R8 = ARGn value
             hist_insns += bi(0xB7, R9, 0, 0, 0)  # R9 = 0 (bucket)
             for _sh in (32, 16, 8, 4, 2, 1):
@@ -139506,7 +139806,9 @@ class BpfMgr(object):
 
             insns += bi(0xBF, R1, R8, 0, 0)  # R1 = ctx
             insns += LM(R2, stack_map_fd)  # R2 = stack_map_fd
-            insns += bi(0xB7, R3, 0, 0, 0)  # R3 = 0 (kernel stack)
+            insns += bi(
+                0xB7, R3, 0, 0, stack_skip
+            )  # R3 = stack_skip (kernel stack)
             insns += bi(0x85, 0, 0, 0, FID["get_stackid"])
             insns += bi(
                 0xC5, R0, 0, N_jslt, 0
@@ -139785,6 +140087,69 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
+    def genSelfExclude(self_tgid=None):
+        """Generate the instructions that end the program for the events of tgid self_tgid (b"" if None).
+
+        R0 = get_current_pid_tgid() >> 32; if R0 != self_tgid skip the 2 instructions that return 0. R1-R5 are
+        clobbered, so the caller must have saved the ctx (R1) in a callee-saved register already.
+        """
+        if self_tgid is None:
+            return b""
+
+        bi = BpfMgr.buildInsn
+        insns = bi(
+            0x85, 0, 0, 0, ConfigMgr.BPF_FUNC_ID["get_current_pid_tgid"]
+        )
+        insns += bi(0x77, 0, 0, 0, 32)  # R0 >>= 32 -> tgid
+        insns += bi(0x55, 0, 0, 2, int(self_tgid))  # JNE R0, tgid: skip exit
+        insns += bi(0xB7, 0, 0, 0, 0)  # R0 = 0
+        insns += bi(0x95, 0, 0, 0, 0)  # exit
+        return insns
+
+    @staticmethod
+    def getSnoopSelfTgid():
+        """Return the tgid of this process to be excluded from a snoop program, or None when the user wants it.
+
+        None for -q INCLUDESELF, in a nested pid namespace, and when this process is a target of the user: its pid in
+        PIDFILTER/TIDFILTER, or a positive (not "!"/"^") -g / PROCCOMMFILTER pattern matching its own pid or comm.
+        """
+        if "INCLUDESELF" in SysMgr.environList:
+            return None
+
+        mypid = os.getpid()
+
+        # inside a nested pid namespace this pid differs from the one seen by the BPF helper #
+        if len((SysMgr.getTaskAttr(mypid, "NSpid") or "").split()) > 1:
+            return None
+
+        for _key in ("PIDFILTER", "TIDFILTER"):
+            for _v in SysMgr.environList.get(_key, []):
+                try:
+                    _id = int(_v)
+                except (ValueError, TypeError):
+                    continue
+                if _id == mypid or (
+                    _key == "TIDFILTER" and BpfMgr._readTgidOfTid(_id) == mypid
+                ):
+                    return None
+
+        _pats = [
+            _p
+            for _p in SysMgr.filterGroup or []
+            if _p[:1] not in ("^", "!") and _p[:2] != "\\!"
+        ]
+        _pats += [
+            _p
+            for _p in BpfMgr._collectPats("PROCCOMMFILTER")
+            if _p[:1] != "!" and _p[:2] != "\\!"
+        ]
+        for _p in _pats:
+            if _p == str(mypid) or UtilMgr.isValidStr(SysMgr.comm, [_p]):
+                return None
+
+        return mypid
+
+    @staticmethod
     def genSnoopProg(
         perf_map_fd,
         n_cpus,
@@ -139801,9 +140166,22 @@ class BpfMgr(object):
         str_len=120,
         syscall_filter_map_fd=-1,
         syscall_nr_ctx_off=None,
+        trace_nargs=None,
+        stack_skip=0,
+        self_tgid=None,
     ):
         """
         Kprobe snoop program: outputs to perf ring buffer.
+
+        self_tgid is the tgid of the process reading the ring buffer: when it is given, the program returns right
+        at its start for the events of that tgid (the reader's own calls feed back into the traced function and
+        saturate the reader). None (default) emits nothing, so the program is the same as before.
+
+        trace_nargs is for a fentry program, whose ctx is an array of u64 argument slots instead of a pt_regs: it
+        is the number of arguments of the function, ARG1..ARG5 are loaded from ctx + 8 * n, and a slot beyond the
+        last argument is not read (the verifier refuses to read past the arguments of a fentry ctx) but is 0.
+        stack_skip=2 drops the BPF program and trampoline frames of the kernel stack. The defaults (None, 0)
+        generate the same program as before.
 
         When str_arg_mask == 0 (no string args), payload bytes:
           0- 7: func_idx (u64)
@@ -139850,7 +140228,12 @@ class BpfMgr(object):
         BPF_LDX_MEM_W = 0x61  # load u32 from ctx+offset (zero-extends to u64)
         BPF_STX_MEM_W = 0x63  # store u32
 
-        if tp_arg_offsets is not None:
+        if trace_nargs is not None:
+            # a slot beyond the arguments is marked by the offset -1 and stored as 0 below #
+            arg_offsets = tuple(
+                (8 * _n if _n < trace_nargs else -1, 8) for _n in range(5)
+            )
+        elif tp_arg_offsets is not None:
             # tp_arg_offsets is list of (offset, size) pairs.
             # Pad to 5 entries; missing args default to (8, 8) (__syscall_nr area, u64)
             _base = list(tp_arg_offsets) + [(8, 8)] * 5
@@ -139977,6 +140360,7 @@ class BpfMgr(object):
         insns = b""
         # R6 = R1  (save kprobe ctx; R6-R9 are callee-saved across helpers)
         insns += bi(0xBF, R6, R1, 0, 0)
+        insns += BpfMgr.genSelfExclude(self_tgid)
         insns += BpfMgr.genFilterPrologue(
             ctx_reg=R6,
             syscallnr_fd=syscall_filter_map_fd,
@@ -139993,8 +140377,12 @@ class BpfMgr(object):
         # arg_offsets entries are (ctx_off, field_size); use u32 load for 4-byte fields.
         # BPF LDX_MEM_W (0x61) zero-extends to 64 bits automatically.
         for (ctx_off, fsize), fp_off in zip(arg_offsets, arg_slots):
-            ld_op = BPF_LDX_MEM_W if fsize == 4 else BPF_LDX_MEM_DW
-            insns += bi(ld_op, R7, R6, ctx_off, 0)
+            if ctx_off < 0:
+                # beyond the arguments of the fentry function #
+                insns += bi(0xB7, R7, 0, 0, 0)
+            else:
+                ld_op = BPF_LDX_MEM_W if fsize == 4 else BPF_LDX_MEM_DW
+                insns += bi(ld_op, R7, R6, ctx_off, 0)
             insns += bi(0x7B, R10, R7, fp_off, 0)
 
         # get_current_pid_tgid #
@@ -140319,10 +140707,10 @@ class BpfMgr(object):
                 # END: insn 387
 
         if USE_KSTACK:
-            # bpf_get_stackid(ctx, stack_map, 0)  → R0 = stack_id (signed) #
+            # bpf_get_stackid(ctx, stack_map, stack_skip)  → R0 = stack_id (signed) #
             insns += bi(0xBF, R1, R6, 0, 0)  # R1 = ctx
             insns += LM(R2, stack_map_fd)  # R2 = stack_map_fd
-            insns += bi(0xB7, R3, 0, 0, 0)  # R3 = 0 (kernel stack)
+            insns += bi(0xB7, R3, 0, 0, stack_skip)  # R3 = stack_skip
             insns += bi(0x85, 0, 0, 0, FID["get_stackid"])
             insns += bi(0x7B, R10, R0, KS_OFF, 0)  # store kstack_id at KS_OFF
 
@@ -140422,9 +140810,23 @@ class BpfMgr(object):
 
     @staticmethod
     def genSnoopExitProg(
-        perf_map_fd, n_cpus, ts_map_fd, func_idx=0, KS=0, US=0
+        perf_map_fd,
+        n_cpus,
+        ts_map_fd,
+        func_idx=0,
+        KS=0,
+        US=0,
+        ret_slot=None,
+        self_tgid=None,
     ):
         """kretprobe exit: compute elapsed, emit (96+KS+US)B exit event to perf ring buffer.
+
+        self_tgid (see genSnoopProg) returns at the start for the events of that tgid, before the ts_map lookup;
+        None (default) emits nothing, so the program is the same as before.
+
+        ret_slot is for a fexit program, whose ctx is the u64 argument slots followed by the return value: it is
+        the number of arguments of the function, and the return value is loaded from ctx + 8 * ret_slot instead of
+        the pt_regs offset. None (default) generates the same kretprobe program as before.
 
         Payload layout (96+KS+US bytes):
           [0-7]:   func_idx (u64)
@@ -140457,8 +140859,10 @@ class BpfMgr(object):
         )
         FID = ConfigMgr.BPF_FUNC_ID
 
-        # Return value register offset in pt_regs (kretprobe ctx)
-        ret_off = BpfMgr._ptRegsRetOffset()
+        # Return value register offset in pt_regs (kretprobe ctx), or the slot after the arguments (fexit ctx)
+        ret_off = (
+            8 * ret_slot if ret_slot is not None else BpfMgr._ptRegsRetOffset()
+        )
 
         # Payload at fp-(104+KS+US) (96+KS+US B); key at fp-8 (separate)
         PB = -(104 + KS + US)  # payload base offset from fp
@@ -140477,6 +140881,7 @@ class BpfMgr(object):
         insns = b""
         # Save ctx in R6 before genFilterPrologue clobbers R1
         insns += bi(0xBF, R6, R1, 0, 0)
+        insns += BpfMgr.genSelfExclude(self_tgid)
         insns += BpfMgr.genFilterPrologue()
 
         # get_current_pid_tgid → R9; store key
@@ -142856,7 +143261,11 @@ class BpfMgr(object):
 
     @staticmethod
     def genPidTsEntryProg(
-        ts_map_fd, kstack_map_fd, ustack_map_fd=-1, uaddr_arg_off=-1
+        ts_map_fd,
+        kstack_map_fd,
+        ustack_map_fd=-1,
+        uaddr_arg_off=-1,
+        stack_skip=0,
     ):
         """
         Generic BPF entry program: record pid_tgid + ktime + stack in ts_map.
@@ -142875,6 +143284,13 @@ class BpfMgr(object):
         to before this parameter existed, so doBpfreclaimtopCmd and
         doBpfbinderlatCmd - including the latter's byte-slice splice off
         this function's first instruction - are unaffected.
+
+        stack_skip (bpflocktop -q FENTRY): number of leading kernel frames
+        that bpf_get_stackid() drops (low byte of its flags argument). A
+        fentry/fexit program has the BPF program and the trampoline frames
+        on top of the stack, so 2 makes the first frame the traced
+        function's caller. The user stack is not affected. The default 0
+        emits byte-identical instructions to before this parameter existed.
         """
         bi = BpfMgr.buildInsn
         LM = BpfMgr.buildLoadMapFd
@@ -142901,10 +143317,10 @@ class BpfMgr(object):
         insns += bi(0x85, 0, 0, 0, FID["ktime_get_ns"])
         insns += bi(0xBF, R8, R0, 0, 0)  # R8 = ktime
 
-        # get_stackid(ctx, kstack_map, 0) → R7 #
+        # get_stackid(ctx, kstack_map, stack_skip) → R7 #
         insns += bi(0xBF, R1, R6, 0, 0)
         insns += LM(R2, kstack_map_fd)
-        insns += bi(0xB7, R3, 0, 0, 0)
+        insns += bi(0xB7, R3, 0, 0, stack_skip)
         insns += bi(0x85, 0, 0, 0, FID["get_stackid"])
         insns += bi(0xBF, R7, R0, 0, 0)  # R7 = kstack_id
 
@@ -143293,8 +143709,11 @@ class BpfMgr(object):
         return arg_conds, ret_conds
 
     @staticmethod
-    def genFuncDataArgOnlyProg(cnt_fd, arg_conds, perpid_fd=-1):
+    def genFuncDataArgOnlyProg(cnt_fd, arg_conds, perpid_fd=-1, trace=False):
         """Kprobe entry: increment cnt_fd[0] when all arg conditions pass.
+
+        trace=True is for a fentry program, whose ctx is an array of u64 argument slots instead of a pt_regs: arg n
+        is loaded from ctx + 8 * (n - 1). The function must have as many arguments as the conditions use.
 
         arg_conds: [(arg_idx 1..5, op, val), ...] (empty = count all calls)
         op: 'bt'(>), 'lt'(<), 'eq'(==), 'ne'(!=)
@@ -143315,7 +143734,11 @@ class BpfMgr(object):
         R0, R1, R2, R3, R4, R6, R7, R10 = 0, 1, 2, 3, 4, 6, 7, 10
         FID = ConfigMgr.BPF_FUNC_ID
 
-        _aoffs = BpfMgr._ptRegsArgOffsets()[:5]
+        _aoffs = (
+            tuple(8 * _n for _n in range(5))
+            if trace
+            else BpfMgr._ptRegsArgOffsets()[:5]
+        )
 
         # BPF jmp opcodes: jump to EXIT when condition is NOT satisfied
         # bt(>): fail if <=thr → JSLE 0xD5
@@ -143405,8 +143828,10 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def genFuncDataEntryProg(ts_fd, arg_conds):
+    def genFuncDataEntryProg(ts_fd, arg_conds, trace=False):
         """Kprobe entry: if arg conditions pass, record pid_tgid in ts_map.
+
+        trace=True is for a fentry program (ctx is the u64 argument slots): arg n is loaded from ctx + 8 * (n - 1).
 
         Used when ret conditions are present (paired with genFuncDataExitProg).
         arg_conds: [(arg_idx 1..5, op, val), ...] (empty = record all calls)
@@ -143420,7 +143845,11 @@ class BpfMgr(object):
         R0, R1, R2, R3, R4, R6, R7, R10 = 0, 1, 2, 3, 4, 6, 7, 10
         FID = ConfigMgr.BPF_FUNC_ID
 
-        _aoffs = BpfMgr._ptRegsArgOffsets()[:5]
+        _aoffs = (
+            tuple(8 * _n for _n in range(5))
+            if trace
+            else BpfMgr._ptRegsArgOffsets()[:5]
+        )
 
         _op_jmp = {"bt": 0xD5, "lt": 0x75, "eq": 0x55, "ne": 0x15}
 
@@ -143465,8 +143894,14 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def genFuncDataExitProg(ts_fd, cnt_fd, ret_conds, perpid_fd=-1):
+    def genFuncDataExitProg(
+        ts_fd, cnt_fd, ret_conds, perpid_fd=-1, ret_slot=None
+    ):
         """Kretprobe: if recorded in ts_map and ret conditions pass, increment cnt_fd[0].
+
+        ret_slot is for a fexit program, whose ctx is the u64 argument slots followed by the return value: it is the
+        number of arguments of the function, and the return value is loaded from ctx + 8 * ret_slot. None (default)
+        generates the same kretprobe program as before.
 
         ret_conds: [(None, op, val), ...] applied to the function return value.
         perpid_fd: if >= 0, also update per-pid HASH map (key=u64 pid_tgid, val=u64 count).
@@ -143572,16 +144007,21 @@ class BpfMgr(object):
         insns += bi(
             0x85, 0, 0, 0, FID["map_delete_elem"]
         )  # 14: delete ts_map entry
-        insns += bi(0x7A, R10, 0, -8, 0)  # 15: *(fp-8) = 0 (init)
-        insns += bi(0xBF, R1, R10, 0, 0)  # 16: R1 = fp
-        insns += bi(0x07, R1, 0, 0, -8)  # 17: R1 = fp-8 (dst)
-        insns += bi(0xB7, R2, 0, 0, 8)  # 18: R2 = 8 bytes
-        insns += bi(0xBF, R3, R6, 0, 0)  # 19: R3 = ctx
-        insns += bi(0x07, R3, 0, 0, ax_off)  # 20: R3 = ctx+ax_off
-        insns += bi(
-            0x85, 0, 0, 0, FID["probe_read_kernel"]
-        )  # 21: probe_read_kernel
-        insns += bi(0x79, R9, R10, -8, 0)  # 22: R9 = ret val
+        if ret_slot is not None:
+            # fexit: the return value is the ctx slot after the arguments; every jump below is patched or
+            # counted from the blocks that follow, so the shorter read does not move them #
+            insns += bi(0x79, R9, R6, 8 * ret_slot, 0)  # R9 = ret val
+        else:
+            insns += bi(0x7A, R10, 0, -8, 0)  # 15: *(fp-8) = 0 (init)
+            insns += bi(0xBF, R1, R10, 0, 0)  # 16: R1 = fp
+            insns += bi(0x07, R1, 0, 0, -8)  # 17: R1 = fp-8 (dst)
+            insns += bi(0xB7, R2, 0, 0, 8)  # 18: R2 = 8 bytes
+            insns += bi(0xBF, R3, R6, 0, 0)  # 19: R3 = ctx
+            insns += bi(0x07, R3, 0, 0, ax_off)  # 20: R3 = ctx+ax_off
+            insns += bi(
+                0x85, 0, 0, 0, FID["probe_read_kernel"]
+            )  # 21: probe_read_kernel
+            insns += bi(0x79, R9, R10, -8, 0)  # 22: R9 = ret val
 
         # Ret conditions (1 insn each); jmp_off = 9+(M-i)+_extra
         for i, (op, val) in enumerate(valid_ret):
@@ -143700,10 +144140,13 @@ class BpfMgr(object):
         pid_map_fd=-1,
         task_key=False,
         comm_map_fd=-1,
+        stack_skip=0,
     ):
         """
         Kprobe program for bpfcachetop stack mode: count cache events per kernel stack.
         stack_map: BPF_MAP_TYPE_STACK_TRACE (key=u32 stack_id, val=127×u64 IPs)
+        stack_skip=2 is for a fentry program, to drop the BPF program and trampoline frames of the kernel stack.
+        The program never reads the arguments, so nothing else differs.
 
         Basic mode (ustack_map_fd < 0, task_key=False):
           cnt_map: HASH key=4B(kstack_id), val=u64(count)
@@ -143772,10 +144215,10 @@ class BpfMgr(object):
             flt_null_pos = len(insns) // 8
             insns += bi(0x15, R0, 0, 0, 0)  # if NULL → exit (patch later)
 
-        # bpf_get_stackid(ctx, stack_map, 0) → R7 (kstack_id) #
+        # bpf_get_stackid(ctx, stack_map, stack_skip) → R7 (kstack_id) #
         insns += bi(0xBF, R1, R6, 0, 0)  # R1 = ctx
         insns += LM(R2, stack_map_fd)  # R2 = stack_map_fd
-        insns += bi(0xB7, R3, 0, 0, 0)
+        insns += bi(0xB7, R3, 0, 0, stack_skip)
         insns += bi(0x85, 0, 0, 0, FID["get_stackid"])
         insns += bi(0xBF, R7, R0, 0, 0)  # R7 = kstack_id (callee-saved)
 
@@ -144125,12 +144568,18 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def genMallocEntryProg(ml_ts_fd, ml_k_fd, ml_u_fd, show_ustack):
+    def genMallocEntryProg(
+        ml_ts_fd, ml_k_fd, ml_u_fd, show_ustack, trace=False, stack_skip=0
+    ):
         """kprobe entry on __kmalloc: record pid_tgid + size + stack IDs in ml_ts.
 
         __kmalloc(size_t size, ...) — 1st arg at x0 (aarch64, offset 0)
                                       or a0 (riscv64, offset 80)
                                       or RDI (x86_64, pt_regs offset 112).
+
+        trace=True is for a fentry program, whose ctx is an array of u64 argument slots: the size (arg0) is
+        loaded from ctx+0 directly, and stack_skip=2 drops the BPF program and trampoline frames of the kernel
+        stack. The defaults generate the same program as before.
 
         Stack layout:
           fp-8:  ts_map key: pid_tgid (u64, 8B aligned)
@@ -144153,19 +144602,24 @@ class BpfMgr(object):
         insns += bi(0x85, 0, 0, 0, FID["get_current_pid_tgid"])
         insns += bi(0xBF, R9, R0, 0, 0)  # R9 = pid_tgid
 
-        # probe_read_kernel(fp-24, 8, ctx+di_off) → size (u64) at fp-24 #
-        insns += bi(0xBF, R1, R10, 0, 0)
-        insns += bi(0x07, R1, 0, 0, -24)  # R1 = fp-24
-        insns += bi(0xB7, R2, 0, 0, 8)  # R2 = 8 bytes
-        insns += bi(0xBF, R3, R6, 0, 0)  # R3 = ctx
-        insns += bi(0x07, R3, 0, 0, di_off)  # R3 = ctx + di_off
-        insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
+        if trace:
+            # size = ctx[0] (u64) → fp-24 #
+            insns += bi(0x79, R0, R6, 0, 0)
+            insns += bi(BPF_STX_MEM_DW, R10, R0, -24, 0)
+        else:
+            # probe_read_kernel(fp-24, 8, ctx+di_off) → size (u64) at fp-24 #
+            insns += bi(0xBF, R1, R10, 0, 0)
+            insns += bi(0x07, R1, 0, 0, -24)  # R1 = fp-24
+            insns += bi(0xB7, R2, 0, 0, 8)  # R2 = 8 bytes
+            insns += bi(0xBF, R3, R6, 0, 0)  # R3 = ctx
+            insns += bi(0x07, R3, 0, 0, di_off)  # R3 = ctx + di_off
+            insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
         # R6 (ctx) and R9 (pid_tgid) preserved across helper
 
-        # get_stackid(ctx, ml_k_fd, 0) → R7 (kstack_id) #
+        # get_stackid(ctx, ml_k_fd, stack_skip) → R7 (kstack_id) #
         insns += bi(0xBF, R1, R6, 0, 0)
         insns += LM(R2, ml_k_fd)
-        insns += bi(0xB7, R3, 0, 0, 0)
+        insns += bi(0xB7, R3, 0, 0, stack_skip)
         insns += bi(0x85, 0, 0, 0, FID["get_stackid"])
         insns += bi(0xBF, R7, R0, 0, 0)  # R7 = kstack_id
 
@@ -144202,10 +144656,14 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def genMallocRetProg(ml_ts_fd, ml_alloc_fd):
+    def genMallocRetProg(ml_ts_fd, ml_alloc_fd, ret_slot=None):
         """kretprobe on __kmalloc: move entry data from ml_ts to ml_alloc[ret_ptr].
 
         Return value (ptr): x0 at offset 0 (aarch64) or RAX at offset 80 (x86_64).
+
+        ret_slot is for a fexit program, whose ctx is the u64 argument slots followed by the return value:
+        it is the number of arguments of the function, and the return value is loaded from ctx + 8 * ret_slot.
+        None (default) generates the same kretprobe program as before.
 
         Stack layout:
           fp-8:  ret_ptr (u64) ← alloc_map key; probe_read_kernel dst [8B aligned]
@@ -144230,16 +144688,21 @@ class BpfMgr(object):
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)  # R6 = ctx
 
-        # probe_read_kernel(fp-8, 8, ctx+ax_off) → ret_ptr at fp-8 #
-        insns += bi(0x7A, R10, 0, -8, 0)  # *(fp-8) = 0 (init)
-        insns += bi(0xBF, R1, R10, 0, 0)
-        insns += bi(0x07, R1, 0, 0, -8)  # R1 = fp-8
-        insns += bi(0xB7, R2, 0, 0, 8)  # R2 = 8 bytes
-        insns += bi(0xBF, R3, R6, 0, 0)  # R3 = ctx
-        insns += bi(0x07, R3, 0, 0, ax_off)  # R3 = ctx + ax_off
-        insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
+        if ret_slot is not None:
+            # ret_ptr = ctx[nargs] (u64) → fp-8 (the alloc_map key) #
+            insns += bi(BPF_LDX_MEM_DW, R9, R6, 8 * ret_slot, 0)
+            insns += bi(BPF_STX_MEM_DW, R10, R9, -8, 0)
+        else:
+            # probe_read_kernel(fp-8, 8, ctx+ax_off) → ret_ptr at fp-8 #
+            insns += bi(0x7A, R10, 0, -8, 0)  # *(fp-8) = 0 (init)
+            insns += bi(0xBF, R1, R10, 0, 0)
+            insns += bi(0x07, R1, 0, 0, -8)  # R1 = fp-8
+            insns += bi(0xB7, R2, 0, 0, 8)  # R2 = 8 bytes
+            insns += bi(0xBF, R3, R6, 0, 0)  # R3 = ctx
+            insns += bi(0x07, R3, 0, 0, ax_off)  # R3 = ctx + ax_off
+            insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
 
-        insns += bi(BPF_LDX_MEM_DW, R9, R10, -8, 0)  # R9 = ret_ptr
+            insns += bi(BPF_LDX_MEM_DW, R9, R10, -8, 0)  # R9 = ret_ptr
 
         # JEQ R9==0 → exit (NULL = alloc failed) #
         null1_pos = len(insns) // 8
@@ -144318,13 +144781,14 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def genKfreeEntryProg(ml_alloc_fd):
+    def genKfreeEntryProg(ml_alloc_fd, trace=False):
         """kprobe entry on kfree: delete ptr from ml_alloc (free tracking).
 
         kfree(const void *objp) — 1st arg at x0 (aarch64, offset 0)
                                    or a0 (riscv64, offset 80)
                                    or RDI (x86_64, pt_regs offset 112).
         Stack: fp-8 = ptr (u64) temp buf.
+        trace=True is for a fentry program (ctx is the u64 argument slots): the ptr is loaded from ctx+0.
 
         JEQ R7==0 skips 5 insns (LM[2] + BF + ALU + call_delete).
         """
@@ -144336,17 +144800,21 @@ class BpfMgr(object):
 
         insns = b""
         insns += bi(0xBF, R9, R1, 0, 0)  # R9 = ctx (pt_regs*)
-        insns += bi(0x7A, R10, 0, -8, 0)  # *(fp-8) = 0 (init ptr buf)
+        if trace:
+            insns += bi(0x79, R7, R9, 0, 0)  # R7 = ptr = ctx[0]
+            insns += bi(0x7B, R10, R7, -8, 0)  # fp-8 = ptr (the map key)
+        else:
+            insns += bi(0x7A, R10, 0, -8, 0)  # *(fp-8) = 0 (init ptr buf)
 
-        # probe_read_kernel(&fp-8, 8, ctx+di_off) → ptr (1st arg) #
-        insns += bi(0xBF, R1, R10, 0, 0)
-        insns += bi(0x07, R1, 0, 0, -8)
-        insns += bi(0xB7, R2, 0, 0, 8)
-        insns += bi(0xBF, R3, R9, 0, 0)
-        insns += bi(0x07, R3, 0, 0, di_off)
-        insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
+            # probe_read_kernel(&fp-8, 8, ctx+di_off) → ptr (1st arg) #
+            insns += bi(0xBF, R1, R10, 0, 0)
+            insns += bi(0x07, R1, 0, 0, -8)
+            insns += bi(0xB7, R2, 0, 0, 8)
+            insns += bi(0xBF, R3, R9, 0, 0)
+            insns += bi(0x07, R3, 0, 0, di_off)
+            insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
 
-        insns += bi(0x79, R7, R10, -8, 0)  # R7 = ptr
+            insns += bi(0x79, R7, R10, -8, 0)  # R7 = ptr
 
         # JEQ R7==0 → exit (skip 5 insns) #
         insns += bi(0x15, R7, 0, 5, 0)
@@ -144954,11 +145422,12 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def genExecForkProg(ts_map_fd):
+    def genExecForkProg(ts_map_fd, parent_off=24, child_off=44):
         """
         sched/sched_process_fork: record child ktime + parent_pid for exec timing.
         ts_map key: u64(child_pid)  val: 16B [ktime(8)|ppid(u32)|pad(u32)]
         sched_process_fork ctx: parent_pid at +24, child_pid at +44 (both u32/4B)
+        by default (inline comm[16] layout), see BpfMgr._getForkPidOffsets()
         Stack: fp-8=key(8B), fp-24=ktime(8B,val+0), fp-16=ppid(4B,val+8), fp-12=pad(4B,val+12)
         """
         bi = BpfMgr.buildInsn
@@ -144967,10 +145436,12 @@ class BpfMgr(object):
         FID = ConfigMgr.BPF_FUNC_ID
         insns = b""
         insns += bi(0xBF, R8, R1, 0, 0)  # R8 = ctx
-        insns += bi(0x61, R7, R8, 44, 0)  # R7 = child_pid (u32, zero-ext)
+        insns += bi(
+            0x61, R7, R8, child_off, 0
+        )  # R7 = child_pid (u32, zero-ext)
         insns += bi(0x7B, R10, R7, -8, 0)  # fp-8 = child_pid as u64 (key)
         insns += bi(
-            0x61, R6, R8, 24, 0
+            0x61, R6, R8, parent_off, 0
         )  # R6 = parent_pid (u32) [callee-saved]
         insns += bi(0x85, 0, 0, 0, FID["ktime_get_ns"])
         insns += bi(0x7B, R10, R0, -24, 0)  # fp-24 = ktime (val[0..7])
@@ -144988,13 +145459,14 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def genPinfoForkProg(pinfo_fd):
+    def genPinfoForkProg(pinfo_fd, child_off=44):
         """
         sched/sched_process_fork: remember who forked the child, so a process that is gone before userspace reads its
         /proc entry can still be named (bpfiotop -q KEEPCOMM/ADDPPID).
         pinfo map: key u64(child_pid)  val 40B [comm(16)|ppid(u32)|pad(u32)|parent_comm(16)]
         The program runs in the PARENT's context: comm is the parent's name until sched_process_exec renames it,
-        ppid is the parent's tgid. sched_process_fork ctx: child_pid at +44 (u32).
+        ppid is the parent's tgid. sched_process_fork ctx: child_pid at +44 (u32) by default, see
+        BpfMgr._getForkPidOffsets().
         Stack: fp-8=key, fp-48=comm, fp-32=ppid, fp-28=pad, fp-24=parent_comm
         """
         bi = BpfMgr.buildInsn
@@ -145003,7 +145475,9 @@ class BpfMgr(object):
         FID = ConfigMgr.BPF_FUNC_ID
         insns = b""
         insns += bi(0xBF, R6, R1, 0, 0)  # R6 = ctx
-        insns += bi(0x61, R7, R6, 44, 0)  # R7 = child_pid (u32, zero-ext)
+        insns += bi(
+            0x61, R7, R6, child_off, 0
+        )  # R7 = child_pid (u32, zero-ext)
         insns += bi(0x7B, R10, R7, -8, 0)  # fp-8 = key
         insns += bi(0x85, 0, 0, 0, FID["get_current_pid_tgid"])
         insns += bi(0x77, R0, 0, 0, 32)  # R0 = parent tgid
@@ -145570,13 +146044,18 @@ class BpfMgr(object):
             if fd < 0:
                 return None, -1
 
+            _fk_child = BpfMgr._getForkPidOffsets()[1]
             for gen, tp in (
                 (BpfMgr.genPinfoForkProg, "sched_process_fork"),
                 (BpfMgr.genPinfoExecProg, "sched_process_exec"),
             ):
                 pf = BpfMgr.loadProg(
                     BpfMgr.BPF_PROG_TYPE_TRACEPOINT,
-                    gen(fd),
+                    (
+                        gen(fd, _fk_child)
+                        if tp == "sched_process_fork"
+                        else gen(fd)
+                    ),
                     b"GPL",
                     "pinfo_%s" % tp[14:18],
                 )
@@ -145610,7 +146089,9 @@ class BpfMgr(object):
             return None, -1
 
     @staticmethod
-    def genExecForkProgWithStack(ts_map_fd, ustack_fd):
+    def genExecForkProgWithStack(
+        ts_map_fd, ustack_fd, parent_off=24, child_off=44
+    ):
         """
         sched/sched_process_fork with user stack capture (parent stack at fork).
         ts_map key: u64(child_pid)  val: 16B [ktime(8B)|ppid(u32)|ustack_id(u32)]
@@ -145623,10 +146104,12 @@ class BpfMgr(object):
         BPF_F_USER_STACK = ConfigMgr.BPF_F_USER_STACK
         insns = b""
         insns += bi(0xBF, R8, R1, 0, 0)  # R8 = ctx
-        insns += bi(0x61, R7, R8, 44, 0)  # R7 = child_pid (u32, zero-ext)
+        insns += bi(
+            0x61, R7, R8, child_off, 0
+        )  # R7 = child_pid (u32, zero-ext)
         insns += bi(0x7B, R10, R7, -8, 0)  # fp-8 = child_pid as u64 (key)
         insns += bi(
-            0x61, R6, R8, 24, 0
+            0x61, R6, R8, parent_off, 0
         )  # R6 = parent_pid (u32) [callee-saved]
         insns += bi(0x85, 0, 0, 0, FID["ktime_get_ns"])
         insns += bi(0x7B, R10, R0, -24, 0)  # fp-24 = ktime   (val[0..7])
@@ -151069,32 +151552,56 @@ class BpfMgr(object):
                         )
                         if arg_hist_map_fd < 0:
                             raise Exception("createMap(arg_hist) failed")
-                    insns = BpfMgr.genCountProg(
-                        map_fd,
-                        stack_map_fd,
-                        stk_cnt_fd,
-                        ustack_map_fd,
-                        ustk_cnt_fd,
-                        hist_arg_n=hist_arg_n,
-                        hist_map_fd=arg_hist_map_fd,
-                    )
-                    prog_fd = BpfMgr.loadProg(
-                        BpfMgr.BPF_PROG_TYPE_KPROBE,
-                        insns,
-                        b"GPL",
-                        "cnt_%s" % fn[:8],
-                    )
-                    if prog_fd < 0:
-                        raise Exception("loadProg failed")
-                    if _mode == "kernel":
-                        BpfMgr.attachKprobe(prog_fd, _attach_target)
-                    else:
-                        BpfMgr.attachUprobe(
-                            prog_fd,
-                            _attach_target,
-                            _attach_off,
-                            pid=_iso_pid,
+
+                    def _genCount(trace=False):
+                        # fentry: the arguments are the ctx slots, and its kernel stack starts with the
+                        # BPF program and trampoline frames to drop #
+                        return BpfMgr.genCountProg(
+                            map_fd,
+                            stack_map_fd,
+                            stk_cnt_fd,
+                            ustack_map_fd,
+                            ustk_cnt_fd,
+                            hist_arg_n=hist_arg_n,
+                            hist_map_fd=arg_hist_map_fd,
+                            trace=trace,
+                            stack_skip=2 if trace else 0,
                         )
+
+                    # ARGnHIST reads the argument n, which a fentry program can only if the function has it #
+                    if not (
+                        _mode == "kernel"
+                        and BpfMgr.wantFentry()
+                        and BpfMgr.attachFuncPair(
+                            "bpftop",
+                            _attach_target,
+                            entry_gen=lambda n: _genCount(True),
+                            min_nargs=(
+                                hist_arg_n + 1
+                                if hist_arg_n is not None
+                                and arg_hist_map_fd >= 0
+                                else None
+                            ),
+                            tag="cnt",
+                        )
+                    ):
+                        prog_fd = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_KPROBE,
+                            _genCount(),
+                            b"GPL",
+                            "cnt_%s" % fn[:8],
+                        )
+                        if prog_fd < 0:
+                            raise Exception("loadProg failed")
+                        if _mode == "kernel":
+                            BpfMgr.attachKprobe(prog_fd, _attach_target)
+                        else:
+                            BpfMgr.attachUprobe(
+                                prog_fd,
+                                _attach_target,
+                                _attach_off,
+                                pid=_iso_pid,
+                            )
                     entries.append(
                         [
                             fn,
@@ -151746,40 +152253,62 @@ class BpfMgr(object):
                     )
                     if ts_map_fd < 0 or hist_map_fd < 0:
                         raise Exception("createMap failed")
-                    entry_insns = BpfMgr.genEntryTimeProg(ts_map_fd)
-                    entry_fd = BpfMgr.loadProg(
-                        BpfMgr.BPF_PROG_TYPE_KPROBE,
-                        entry_insns,
-                        b"GPL",
-                        "le_%s" % fn[:8],
-                    )
-                    ret_insns = BpfMgr.genReturnLatProg(ts_map_fd, hist_map_fd)
-                    ret_fd = BpfMgr.loadProg(
-                        BpfMgr.BPF_PROG_TYPE_KPROBE,
-                        ret_insns,
-                        b"GPL",
-                        "lr_%s" % fn[:8],
-                    )
-                    if entry_fd < 0 or ret_fd < 0:
-                        raise Exception("loadProg failed")
-                    if _mode == "kernel":
-                        BpfMgr.attachKprobe(
-                            entry_fd, _attach_target, retprobe=False
-                        )
-                        BpfMgr.attachKprobe(
-                            ret_fd, _attach_target, retprobe=True
-                        )
-                    else:
-                        BpfMgr.attachUprobe(
-                            entry_fd, _attach_target, _attach_off, pid=_iso_pid
-                        )
-                        BpfMgr.attachUprobe(
-                            ret_fd,
+                    # the entry/exit programs do not read the ctx, so they are the same for fentry/fexit #
+                    fentry_ok = (
+                        _mode == "kernel"
+                        and BpfMgr.wantFentry()
+                        and BpfMgr.attachFuncPair(
+                            "bpflattop",
                             _attach_target,
-                            _attach_off,
-                            retprobe=True,
-                            pid=_iso_pid,
+                            entry_gen=lambda n: BpfMgr.genEntryTimeProg(
+                                ts_map_fd
+                            ),
+                            exit_gen=lambda n: BpfMgr.genReturnLatProg(
+                                ts_map_fd, hist_map_fd
+                            ),
+                            tag="le",
                         )
+                    )
+                    if not fentry_ok:
+                        entry_insns = BpfMgr.genEntryTimeProg(ts_map_fd)
+                        entry_fd = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_KPROBE,
+                            entry_insns,
+                            b"GPL",
+                            "le_%s" % fn[:8],
+                        )
+                        ret_insns = BpfMgr.genReturnLatProg(
+                            ts_map_fd, hist_map_fd
+                        )
+                        ret_fd = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_KPROBE,
+                            ret_insns,
+                            b"GPL",
+                            "lr_%s" % fn[:8],
+                        )
+                        if entry_fd < 0 or ret_fd < 0:
+                            raise Exception("loadProg failed")
+                        if _mode == "kernel":
+                            BpfMgr.attachKprobe(
+                                entry_fd, _attach_target, retprobe=False
+                            )
+                            BpfMgr.attachKprobe(
+                                ret_fd, _attach_target, retprobe=True
+                            )
+                        else:
+                            BpfMgr.attachUprobe(
+                                entry_fd,
+                                _attach_target,
+                                _attach_off,
+                                pid=_iso_pid,
+                            )
+                            BpfMgr.attachUprobe(
+                                ret_fd,
+                                _attach_target,
+                                _attach_off,
+                                retprobe=True,
+                                pid=_iso_pid,
+                            )
                     entries.append([fn, hist_map_fd])
                     total_hists[fn] = {}
                 except SystemExit:
@@ -152667,6 +153196,12 @@ class BpfMgr(object):
                         )
                     _syscallfilter_nr_ctx_off = 8  # __syscall_nr ctx offset
 
+            """ The calls of guider itself to the traced kernel function are dropped in the BPF program (the reader
+            feeds back into the function it traces and saturates the perf ring buffer, -q INCLUDESELF to keep them);
+            only the kernel function (kprobe/fentry) programs get it, the tracepoint/uprobe/HWBRK ones are unchanged
+            """
+            _self_tgid = BpfMgr.getSnoopSelfTgid()
+
             # Build and load one BPF program per function (func_idx = i) #
             # func_idx is baked into the BPF program; func_names[func_idx] maps events back.
             # Skip functions that fail to load/attach (e.g. freed __init functions).
@@ -152691,6 +153226,9 @@ class BpfMgr(object):
                         str_len=str_len,
                         syscall_filter_map_fd=_syscallfilter_map_fd,
                         syscall_nr_ctx_off=_syscallfilter_nr_ctx_off,
+                        self_tgid=(
+                            _self_tgid if _snoop_mode == "kernel" else None
+                        ),
                     )
                     if _snoop_mode == "tracepoint":
                         prog_fd = BpfMgr.loadProg(
@@ -152703,34 +153241,84 @@ class BpfMgr(object):
                             raise Exception("loadProg failed")
                         BpfMgr.attachTracepoint(prog_fd, tp_cat, tp_name)
                     elif _snoop_mode == "kernel":
-                        prog_fd = BpfMgr.loadProg(
-                            BpfMgr.BPF_PROG_TYPE_KPROBE,
-                            insns,
-                            b"GPL",
-                            "snoop_%d" % i,
-                        )
-                        if prog_fd < 0:
-                            raise Exception("loadProg failed")
-                        BpfMgr.attachKprobe(prog_fd, _attach_target)
-                        if show_entry:
-                            _exit_insns = BpfMgr.genSnoopExitProg(
+
+                        def _snoopEntry(nargs, _i=i):
+                            # fentry: ARG1..ARG5 are the ctx slots, and the kernel stack drops the BPF program and
+                            # trampoline frames #
+                            return BpfMgr.genSnoopProg(
+                                perf_map_fd,
+                                max_cpu,
+                                func_idx=_i,
+                                str_arg_mask=str_arg_mask,
+                                stack_map_fd=stack_map_fd,
+                                ustack_map_fd=ustack_map_fd,
+                                str_uarg_mask=str_uarg_mask,
+                                path_arg_mask=path_arg_mask,
+                                ptrstr_arg_mask=ptrstr_arg_mask,
+                                ts_map_fd=ts_map_fd,
+                                data_arg_specs=data_arg_specs,
+                                str_len=str_len,
+                                syscall_filter_map_fd=_syscallfilter_map_fd,
+                                syscall_nr_ctx_off=_syscallfilter_nr_ctx_off,
+                                trace_nargs=nargs,
+                                stack_skip=2,
+                                self_tgid=_self_tgid,
+                            )
+
+                        def _snoopExit(nargs, _i=i):
+                            return BpfMgr.genSnoopExitProg(
                                 perf_map_fd,
                                 max_cpu,
                                 ts_map_fd,
-                                func_idx=i,
+                                func_idx=_i,
                                 KS=KS,
                                 US=US,
+                                ret_slot=nargs,
+                                self_tgid=_self_tgid,
                             )
-                            _exit_fd = BpfMgr.loadProg(
+
+                        """ -q FENTRY: the entry (and with SHOWENTRY the exit) is attached as fentry/fexit when the
+                        function is in BTF. The programs read ARG1..ARG5 from the ctx slots of the arguments the
+                        function has, so a function with less than 5 arguments reads 0 for the rest. """
+                        if not (
+                            BpfMgr.wantFentry()
+                            and BpfMgr.attachFuncPair(
+                                "bpfsnoop",
+                                _attach_target,
+                                entry_gen=_snoopEntry,
+                                exit_gen=_snoopExit if show_entry else None,
+                                tag="sn%d" % i,
+                            )
+                        ):
+                            prog_fd = BpfMgr.loadProg(
                                 BpfMgr.BPF_PROG_TYPE_KPROBE,
-                                _exit_insns,
+                                insns,
                                 b"GPL",
-                                "snoopx_%d" % i,
+                                "snoop_%d" % i,
                             )
-                            if _exit_fd >= 0:
-                                BpfMgr.attachKprobe(
-                                    _exit_fd, _attach_target, retprobe=True
+                            if prog_fd < 0:
+                                raise Exception("loadProg failed")
+                            BpfMgr.attachKprobe(prog_fd, _attach_target)
+                            if show_entry:
+                                _exit_insns = BpfMgr.genSnoopExitProg(
+                                    perf_map_fd,
+                                    max_cpu,
+                                    ts_map_fd,
+                                    func_idx=i,
+                                    KS=KS,
+                                    US=US,
+                                    self_tgid=_self_tgid,
                                 )
+                                _exit_fd = BpfMgr.loadProg(
+                                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                                    _exit_insns,
+                                    b"GPL",
+                                    "snoopx_%d" % i,
+                                )
+                                if _exit_fd >= 0:
+                                    BpfMgr.attachKprobe(
+                                        _exit_fd, _attach_target, retprobe=True
+                                    )
                     elif _snoop_mode == "user":
                         prog_fd = BpfMgr.loadProg(
                             BpfMgr.BPF_PROG_TYPE_KPROBE,
@@ -152941,6 +153529,7 @@ class BpfMgr(object):
                 perf_map_fd,
                 warn_on_fail=True,
                 warn_label="BPF output ",
+                lost_fmt=True,
             )
 
             if not perf_fds:
@@ -153966,6 +154555,7 @@ class BpfMgr(object):
                                     "use -q RINGPAGES:<N> to enlarge it)"
                                     % lost,
                                     True,
+                                    jsonStderr=True,
                                 )
                         except Exception:
                             pass
@@ -154072,6 +154662,7 @@ class BpfMgr(object):
                 SysMgr.clearPrint()
             if drawflame and _merged_stack:
                 BpfMgr._emitFlameSVG(_merged_stack, "bpfsnoop", ".bpfsnoop")
+            BpfMgr._reportPerfLost(perf_fds, "bpfsnoop")
             for fd in perf_fds:
                 try:
                     os.close(fd)
@@ -156485,35 +157076,47 @@ class BpfMgr(object):
             if show_ustack and ustack_map_fd < 0:
                 sys.exit(-1)
 
-            entry_insns = BpfMgr.genPidTsEntryProg(
+            """ -q FENTRY: attach to futex_wait through the BPF trampoline (fentry/fexit) instead of a kprobe. It
+            falls back to the kprobe programs below when the kernel or its BTF does not support it """
+            use_fentry = "FENTRY" in SysMgr.environList
+            fentry_ok = use_fentry and BpfMgr._attachFutexFentry(
                 ts_map_fd,
+                lock_map_fd,
                 kstack_map_fd,
                 ustack_map_fd,
-                uaddr_arg_off=(
-                    BpfMgr._getFutexArgOffset() if show_uaddr else -1
-                ),
-            )
-            exit_insns = BpfMgr.genPidTsExitProg(
-                ts_map_fd, lock_map_fd, carry_extra=show_uaddr
+                show_uaddr,
             )
 
-            entry_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE,
-                entry_insns,
-                b"GPL",
-                "lk_entry",
-            )
-            exit_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE,
-                exit_insns,
-                b"GPL",
-                "lk_exit",
-            )
-            if entry_fd < 0 or exit_fd < 0:
-                sys.exit(-1)
+            if not fentry_ok:
+                entry_insns = BpfMgr.genPidTsEntryProg(
+                    ts_map_fd,
+                    kstack_map_fd,
+                    ustack_map_fd,
+                    uaddr_arg_off=(
+                        BpfMgr._getFutexArgOffset() if show_uaddr else -1
+                    ),
+                )
+                exit_insns = BpfMgr.genPidTsExitProg(
+                    ts_map_fd, lock_map_fd, carry_extra=show_uaddr
+                )
 
-            BpfMgr.attachKprobe(entry_fd, "futex_wait", retprobe=False)
-            BpfMgr.attachKprobe(exit_fd, "futex_wait", retprobe=True)
+                entry_fd = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                    entry_insns,
+                    b"GPL",
+                    "lk_entry",
+                )
+                exit_fd = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                    exit_insns,
+                    b"GPL",
+                    "lk_exit",
+                )
+                if entry_fd < 0 or exit_fd < 0:
+                    sys.exit(-1)
+
+                BpfMgr.attachKprobe(entry_fd, "futex_wait", retprobe=False)
+                BpfMgr.attachKprobe(exit_fd, "futex_wait", retprobe=True)
 
             interval = max(int(SysMgr.intervalEnable or 3), 1)
             total_time = int(SysMgr.repeatInterval or 0)
@@ -156522,8 +157125,15 @@ class BpfMgr(object):
             _dbgObj = BpfMgr._initDbgObj()
 
             SysMgr.printInfo(
-                "bpflocktop: tracking futex lock contention (interval=%ds)"
-                % interval
+                "bpflocktop: tracking futex lock contention (interval=%ds%s)"
+                % (
+                    interval,
+                    (
+                        ", mode=%s" % ("fentry" if fentry_ok else "kprobe")
+                        if use_fentry
+                        else ""
+                    ),
+                )
             )
 
             prev_ns = {}
@@ -156828,27 +157438,87 @@ class BpfMgr(object):
             if show_ustack and ml_u_fd < 0:
                 sys.exit(-1)
 
-            entry_insns = BpfMgr.genMallocEntryProg(
-                ml_ts_fd, ml_k_fd, ml_u_fd, show_ustack
-            )
-            ret_insns = BpfMgr.genMallocRetProg(ml_ts_fd, ml_alloc_fd)
-            kfree_insns = BpfMgr.genKfreeEntryProg(ml_alloc_fd)
+            """ __kmalloc was renamed to __kmalloc_noprof (alloc profiling, 6.10+); the signature (size, flags)
+            is unchanged. Keep the old name first so existing kernels behave exactly as before. """
+            _kmalloc_cands = ("__kmalloc", "__kmalloc_noprof")
 
-            entry_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE, entry_insns, b"GPL", "ml_entry"
-            )
-            ret_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE, ret_insns, b"GPL", "ml_ret"
-            )
-            kfree_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE, kfree_insns, b"GPL", "ml_kfree"
-            )
-            if entry_fd < 0 or ret_fd < 0 or kfree_fd < 0:
-                sys.exit(-1)
+            """ -q FENTRY: each of the kmalloc pair and kfree is tried as fentry/fexit on its own, the first
+            candidate that is in BTF is used. What is not attached that way falls back to kprobe below, so
+            a half-and-half result is fine: both kinds of programs share the same maps. The fentry entry
+            program reads the size from ctx+0 and the fexit one the pointer from ctx+8*nargs. """
+            _km_fentry = False
+            _kf_fentry = False
+            if BpfMgr.wantFentry():
+                # the first candidate that is in BTF, or the first one so that attachFuncPair() tells why not #
+                _km_sym = next(
+                    (
+                        _c
+                        for _c in _kmalloc_cands
+                        if BpfMgr._getBtfFuncInfo(_c)[0] > 0
+                    ),
+                    _kmalloc_cands[0],
+                )
+                _km_fentry = BpfMgr.attachFuncPair(
+                    "bpfkleaktop",
+                    _km_sym,
+                    entry_gen=lambda n: BpfMgr.genMallocEntryProg(
+                        ml_ts_fd,
+                        ml_k_fd,
+                        ml_u_fd,
+                        show_ustack,
+                        trace=True,
+                        stack_skip=2,
+                    ),
+                    exit_gen=lambda n: BpfMgr.genMallocRetProg(
+                        ml_ts_fd, ml_alloc_fd, ret_slot=n
+                    ),
+                    min_nargs=2,  # (size, flags, ...): the later ones differ between kernels #
+                    tag="ml_km",
+                )
+                _kf_fentry = BpfMgr.attachFuncPair(
+                    "bpfkleaktop",
+                    "kfree",
+                    entry_gen=lambda n: BpfMgr.genKfreeEntryProg(
+                        ml_alloc_fd, trace=True
+                    ),
+                    nargs=1,
+                    tag="ml_kf",
+                )
 
-            BpfMgr.attachKprobe(entry_fd, "__kmalloc", retprobe=False)
-            BpfMgr.attachKprobe(ret_fd, "__kmalloc", retprobe=True)
-            BpfMgr.attachKprobe(kfree_fd, "kfree", retprobe=False)
+            if not _km_fentry or not _kf_fentry:
+                entry_insns = BpfMgr.genMallocEntryProg(
+                    ml_ts_fd, ml_k_fd, ml_u_fd, show_ustack
+                )
+                ret_insns = BpfMgr.genMallocRetProg(ml_ts_fd, ml_alloc_fd)
+                kfree_insns = BpfMgr.genKfreeEntryProg(ml_alloc_fd)
+                entry_fd = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                    entry_insns,
+                    b"GPL",
+                    "ml_entry",
+                )
+                ret_fd = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_KPROBE, ret_insns, b"GPL", "ml_ret"
+                )
+                kfree_fd = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                    kfree_insns,
+                    b"GPL",
+                    "ml_kfree",
+                )
+                if entry_fd < 0 or ret_fd < 0 or kfree_fd < 0:
+                    sys.exit(-1)
+
+                if not _km_fentry:
+                    _kmalloc_sym = "__kmalloc"
+                    for _cand_sym in _kmalloc_cands:
+                        if BpfMgr._kallsymExists(_cand_sym):
+                            _kmalloc_sym = _cand_sym
+                            break
+                    BpfMgr.attachKprobe(entry_fd, _kmalloc_sym, retprobe=False)
+                    BpfMgr.attachKprobe(ret_fd, _kmalloc_sym, retprobe=True)
+                if not _kf_fentry:
+                    BpfMgr.attachKprobe(kfree_fd, "kfree", retprobe=False)
 
             interval, total_time = BpfMgr._computeIntervalParams()
             elapsed = 0
@@ -157235,35 +157905,54 @@ class BpfMgr(object):
                 sys.exit(-1)
 
             _filter = BpfMgr.genFilterPrologue()
-            _entry_body = BpfMgr.genPidTsEntryProg(
-                ts_map_fd, kstack_map_fd, ustack_map_fd
-            )
-            if _filter:
-                """genPidTsEntryProg's first insn is "R6 = R1 (ctx)". genFilterPrologue clobbers R1, so save ctx to R6
-                first, then skip the now-redundant first insn of entry_body."""
-                _save_ctx = BpfMgr.buildInsn(0xBF, 6, 1, 0, 0)  # R6 = ctx
-                entry_insns = _save_ctx + _filter + _entry_body[8:]
-            else:
-                entry_insns = _entry_body
+
+            def _genEntry(stack_skip=0):
+                _entry_body = BpfMgr.genPidTsEntryProg(
+                    ts_map_fd,
+                    kstack_map_fd,
+                    ustack_map_fd,
+                    stack_skip=stack_skip,
+                )
+                if _filter:
+                    """genPidTsEntryProg's first insn is "R6 = R1 (ctx)". genFilterPrologue clobbers R1, so save ctx to R6
+                    first, then skip the now-redundant first insn of entry_body.
+                    """
+                    _save_ctx = BpfMgr.buildInsn(0xBF, 6, 1, 0, 0)  # R6 = ctx
+                    return _save_ctx + _filter + _entry_body[8:]
+                return _entry_body
+
             exit_insns = BpfMgr.genPidTsExitProg(ts_map_fd, agg_map_fd)
 
-            entry_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE,
-                entry_insns,
-                b"GPL",
-                "bl_entry",
-            )
-            exit_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE,
-                exit_insns,
-                b"GPL",
-                "bl_exit",
-            )
-            if entry_fd < 0 or exit_fd < 0:
-                sys.exit(-1)
+            # fentry/fexit: the entry program does not read the arguments, only the kernel stack needs
+            # stack_skip=2 to drop the BPF program and trampoline frames #
+            if not (
+                BpfMgr.wantFentry()
+                and BpfMgr.attachFuncPair(
+                    "bpfbinderlat",
+                    "binder_ioctl",
+                    entry_gen=lambda n: _genEntry(2),
+                    exit_gen=lambda n: exit_insns,
+                    nargs=3,
+                    tag="bl",
+                )
+            ):
+                entry_fd = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                    _genEntry(),
+                    b"GPL",
+                    "bl_entry",
+                )
+                exit_fd = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                    exit_insns,
+                    b"GPL",
+                    "bl_exit",
+                )
+                if entry_fd < 0 or exit_fd < 0:
+                    sys.exit(-1)
 
-            BpfMgr.attachKprobe(entry_fd, "binder_ioctl", retprobe=False)
-            BpfMgr.attachKprobe(exit_fd, "binder_ioctl", retprobe=True)
+                BpfMgr.attachKprobe(entry_fd, "binder_ioctl", retprobe=False)
+                BpfMgr.attachKprobe(exit_fd, "binder_ioctl", retprobe=True)
 
             # SHOWINTERFACE: kprobe captures Parcel, tracepoint stores by caller TID
             _lat_iface_tmp_fd = -1
@@ -157281,16 +157970,21 @@ class BpfMgr(object):
                 if _lat_iface_tmp_fd >= 0 and _lat_caller_iface_fd >= 0:
                     _lat_txn_offsets = BpfMgr._getBinderTxnOffsets()
                     _lat_karg = BpfMgr._getBinderKprobeArgOffsets()
-                    # kprobe: binder_transaction() → iface_tmp_map[caller_tid]
-                    _lat_kinsns = BpfMgr.genBinderIfaceKprobeProg(
-                        _lat_iface_tmp_fd, _lat_karg
+                    # fentry (-q FENTRY) or kprobe: binder_transaction() → iface_tmp_map[caller_tid]
+                    _lat_fentry = BpfMgr._attachBinderIfaceFentry(
+                        "bpfbinderlat", _lat_iface_tmp_fd, "bl_txn"
                     )
-                    _lat_kfd = BpfMgr.loadProg(
-                        BpfMgr.BPF_PROG_TYPE_KPROBE,
-                        _lat_kinsns,
-                        b"GPL",
-                        "bl_txnkp",
-                    )
+                    _lat_kfd = -1
+                    if not _lat_fentry:
+                        _lat_kinsns = BpfMgr.genBinderIfaceKprobeProg(
+                            _lat_iface_tmp_fd, _lat_karg
+                        )
+                        _lat_kfd = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_KPROBE,
+                            _lat_kinsns,
+                            b"GPL",
+                            "bl_txnkp",
+                        )
                     # tracepoint: iface_tmp_map[tid] → caller_iface_map[tid] + code@0
                     _lat_prop_insns = BpfMgr.genBinderIfaceLatPropagProg(
                         _lat_iface_tmp_fd,
@@ -157303,10 +157997,11 @@ class BpfMgr(object):
                         b"GPL",
                         "bl_latprop",
                     )
-                    if _lat_kfd >= 0 and _lat_prop_fd >= 0:
-                        BpfMgr.attachKprobe(
-                            _lat_kfd, "binder_transaction", retprobe=False
-                        )
+                    if (_lat_fentry or _lat_kfd >= 0) and _lat_prop_fd >= 0:
+                        if not _lat_fentry:
+                            BpfMgr.attachKprobe(
+                                _lat_kfd, "binder_transaction", retprobe=False
+                            )
                         BpfMgr.attachTracepoint(
                             _lat_prop_fd, "binder", "binder_transaction"
                         )
@@ -157661,6 +158356,27 @@ class BpfMgr(object):
         return {"tr": offs[2], "reply": offs[3]}
 
     @staticmethod
+    def _attachBinderIfaceFentry(cmd, iface_tmp_map_fd, tag):
+        """With -q FENTRY, attach the SHOWINTERFACE program to binder_transaction() as fentry (BPF trampoline).
+
+        Returns True if it is attached, so that the caller skips its kprobe. False (after a warning when -q FENTRY
+        is given) means the caller attaches the kprobe as before. The arguments of a fentry program are the
+        u64 slots of the ctx in order: tr is arg2 (ctx+16) and reply is arg3 (ctx+24). binder_transaction() got
+        an extra argument (extra_buffers_size) in some kernels, so only the arguments the program reads are
+        required (4)."""
+        if not BpfMgr.wantFentry():
+            return False
+        return BpfMgr.attachFuncPair(
+            cmd,
+            "binder_transaction",
+            entry_gen=lambda n: BpfMgr.genBinderIfaceKprobeProg(
+                iface_tmp_map_fd, {"tr": 16, "reply": 24}, trace=True
+            ),
+            min_nargs=4,
+            tag=tag,
+        )
+
+    @staticmethod
     def _getFutexArgOffset():
         """Return the pt_regs byte offset of futex_wait()'s arg0 (uaddr).
 
@@ -157670,8 +158386,12 @@ class BpfMgr(object):
         return BpfMgr._ptRegsArgOffset(0)
 
     @staticmethod
-    def genBinderIfaceKprobeProg(iface_tmp_map_fd, arg_offsets):
+    def genBinderIfaceKprobeProg(iface_tmp_map_fd, arg_offsets, trace=False):
         """BPF kprobe program for binder_transaction().
+
+        trace=True is for a fentry program: arg_offsets are then the offsets in the u64 argument slots of its ctx
+        (tr@16, reply@24) and reply is truncated to 32 bits, as the upper half of a slot is not defined for an
+        int/bool argument (a pt_regs register is read the same way as before in the kprobe).
 
         Reads tr->data.ptr.buffer (userspace Parcel pointer at tr+48),
         probe_read_user 272 bytes of Parcel data, validates the UTF-16
@@ -157719,6 +158439,8 @@ class BpfMgr(object):
         insns += bi(
             0x79, R8, R6, reply_off, 0
         )  # R8 = reply (0=REQ/ONEWAY, 1=REPLY)
+        if trace:
+            insns += bi(0xBC, R8, R8, 0, 0)  # R8 = (u32)R8
         insns += bi(0x15, R8, 0, 2, 0)  # JEQ R8,0 → if REQ: skip return
         insns += bi(0xB7, R0, 0, 0, 0)
         insns += bi(0x95, 0, 0, 0, 0)  # return (REPLY path)
@@ -159137,35 +159859,48 @@ class BpfMgr(object):
                     if tc_ts_fd < 0 or tc_perf_fd < 0:
                         sys.exit(-1)
 
-                    # BPF programs #
+                    # BPF programs: the generators do not read the ctx, so fentry/fexit uses them as they are #
                     entry_insns = BpfMgr.genTcpConnEntryProg(tc_ts_fd)
                     exit_insns = BpfMgr.genTcpConnExitProg(
                         tc_ts_fd, tc_perf_fd
                     )
-                    entry_fd = BpfMgr.loadProg(
-                        BpfMgr.BPF_PROG_TYPE_KPROBE,
-                        entry_insns,
-                        b"GPL",
-                        "tc_entry",
-                    )
-                    exit_fd = BpfMgr.loadProg(
-                        BpfMgr.BPF_PROG_TYPE_KPROBE,
-                        exit_insns,
-                        b"GPL",
-                        "tc_exit",
-                    )
-                    if entry_fd < 0 or exit_fd < 0:
-                        sys.exit(-1)
-                    BpfMgr.attachKprobe(
-                        entry_fd, "tcp_v4_connect", retprobe=False
-                    )
-                    BpfMgr.attachKprobe(
-                        exit_fd, "tcp_v4_connect", retprobe=True
-                    )
+                    if not (
+                        BpfMgr.wantFentry()
+                        and BpfMgr.attachFuncPair(
+                            "bpftcplat",
+                            "tcp_v4_connect",
+                            entry_gen=lambda n: entry_insns,
+                            exit_gen=lambda n: exit_insns,
+                            tag="tc",
+                        )
+                    ):
+                        entry_fd = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_KPROBE,
+                            entry_insns,
+                            b"GPL",
+                            "tc_entry",
+                        )
+                        exit_fd = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_KPROBE,
+                            exit_insns,
+                            b"GPL",
+                            "tc_exit",
+                        )
+                        if entry_fd < 0 or exit_fd < 0:
+                            sys.exit(-1)
+                        BpfMgr.attachKprobe(
+                            entry_fd, "tcp_v4_connect", retprobe=False
+                        )
+                        BpfMgr.attachKprobe(
+                            exit_fd, "tcp_v4_connect", retprobe=True
+                        )
 
                     # Setup perf ring buffers #
                     perf_fds, mmap_bufs = BpfMgr._setupPerfRingBuffers(
-                        cpu_list, tc_perf_fd, warn_on_fail=False
+                        cpu_list,
+                        tc_perf_fd,
+                        warn_on_fail=False,
+                        lost_fmt=True,
                     )
 
                     if not perf_fds:
@@ -159256,6 +159991,9 @@ class BpfMgr(object):
                         for buf_info in mmap_bufs:
                             drain_tc(*buf_info)
                 finally:
+                    BpfMgr._reportPerfLost(
+                        perf_fds, "bpftcplat", records_warned=False
+                    )
                     for fd in perf_fds:
                         try:
                             os.close(fd)
@@ -159437,7 +160175,10 @@ class BpfMgr(object):
 
                 # Setup perf ring buffers #
                 perf_fds, mmap_bufs = BpfMgr._setupPerfRingBuffers(
-                    cpu_list, perf_map_fd, warn_on_fail=False
+                    cpu_list,
+                    perf_map_fd,
+                    warn_on_fail=False,
+                    lost_fmt=True,
                 )
 
                 if not perf_fds:
@@ -159790,6 +160531,9 @@ class BpfMgr(object):
         except:
             SysMgr.printErr("bpftcpretrans failed", reason=True)
         finally:
+            BpfMgr._reportPerfLost(
+                perf_fds, "bpftcpretrans", records_warned=False
+            )
             for fd in perf_fds:
                 try:
                     os.close(fd)
@@ -159849,6 +160593,36 @@ class BpfMgr(object):
             return result
         except Exception:
             return []
+
+    @staticmethod
+    def _getForkPidOffsets():
+        """Return (parent_pid, child_pid) offsets of the sched_process_fork tracepoint context.
+
+        The fields are read from the tracepoint format file. The defaults (24, 44) are the layout with the inline
+        comm[16] fields and are kept when the format file is unavailable or does not name both fields as 4-byte
+        integers. Newer kernels store the names as __data_loc, which moves the fields to (12, 20).
+        """
+        parent_off, child_off = 24, 44
+        try:
+            found = {}
+            for fname, off, size in BpfMgr._getSyscallEntryOffsets(
+                "sched", "sched_process_fork"
+            ):
+                if fname in ("parent_pid", "child_pid"):
+                    found[fname] = (off, size)
+            for fname in ("parent_pid", "child_pid"):
+                if fname not in found:
+                    return parent_off, child_off
+                off, size = found[fname]
+                if size != 4 or off % 4:
+                    return parent_off, child_off
+            parent_off = found["parent_pid"][0]
+            child_off = found["child_pid"][0]
+        except SystemExit:
+            sys.exit(0)
+        except Exception:
+            return 24, 44
+        return parent_off, child_off
 
     @staticmethod
     def genBinderSnoopProg(
@@ -160943,28 +161717,40 @@ class BpfMgr(object):
                 )
                 if _iface_tmp_map_fd >= 0 and _server_iface_map_fd >= 0:
                     _karg_offsets = BpfMgr._getBinderKprobeArgOffsets()
-                    _kprobe_insns = BpfMgr.genBinderIfaceKprobeProg(
-                        _iface_tmp_map_fd, _karg_offsets
-                    )
-                    _kprobe_fd = BpfMgr.loadProg(
-                        BpfMgr.BPF_PROG_TYPE_KPROBE,
-                        _kprobe_insns,
-                        b"GPL",
-                        "bs_kp",
-                    )
-                    if _kprobe_fd >= 0:
-                        try:
-                            BpfMgr.attachKprobe(
-                                _kprobe_fd,
-                                "binder_transaction",
-                                retprobe=False,
-                            )
-                        except Exception:
-                            pass
+                    _iface_how = "kprobe"
+                    if BpfMgr._attachBinderIfaceFentry(
+                        "bpfbindersnoop", _iface_tmp_map_fd, "bs_txn"
+                    ):
                         _show_interface_bpf = True
+                        _iface_how = "fentry"
+                    else:
+                        _kprobe_insns = BpfMgr.genBinderIfaceKprobeProg(
+                            _iface_tmp_map_fd, _karg_offsets
+                        )
+                        _kprobe_fd = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_KPROBE,
+                            _kprobe_insns,
+                            b"GPL",
+                            "bs_kp",
+                        )
+                        if _kprobe_fd >= 0:
+                            """Only a kprobe that is really attached turns the interface lookup on: with a failed
+                            attach nothing fills iface_tmp_map, and the lookup would show an empty interface for
+                            every transaction while the message below claims the kprobe is attached.
+                            """
+                            try:
+                                BpfMgr.attachKprobe(
+                                    _kprobe_fd,
+                                    "binder_transaction",
+                                    retprobe=False,
+                                )
+                                _show_interface_bpf = True
+                            except Exception:
+                                pass
+                    if _show_interface_bpf:
                         SysMgr.printInfo(
-                            "[SHOWINTERFACE] kprobe attached to binder_transaction "
-                            "(tid-keyed, Parcel 3-header format)"
+                            "[SHOWINTERFACE] %s attached to binder_transaction "
+                            "(tid-keyed, Parcel 3-header format)" % _iface_how
                         )
                 if not _show_interface_bpf:
                     SysMgr.printInfo(
@@ -160996,7 +161782,10 @@ class BpfMgr(object):
 
             # Set up per-CPU perf ring buffers (same pattern as doBpfsnoopCmd) #
             perf_fds, mmap_bufs = BpfMgr._setupPerfRingBuffers(
-                cpu_list, perf_map_fd, warn_on_fail=True
+                cpu_list,
+                perf_map_fd,
+                warn_on_fail=True,
+                lost_fmt=True,
             )
 
             if not perf_fds:
@@ -161228,6 +162017,9 @@ class BpfMgr(object):
         except:
             SysMgr.printErr("bpfbindersnoop failed", reason=True)
         finally:
+            BpfMgr._reportPerfLost(
+                perf_fds, "bpfbindersnoop", records_warned=False
+            )
             for fd in perf_fds:
                 try:
                     os.close(fd)
@@ -161304,15 +162096,20 @@ class BpfMgr(object):
                 if _pool_iface_tmp_fd >= 0 and _pool_server_iface_fd >= 0:
                     # kprobe: binder_transaction() → iface_tmp_map[caller_tgid]
                     _pool_karg = BpfMgr._getBinderKprobeArgOffsets()
-                    _pool_kinsns = BpfMgr.genBinderIfaceKprobeProg(
-                        _pool_iface_tmp_fd, _pool_karg
+                    _pool_fentry = BpfMgr._attachBinderIfaceFentry(
+                        "bpfbinderpool", _pool_iface_tmp_fd, "bp_txn"
                     )
-                    _pool_kfd = BpfMgr.loadProg(
-                        BpfMgr.BPF_PROG_TYPE_KPROBE,
-                        _pool_kinsns,
-                        b"GPL",
-                        "bp_kp",
-                    )
+                    _pool_kfd = -1
+                    if not _pool_fentry:
+                        _pool_kinsns = BpfMgr.genBinderIfaceKprobeProg(
+                            _pool_iface_tmp_fd, _pool_karg
+                        )
+                        _pool_kfd = BpfMgr.loadProg(
+                            BpfMgr.BPF_PROG_TYPE_KPROBE,
+                            _pool_kinsns,
+                            b"GPL",
+                            "bp_kp",
+                        )
                     # tracepoint: iface_tmp_map[tgid] → server_iface_map[to_proc]
                     _pool_prop_insns = BpfMgr.genBinderIfacePropagProg(
                         _pool_iface_tmp_fd, _pool_server_iface_fd, offsets
@@ -161323,10 +162120,11 @@ class BpfMgr(object):
                         b"GPL",
                         "bp_prop",
                     )
-                    if _pool_kfd >= 0 and _pool_prop_fd >= 0:
-                        BpfMgr.attachKprobe(
-                            _pool_kfd, "binder_transaction", retprobe=False
-                        )
+                    if (_pool_fentry or _pool_kfd >= 0) and _pool_prop_fd >= 0:
+                        if not _pool_fentry:
+                            BpfMgr.attachKprobe(
+                                _pool_kfd, "binder_transaction", retprobe=False
+                            )
                         BpfMgr.attachTracepoint(
                             _pool_prop_fd, "binder", "binder_transaction"
                         )
@@ -163196,12 +163994,13 @@ class BpfMgr(object):
             BpfMgr.detachAll()
 
     @staticmethod
-    def genSockInitDataProg(sock_pid_map_fd):
+    def genSockInitDataProg(sock_pid_map_fd, trace=False):
         """kprobe entry on sock_init_data: record sock* → creator pid_tgid.
 
         sock_init_data(struct socket *sock, struct sock *sk)
         2nd arg (sk ptr): RSI at pt_regs+104 (x86_64) or x1 at pt_regs+8 (aarch64)
                           or a1 at pt_regs+88 (riscv64).
+        trace=True is for a fentry program (ctx is the u64 argument slots): the sk is loaded from ctx+8.
 
         Stack: fp-8 = sk_ptr temp (u64); fp-16 = pid_tgid (map val, u64)
 
@@ -163215,17 +164014,21 @@ class BpfMgr(object):
 
         insns = b""
         insns += bi(0xBF, R9, R1, 0, 0)  # R9 = ctx (pt_regs*)
-        insns += bi(0x7A, R10, 0, -8, 0)  # *(fp-8) = 0  (init sk_ptr buf)
+        if trace:
+            insns += bi(0x79, R7, R9, 8, 0)  # R7 = sk_ptr = ctx[1]
+            insns += bi(0x7B, R10, R7, -8, 0)  # fp-8 = sk_ptr (the map key)
+        else:
+            insns += bi(0x7A, R10, 0, -8, 0)  # *(fp-8) = 0  (init sk_ptr buf)
 
-        # probe_read_kernel(&fp-8, 8, ctx+si_off) → sk ptr (2nd arg)
-        insns += bi(0xBF, R1, R10, 0, 0)
-        insns += bi(0x07, R1, 0, 0, -8)  # R1 = fp-8 (dest)
-        insns += bi(0xB7, R2, 0, 0, 8)  # R2 = 8 bytes
-        insns += bi(0xBF, R3, R9, 0, 0)
-        insns += bi(0x07, R3, 0, 0, si_off)  # R3 = ctx + si_off
-        insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
+            # probe_read_kernel(&fp-8, 8, ctx+si_off) → sk ptr (2nd arg)
+            insns += bi(0xBF, R1, R10, 0, 0)
+            insns += bi(0x07, R1, 0, 0, -8)  # R1 = fp-8 (dest)
+            insns += bi(0xB7, R2, 0, 0, 8)  # R2 = 8 bytes
+            insns += bi(0xBF, R3, R9, 0, 0)
+            insns += bi(0x07, R3, 0, 0, si_off)  # R3 = ctx + si_off
+            insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
 
-        insns += bi(0x79, R7, R10, -8, 0)  # R7 = sk_ptr
+            insns += bi(0x79, R7, R10, -8, 0)  # R7 = sk_ptr
 
         # JEQ R7==0 → EXIT (skip 11 insns)
         insns += bi(0x15, R7, 0, 11, 0)
@@ -163248,11 +164051,12 @@ class BpfMgr(object):
         return insns
 
     @staticmethod
-    def genSkFreeProg(sock_pid_map_fd):
+    def genSkFreeProg(sock_pid_map_fd, trace=False):
         """kprobe entry on sk_free: remove sock* from sock_pid_map (cleanup).
 
         sk_free(struct sock *sk) — 1st arg: RDI at pt_regs+112 (x86_64) or x0 at +0 (aarch64)
                                    or a0 at pt_regs+80 (riscv64).
+        trace=True is for a fentry program (ctx is the u64 argument slots): the sk is loaded from ctx+0.
         Stack: fp-8 = sk_ptr temp (u64)
 
         JEQ R7==0 skips 5 insns (LM(2)+R2+R2-8+call_delete).
@@ -163265,17 +164069,21 @@ class BpfMgr(object):
 
         insns = b""
         insns += bi(0xBF, R9, R1, 0, 0)  # R9 = ctx (pt_regs*)
-        insns += bi(0x7A, R10, 0, -8, 0)  # *(fp-8) = 0  (init sk_ptr buf)
+        if trace:
+            insns += bi(0x79, R7, R9, 0, 0)  # R7 = sk_ptr = ctx[0]
+            insns += bi(0x7B, R10, R7, -8, 0)  # fp-8 = sk_ptr (the map key)
+        else:
+            insns += bi(0x7A, R10, 0, -8, 0)  # *(fp-8) = 0  (init sk_ptr buf)
 
-        # probe_read_kernel(&fp-8, 8, ctx+di_off) → sk ptr (1st arg)
-        insns += bi(0xBF, R1, R10, 0, 0)
-        insns += bi(0x07, R1, 0, 0, -8)
-        insns += bi(0xB7, R2, 0, 0, 8)
-        insns += bi(0xBF, R3, R9, 0, 0)
-        insns += bi(0x07, R3, 0, 0, di_off)
-        insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
+            # probe_read_kernel(&fp-8, 8, ctx+di_off) → sk ptr (1st arg)
+            insns += bi(0xBF, R1, R10, 0, 0)
+            insns += bi(0x07, R1, 0, 0, -8)
+            insns += bi(0xB7, R2, 0, 0, 8)
+            insns += bi(0xBF, R3, R9, 0, 0)
+            insns += bi(0x07, R3, 0, 0, di_off)
+            insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
 
-        insns += bi(0x79, R7, R10, -8, 0)  # R7 = sk_ptr
+            insns += bi(0x79, R7, R10, -8, 0)  # R7 = sk_ptr
 
         # JEQ R7==0 → EXIT (skip 5 insns)
         insns += bi(0x15, R7, 0, 5, 0)
@@ -163481,36 +164289,60 @@ class BpfMgr(object):
             if sock_pid_map_fd < 0:
                 sys.exit(-1)
 
-            # Kprobe sock_init_data: record socket creator's pid_tgid at socket birth
-            _sock_init_insns = BpfMgr.genSockInitDataProg(sock_pid_map_fd)
-            _sock_init_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE,
-                _sock_init_insns,
-                b"GPL",
-                "drp_sinit",
-            )
-            if _sock_init_fd >= 0:
-                try:
-                    BpfMgr.attachKprobe(_sock_init_fd, "sock_init_data")
-                except Exception:
-                    SysMgr.printInfo(
-                        "bpfdroptop: sock_init_data kprobe unavailable;"
-                        " pid attribution falls back to current task"
-                    )
+            # sock_init_data: record socket creator's pid_tgid at socket birth (fentry with -q FENTRY, else kprobe)
+            if not (
+                BpfMgr.wantFentry()
+                and BpfMgr.attachFuncPair(
+                    "bpfdroptop",
+                    "sock_init_data",
+                    entry_gen=lambda n: BpfMgr.genSockInitDataProg(
+                        sock_pid_map_fd, trace=True
+                    ),
+                    nargs=2,
+                    tag="drp_si",
+                )
+            ):
+                _sock_init_insns = BpfMgr.genSockInitDataProg(sock_pid_map_fd)
+                _sock_init_fd = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                    _sock_init_insns,
+                    b"GPL",
+                    "drp_sinit",
+                )
+                if _sock_init_fd >= 0:
+                    try:
+                        BpfMgr.attachKprobe(_sock_init_fd, "sock_init_data")
+                    except Exception:
+                        SysMgr.printInfo(
+                            "bpfdroptop: sock_init_data kprobe unavailable;"
+                            " pid attribution falls back to current task"
+                        )
 
-            # Kprobe sk_free: remove stale sock entries when socket is destroyed
-            _sk_free_insns = BpfMgr.genSkFreeProg(sock_pid_map_fd)
-            _sk_free_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE,
-                _sk_free_insns,
-                b"GPL",
-                "drp_skfree",
-            )
-            if _sk_free_fd >= 0:
-                try:
-                    BpfMgr.attachKprobe(_sk_free_fd, "sk_free")
-                except Exception:
-                    pass  # cleanup kprobe is optional
+            # sk_free: remove stale sock entries when socket is destroyed (optional)
+            if not (
+                BpfMgr.wantFentry()
+                and BpfMgr.attachFuncPair(
+                    "bpfdroptop",
+                    "sk_free",
+                    entry_gen=lambda n: BpfMgr.genSkFreeProg(
+                        sock_pid_map_fd, trace=True
+                    ),
+                    nargs=1,
+                    tag="drp_sf",
+                )
+            ):
+                _sk_free_insns = BpfMgr.genSkFreeProg(sock_pid_map_fd)
+                _sk_free_fd = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                    _sk_free_insns,
+                    b"GPL",
+                    "drp_skfree",
+                )
+                if _sk_free_fd >= 0:
+                    try:
+                        BpfMgr.attachKprobe(_sk_free_fd, "sk_free")
+                    except Exception:
+                        pass  # cleanup kprobe is optional
 
             # Main tracepoint: kfree_skb → reads skb->sk to attribute drops to socket owner
             insns = BpfMgr.genDropTopProg(
@@ -164312,65 +165144,27 @@ class BpfMgr(object):
         Each btf_type: name_off(u32) + info(u32) [+ optional extra data]
         BTF_KIND_FUNC = 12 (no extra data after the 8-byte header)
         """
-        _BTF_KIND_EXTRA = BpfMgr._BTF_KIND_EXTRA
-        try:
-            data = SysMgr.readFile(btf_path, byte=True)
-            if not data or len(data) < 24:
-                return -1
-            (
-                magic,
-                version,
-                flags,
-                hdr_len,
-                type_off,
-                type_len,
-                str_off,
-                str_len,
-            ) = struct.unpack_from("<HBBIIIIi", data, 0)[:8]
-            if magic != 0xEB9F:
-                return -1
-            type_start = hdr_len + type_off
-            str_start = hdr_len + str_off
-            str_section = data[str_start : str_start + str_len]
-
-            fname_bytes = func_name.encode() + b"\x00"
-            pos = type_start
-            type_id = 0
-            """ struct btf_type is 12 bytes: name_off(4) + info(4) + size/type union(4) -- the union member is unused
-            here but must still be skipped, or every type after the first desyncs """
-            while pos + 12 <= type_start + type_len:
-                name_off, info = struct.unpack_from("<II", data, pos)
-                kind = (info >> 24) & 0x1F
-                vlen = info & 0xFFFF
-                type_id += 1
-                extra = _BTF_KIND_EXTRA.get(kind, lambda v: 0)(vlen)
-                if kind == 12:  # BTF_KIND_FUNC
-                    # Check name match #
-                    n_start = str_start + name_off
-                    n_end = data.find(b"\x00", n_start)
-                    if n_end >= n_start:
-                        if data[n_start : n_end + 1] == fname_bytes:
-                            return type_id
-                pos += 12 + extra
-        except Exception:
-            pass
-        return -1
+        idx = BpfMgr._getBtfIndex(btf_path)
+        ent = idx["funcs"].get(func_name) if idx else None
+        return ent[0] if ent else -1
 
     @staticmethod
     def attachLsm(prog_fd, btf_id):
         """Attach a BPF LSM program via BPF_LINK_CREATE, return link_fd or -1."""
         try:
-            attr = bytearray(48)
+            attr = (
+                c_uint8 * 48
+            )()  # ctypes array, a bytearray is not accepted by libc.syscall
             struct.pack_into("<I", attr, 0, prog_fd)  # prog_fd
             struct.pack_into("<I", attr, 4, 0)  # target_fd (0 for LSM)
             struct.pack_into(
                 "<I", attr, 8, BpfMgr.BPF_LSM_MAC
             )  # attach_type=27
             struct.pack_into("<I", attr, 12, 0)  # flags
-            struct.pack_into("<I", attr, 16, btf_id)  # btf_id of hook
-            link_fd = BpfMgr.bpfSyscall(
-                28, bytearray(attr)
-            )  # BPF_LINK_CREATE=28
+            """ target_btf_id must stay 0 without target_fd (EINVAL otherwise), the attach target of an LSM program
+            is fixed by attach_btf_id given at load time """
+            struct.pack_into("<I", attr, 16, 0)  # target_btf_id
+            link_fd = BpfMgr.bpfSyscall(28, attr)  # BPF_LINK_CREATE=28
             if link_fd < 0:
                 SysMgr.printErr(
                     "BPF_LINK_CREATE failed (btf_id=%d, errno check: "
@@ -164385,6 +165179,477 @@ class BpfMgr(object):
         except:
             SysMgr.printErr("attachLsm failed", reason=True)
             return -1
+
+    # parsed BTF index by path, see _getBtfIndex() #
+    _btfIndexCache = {}
+
+    @staticmethod
+    def _getBtfIndex(btf_path="/sys/kernel/btf/vmlinux"):
+        """Return {"funcs": {name: (type_id, nargs)}, "dups": set(names)} of the BTF_KIND_FUNC entries, or None
+
+        One pass over the BTF type section (the blob is several MB), cached per path, so every lookup after the
+        first one is a dict access. type_id is 1-indexed, the attach_btf_id of fentry/fexit programs. nargs is
+        the vlen of the BTF_KIND_FUNC_PROTO the FUNC refers to. The first FUNC of a name is the one indexed and
+        a name seen more than once (e.g. a static function defined in several files) is put in "dups", since
+        which one an attach would hit is not decided by the name.
+        A failure (no BTF, bad magic, parse error) returns None and is not cached.
+        """
+        idx = BpfMgr._btfIndexCache.get(btf_path)
+        if idx is not None:
+            return idx
+
+        try:
+            data = SysMgr.readFile(btf_path, byte=True, strip=False)
+            if not data or len(data) < 24:
+                return None
+
+            (
+                magic,
+                version,
+                flags,
+                hdr_len,
+                type_off,
+                type_len,
+                str_off,
+                str_len,
+            ) = struct.unpack_from("<HBBIIIII", data, 0)
+            if magic != 0xEB9F:
+                return None
+
+            type_start = hdr_len + type_off
+            type_end = type_start + type_len
+            str_start = hdr_len + str_off
+            kindExtra = BpfMgr._BTF_KIND_EXTRA
+            unpack = struct.unpack_from
+            find = data.find
+
+            """ struct btf_type is 12 bytes: name_off(4) + info(4) + size/type union(4). The union member is
+            the FUNC_PROTO id of a FUNC and must be skipped for every other kind, or all types after desync """
+            protos = {}  # type_id -> vlen of the FUNC_PROTOs #
+            funcs = {}  # name -> [type_id, proto type_id] #
+            dups = set()
+            pos = type_start
+            type_id = 0
+            while pos + 12 <= type_end:
+                name_off, info, size_type = unpack("<III", data, pos)
+                kind = (info >> 24) & 0x1F
+                vlen = info & 0xFFFF
+                type_id += 1
+                if kind == 13:  # BTF_KIND_FUNC_PROTO
+                    protos[type_id] = vlen
+                elif kind == 12 and name_off < str_len:  # BTF_KIND_FUNC
+                    n_start = str_start + name_off
+                    n_end = find(b"\x00", n_start)
+                    if n_end >= n_start:
+                        name = data[n_start:n_end].decode("utf-8", "replace")
+                        if name in funcs:
+                            dups.add(name)
+                        else:
+                            funcs[name] = [type_id, size_type]
+                extra = kindExtra.get(kind)
+                pos += 12 + (extra(vlen) if extra else 0)
+
+            # a FUNC_PROTO may come after its FUNC, so resolve nargs only now #
+            res = {}
+            for name, (fid, proto) in funcs.items():
+                res[name] = (fid, protos.get(proto, -1))
+            idx = {"funcs": res, "dups": dups}
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return None
+
+        BpfMgr._btfIndexCache[btf_path] = idx
+        return idx
+
+    # resolved struct member offsets by (path, (struct, member)), see _getBtfMemberOffsets() #
+    _btfMemberCache = {}
+
+    @staticmethod
+    def _getBtfMemberOffsets(wanted, btf_path="/sys/kernel/btf/vmlinux"):
+        """Return {(struct, member): byte offset} of the members in wanted [(struct, member), ...]
+
+        One pass over the BTF type section for all the members that are not cached yet. A member that is
+        not found, is a bitfield, is not byte aligned or is found with different offsets in several structs
+        of the same name is reported as -1. Members of anonymous struct/union members are found too and
+        their offsets include the offset of the anonymous member. If the BTF cannot be read or parsed,
+        every member is -1 and nothing is cached.
+        """
+        res = {}
+        cache = BpfMgr._btfMemberCache
+        need = []
+        for key in wanted:
+            val = cache.get((btf_path, key))
+            if val is None:
+                need.append(key)
+            else:
+                res[key] = val
+        if not need:
+            return res
+
+        try:
+            data = SysMgr.readFile(btf_path, byte=True, strip=False)
+            if not data or len(data) < 24:
+                raise ValueError("no BTF")
+
+            (
+                magic,
+                version,
+                flags,
+                hdr_len,
+                type_off,
+                type_len,
+                str_off,
+                str_len,
+            ) = struct.unpack_from("<HBBIIIII", data, 0)
+            if magic != 0xEB9F:
+                raise ValueError("bad BTF magic")
+
+            type_end = hdr_len + type_off + type_len
+            str_start = hdr_len + str_off
+            kindExtra = BpfMgr._BTF_KIND_EXTRA
+            unpack = struct.unpack_from
+            find = data.find
+            wantNames = {}
+            for sname, mname in need:
+                wantNames[sname.encode("utf-8")] = True
+
+            """ every STRUCT/UNION is kept by type_id to follow the anonymous members, the ones named in wanted
+            are kept by name, too """
+            structs = {}  # type_id -> (pos, vlen, kind_flag) #
+            byName = {}  # struct name -> [type_id] #
+            pos = hdr_len + type_off
+            type_id = 0
+            while pos + 12 <= type_end:
+                name_off, info, size_type = unpack("<III", data, pos)
+                kind = (info >> 24) & 0x1F
+                vlen = info & 0xFFFF
+                type_id += 1
+                if kind == 4 or kind == 5:  # STRUCT, UNION
+                    structs[type_id] = (pos, vlen, info >> 31)
+                    if name_off and name_off < str_len:
+                        n_start = str_start + name_off
+                        n_end = find(b"\x00", n_start)
+                        if (
+                            n_end > n_start
+                            and data[n_start:n_end] in wantNames
+                        ):
+                            byName.setdefault(data[n_start:n_end], []).append(
+                                type_id
+                            )
+                extra = kindExtra.get(kind)
+                pos += 12 + (extra(vlen) if extra else 0)
+
+            def _findMember(tid, member, base, depth):
+                spos, svlen, kflag = structs[tid]
+                for j in range(svlen):
+                    m_name, m_type, m_off = unpack(
+                        "<III", data, spos + 12 + 12 * j
+                    )
+                    if kflag:
+                        bsize = m_off >> 24
+                        bits = m_off & 0xFFFFFF
+                    else:
+                        bsize = 0
+                        bits = m_off
+                    if m_name:
+                        if m_name >= str_len:
+                            continue
+                        n_start = str_start + m_name
+                        n_end = find(b"\x00", n_start)
+                        if data[n_start:n_end] != member:
+                            continue
+                        if bsize or bits % 8:
+                            return None
+                        return base + bits // 8
+                    elif m_type in structs and depth < 4:
+                        if bsize or bits % 8:
+                            continue
+                        ret = _findMember(
+                            m_type, member, base + bits // 8, depth + 1
+                        )
+                        if ret is not None:
+                            return ret
+                return None
+
+            for sname, mname in need:
+                offs = set()
+                for tid in byName.get(sname.encode("utf-8"), []):
+                    ret = _findMember(tid, mname.encode("utf-8"), 0, 0)
+                    if ret is not None:
+                        offs.add(ret)
+                val = offs.pop() if len(offs) == 1 else -1
+                cache[(btf_path, (sname, mname))] = val
+                res[(sname, mname)] = val
+        except SystemExit:
+            sys.exit(0)
+        except:
+            for key in need:
+                res[key] = -1
+
+        return res
+
+    @staticmethod
+    def _getLsmOpenOffsets(btf_path="/sys/kernel/btf/vmlinux"):
+        """Return (dentry_off, name_off) of struct file / struct dentry for genLsmOpenProg()
+
+        dentry_off = offsetof(struct file, f_path) + offsetof(struct path, dentry)
+        name_off = offsetof(struct dentry, d_name) + offsetof(struct qstr, name)
+        Each one falls back to the former constant (24, 40) when a member is not resolved from BTF.
+        """
+        dentry_off, name_off = 24, 40
+        try:
+            res = BpfMgr._getBtfMemberOffsets(
+                [
+                    ("file", "f_path"),
+                    ("path", "dentry"),
+                    ("dentry", "d_name"),
+                    ("qstr", "name"),
+                ],
+                btf_path,
+            )
+            a, b = res[("file", "f_path")], res[("path", "dentry")]
+            if a >= 0 and b >= 0 and a + b < 4096:
+                dentry_off = a + b
+            a, b = res[("dentry", "d_name")], res[("qstr", "name")]
+            if a >= 0 and b >= 0 and a + b < 4096:
+                name_off = a + b
+        except SystemExit:
+            sys.exit(0)
+        except:
+            return 24, 40
+        return dentry_off, name_off
+
+    @staticmethod
+    def _getBtfFuncInfo(func_name, btf_path="/sys/kernel/btf/vmlinux"):
+        """Return (type_id, nargs) of the BTF_KIND_FUNC named func_name, or (-1, -1) if it is not found
+
+        A name that is defined more than once in the BTF is reported as not found: the attach target is
+        ambiguous, so a caller that has a kprobe fallback should use it instead.
+        """
+        idx = BpfMgr._getBtfIndex(btf_path)
+        if not idx or func_name in idx["dups"]:
+            return (-1, -1)
+        return idx["funcs"].get(func_name, (-1, -1))
+
+    @staticmethod
+    def attachTrace(prog_fd, attach_type, quiet=False):
+        """Attach a BPF_PROG_TYPE_TRACING program (fentry/fexit) via BPF_LINK_CREATE, return link_fd or -1.
+
+        The program must have been loaded with expected_attach_type=attach_type (BPF_TRACE_FENTRY/BPF_TRACE_FEXIT)
+        and attach_btf_id of the target function, so target_fd and target_btf_id are left 0.
+        Closing the link fd (BpfMgr.detachAll()) detaches the program.
+        quiet=True keeps the failure out of the output, the reason is left in BpfMgr._lastLoadErr.
+        """
+        try:
+            attr = (c_uint8 * 48)()
+            struct.pack_into("<I", attr, 0, prog_fd)  # prog_fd
+            struct.pack_into("<I", attr, 4, 0)  # target_fd
+            struct.pack_into("<I", attr, 8, attach_type)  # attach_type
+            struct.pack_into("<I", attr, 12, 0)  # flags
+            struct.pack_into("<I", attr, 16, 0)  # target_btf_id
+            link_fd = BpfMgr.bpfSyscall(28, attr)  # BPF_LINK_CREATE = 28
+            if link_fd < 0:
+                err = SysMgr.getLibcErrno()
+                BpfMgr._lastAttachErrno = err
+                BpfMgr._lastLoadErr = (
+                    "failed to attach the BPF trampoline program (attach_type=%d, errno %s%s)"
+                    % (
+                        attach_type,
+                        err,
+                        ": %s" % os.strerror(err) if err else "",
+                    )
+                )
+                if not quiet:
+                    SysMgr.printWarn(BpfMgr._lastLoadErr, True)
+                return -1
+            BpfMgr._openFds.append(link_fd)
+            return link_fd
+        except SystemExit:
+            sys.exit(0)
+        except:
+            SysMgr.printErr("attachTrace failed", reason=True)
+            return -1
+
+    @staticmethod
+    def _closeProgFds(fds):
+        """Close the program/link fds of a failed setup and forget them, so that detachAll() and the
+        BPFSTATS report never touch a closed (possibly reused) fd number"""
+        for fd in fds:
+            try:
+                os.close(fd)
+            except:
+                pass
+        BpfMgr._openFds = [x for x in BpfMgr._openFds if x not in fds]
+        BpfMgr._loadedProgs = [
+            x for x in BpfMgr._loadedProgs if x[1] not in fds
+        ]
+
+    @staticmethod
+    def wantFentry():
+        """Return True if '-q FENTRY' is given, i.e. the commands should try fentry/fexit instead of kprobe"""
+        return "FENTRY" in SysMgr.environList
+
+    @staticmethod
+    def attachFuncPair(
+        cmd,
+        func_name,
+        entry_gen=None,
+        exit_gen=None,
+        nargs=None,
+        tag="fx",
+        min_nargs=None,
+    ):
+        """Attach programs to func_name as fentry and/or fexit (BPF trampoline), all or nothing.
+
+        entry_gen(nargs) / exit_gen(nargs) return the instructions of the fentry / fexit program, nargs being
+        the argument count in the BTF prototype, so that a generator can place the return value of a fexit
+        program, which is the u64 slot right after the arguments (ctx + 8 * nargs). None skips that side.
+        nargs, if given, must be equal to the prototype of func_name, otherwise the prototype is not the
+        one the generators were written for (e.g. a changed kernel signature) and the attach is refused.
+        min_nargs is the loose form of it, for a function whose later arguments differ between kernels while
+        the ones the generators read stay put: only a prototype with fewer arguments is refused.
+        tag is the prefix of the program names. Returns True if everything requested is attached.
+
+        Otherwise everything opened here is closed again, a warning with the reason is printed and False is
+        returned, so that the caller falls back to the kprobe/kretprobe programs. Nothing is tried again once
+        the kernel reported that it has no BPF trampoline support, as every other function would fail the same way.
+        The fexit program is attached first: if the fentry attach fails, no stale entry is left in the maps.
+        """
+        fds = []
+        why = ""
+        errBak = SysMgr.errorOccurred
+        wide = False  # the reason is about the whole kernel, not about this function #
+        try:
+            idx = BpfMgr._getBtfIndex()
+            if BpfMgr._traceUnsupported:
+                why = BpfMgr._traceUnsupported
+                wide = True
+            elif not idx:
+                why = "/sys/kernel/btf/vmlinux is not available"
+                wide = True
+            elif func_name in idx["dups"]:
+                why = "%s is defined more than once in BTF" % func_name
+            else:
+                btf_id, got = idx["funcs"].get(func_name, (-1, -1))
+                if btf_id <= 0:
+                    why = "%s is not found in /sys/kernel/btf/vmlinux" % (
+                        func_name
+                    )
+                elif (
+                    got < 0
+                    or (nargs is not None and got != nargs)
+                    or (min_nargs is not None and got < min_nargs)
+                ):
+                    why = "unexpected prototype of %s (%d arguments)" % (
+                        func_name,
+                        got,
+                    )
+
+            if not why:
+                specs = []
+                if entry_gen:
+                    specs.append(
+                        (entry_gen, "fentry", BpfMgr.BPF_TRACE_FENTRY)
+                    )
+                if exit_gen:
+                    specs.append((exit_gen, "fexit", BpfMgr.BPF_TRACE_FEXIT))
+
+                progs = []
+                for gen, kind, atype in specs:
+                    fd = BpfMgr.loadProg(
+                        BpfMgr.BPF_PROG_TYPE_TRACING,
+                        gen(got),
+                        b"GPL",
+                        "%s_%s" % (tag, kind),
+                        expected_attach_type=atype,
+                        attach_btf_id=btf_id,
+                        quiet=True,
+                    )
+                    if fd < 0:
+                        why = "failed to load the %s program (%s)" % (
+                            kind,
+                            BpfMgr._lastLoadErr.split("\n")[0],
+                        )
+                        break
+                    fds.append(fd)
+                    progs.append((fd, atype))
+
+                if not why:
+                    # fexit first #
+                    for fd, atype in sorted(progs, key=lambda x: -x[1]):
+                        link_fd = BpfMgr.attachTrace(fd, atype, quiet=True)
+                        if link_fd < 0:
+                            why = BpfMgr._lastLoadErr
+                            # no BPF trampoline in this kernel (ENOTSUPP, EOPNOTSUPP, ENOSYS) #
+                            if BpfMgr._lastAttachErrno in (524, 95, 38):
+                                BpfMgr._traceUnsupported = why
+                                # the first function reports it, the others only follow #
+                                wide = True
+                            break
+                        fds.append(link_fd)
+                    if not why:
+                        return True
+        except SystemExit:
+            sys.exit(0)
+        except:
+            why = "unexpected error (%s)" % SysMgr.getErrMsg()
+
+        # roll back and let the caller use kprobe #
+        BpfMgr._closeProgFds(fds)
+        SysMgr.errorOccurred = errBak
+
+        """ A reason that holds for the whole kernel (no BPF trampoline support, no BTF) is the same for every function
+        of a command that attaches many (bpftop 'vfs_*' is 70, bpfcachetop is 4): it is told once, and the following
+        ones only fall back. A reason about the function itself (not in BTF, another prototype) is told every time,
+        as it differs between functions. """
+        if wide and BpfMgr._fallbackTold == why:
+            return False
+        if wide:
+            BpfMgr._fallbackTold = why
+            SysMgr.printWarn(
+                "%s: FENTRY is unavailable (%s); falling back to kprobe for every function"
+                % (cmd, why),
+                True,
+                jsonStderr=True,
+            )
+            return False
+
+        SysMgr.printWarn(
+            "%s: FENTRY is unavailable for %s (%s); falling back to kprobe"
+            % (cmd, func_name, why),
+            True,
+            jsonStderr=True,
+        )
+        return False
+
+    @staticmethod
+    def _attachFutexFentry(
+        ts_map_fd, lock_map_fd, kstack_map_fd, ustack_map_fd, show_uaddr
+    ):
+        """Attach the bpflocktop entry/exit programs to futex_wait as fentry/fexit (BPF trampoline).
+
+        Reuses genPidTsEntryProg()/genPidTsExitProg() as they are: the ctx of a fentry program is an array of
+        u64 argument slots, so the futex address (arg0) is read from ctx+0 instead of a pt_regs offset, and
+        stack_skip=2 drops the BPF program and trampoline frames on top of the kernel stack.
+        Returns False, after a warning, if it is unavailable, so that the caller uses the kprobe programs.
+        """
+        return BpfMgr.attachFuncPair(
+            "bpflocktop",
+            "futex_wait",
+            entry_gen=lambda n: BpfMgr.genPidTsEntryProg(
+                ts_map_fd,
+                kstack_map_fd,
+                ustack_map_fd,
+                uaddr_arg_off=0 if show_uaddr else -1,
+                stack_skip=2,
+            ),
+            exit_gen=lambda n: BpfMgr.genPidTsExitProg(
+                ts_map_fd, lock_map_fd, carry_extra=show_uaddr
+            ),
+            nargs=5,
+            tag="lk",
+        )
 
     @staticmethod
     def attachXdp(prog_fd, ifindex, flags=0):
@@ -164523,7 +165788,7 @@ class BpfMgr(object):
         return [(name, idx) for name, _, idx in candidates]
 
     @staticmethod
-    def genLsmOpenProg(perf_map_fd, n_cpus):
+    def genLsmOpenProg(perf_map_fd, n_cpus, dentry_off=24, name_off=40):
         """BPF LSM program for security_file_open hook.
 
         Reads filename via dentry->d_name.name pointer chain and emits
@@ -164537,6 +165802,8 @@ class BpfMgr(object):
           f_path.dentry at +24 (file->f_path.mnt at +16, dentry at +24)
         struct dentry offsets:
           d_name.name at +40 (d_name starts at +32, name ptr at +8 within qstr)
+        The defaults are those values; newer kernels move f_path (+72 on 7.4), so doBpflsmopenCmd() passes the
+        offsets resolved from BTF, see BpfMgr._getLsmOpenOffsets().
         """
         bi = BpfMgr.buildInsn
         LM = BpfMgr.buildLoadMapFd
@@ -164594,7 +165861,9 @@ class BpfMgr(object):
         insns += bi(0x07, R1, 0, 0, PAD_OFF)  # R1 = fp-16 (dst)
         insns += bi(0xB7, R2, 0, 0, 8)
         insns += bi(0xBF, R3, R8, 0, 0)
-        insns += bi(0x07, R3, 0, 0, 24)  # R3 = file_ptr + 24 (f_path.dentry)
+        insns += bi(
+            0x07, R3, 0, 0, dentry_off
+        )  # R3 = file_ptr + 24 (f_path.dentry)
         insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
         insns += bi(0x79, R7, R10, PAD_OFF, 0)  # R7 = dentry ptr
 
@@ -164607,7 +165876,7 @@ class BpfMgr(object):
         insns += bi(0x07, R1, 0, 0, PAD_OFF)
         insns += bi(0xB7, R2, 0, 0, 8)
         insns += bi(0xBF, R3, R7, 0, 0)
-        insns += bi(0x07, R3, 0, 0, 40)  # R3 = dentry + 40 (d_name.name)
+        insns += bi(0x07, R3, 0, 0, name_off)  # R3 = dentry + 40 (d_name.name)
         insns += bi(0x85, 0, 0, 0, FID["probe_read_kernel"])
         insns += bi(0x79, R8, R10, PAD_OFF, 0)  # R8 = name string ptr
 
@@ -164735,7 +166004,7 @@ class BpfMgr(object):
             if len(_stk) >= 2:
                 add_attr_stack = True
 
-            def _stk_prog(tn):
+            def _stk_prog(tn, stack_skip=0):
                 _c_fd, _s_fd, _u_fd, _p_fd = _stk[tn]
                 return BpfMgr.genCacheStatStackProg(
                     _c_fd,
@@ -164745,6 +166014,7 @@ class BpfMgr(object):
                     pid_map_fd=_p_fd,
                     task_key=add_task_stack,
                     comm_map_fd=_comm_map_fd,
+                    stack_skip=stack_skip,
                 )
 
             def _arr_prog(idx):
@@ -164752,74 +166022,107 @@ class BpfMgr(object):
                     cnt_arr_fd, idx, tid_flt_fd=tid_flt_fd
                 )
 
-            hit_insns = _stk_prog("hit") if _en_hit else _arr_prog(_IDX_HIT)
-            miss_insns = (
-                _stk_prog("miss") if _en_miss else _arr_prog(_IDX_MISS)
-            )
-            dirty_insns = (
-                _stk_prog("dirty") if _en_dirty else _arr_prog(_IDX_DIRTY)
-            )
+            def _cache_insns(kind, stack_skip=0):
+                """The program of the event kind, which counts per stack or into the array"""
+                _en, _idx = {
+                    "hit": (_en_hit, _IDX_HIT),
+                    "miss": (_en_miss, _IDX_MISS),
+                    "dirty": (_en_dirty, _IDX_DIRTY),
+                }[kind]
+                if _en:
+                    return _stk_prog(kind, stack_skip)
+                return _arr_prog(_idx)
 
-            # Load BPF programs #
-            hit_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE, hit_insns, b"GPL", "cs_hit"
-            )
-            miss_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE, miss_insns, b"GPL", "cs_miss"
-            )
-            dirty_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE, dirty_insns, b"GPL", "cs_dirty"
-            )
-            dirty2_fd = BpfMgr.loadProg(
-                BpfMgr.BPF_PROG_TYPE_KPROBE, dirty_insns, b"GPL", "cs_dirty2"
-            )
-            if hit_fd < 0 or miss_fd < 0 or dirty_fd < 0 or dirty2_fd < 0:
-                sys.exit(-1)
-
-            # Attach kprobes (try newer folio_* variants first) #
             """ HIT: mark_page_accessed() is only a compat wrapper around folio_mark_accessed() since 5.16
             (mm/folio-compat.c), and the page cache code calls the folio function directly, so the wrapper
             sees almost nothing on newer kernels. The probe programs only count events and never read the
-            arguments, so either symbol can be used. """
-            _hit_sym = "mark_page_accessed"
-            for _cand_sym in ("folio_mark_accessed", "mark_page_accessed"):
-                if BpfMgr._kallsymExists(_cand_sym):
-                    _hit_sym = _cand_sym
-                    break
-            BpfMgr.attachKprobe(hit_fd, _hit_sym, retprobe=False)
-            """ MISS: pick the best available symbol in priority order. On Android 6.1 kernels, add_to_page_cache_lru
+            arguments, so either symbol can be used.
+            MISS: pick the best available symbol in priority order. On Android 6.1 kernels, add_to_page_cache_lru
             exists in kallsyms but is not kprobeable (attaches silently, fires 0 times). __filemap_add_folio is the
-            actual internal implementation to probe. """
-            for _miss_sym in (
-                "folio_add_to_page_cache",  # mainline 5.15+
-                "__filemap_add_folio",  # Android 6.1 (GKI) internal impl
-                "filemap_add_folio",  # Android 6.1 (GKI) public wrapper
-                "add_to_page_cache_lru",  # older kernels (pre-5.15)
-            ):
-                if BpfMgr._kallsymExists(_miss_sym):
-                    break
-            BpfMgr.attachKprobe(miss_fd, _miss_sym, retprobe=False)
-            # DIRTY: try folio_account_dirtied (6.0+), then account_page_dirtied
-            # (pre-5.15), then __set_page_dirty_nobuffers (5.15 Ubuntu fallback) #
-            # filemap_dirty_folio (exported, 5.18+) replaces the removed
-            # __set_page_dirty_nobuffers wrapper on newer kernels #
-            _dirty_sym = None
-            for _cand_sym in (
-                "folio_account_dirtied",
-                "account_page_dirtied",
-                "filemap_dirty_folio",
-                "__set_page_dirty_nobuffers",
-            ):
-                if BpfMgr._kallsymExists(_cand_sym):
-                    _dirty_sym = _cand_sym
-                    break
-            if _dirty_sym:
-                BpfMgr.attachKprobe(dirty_fd, _dirty_sym, retprobe=False)
-            else:
+            actual internal implementation to probe.
+            DIRTY: try folio_account_dirtied (6.0+), then account_page_dirtied (pre-5.15), then
+            __set_page_dirty_nobuffers (5.15 Ubuntu fallback). filemap_dirty_folio (exported, 5.18+) replaces the
+            removed __set_page_dirty_nobuffers wrapper on newer kernels. """
+            _cands = {
+                "hit": ("folio_mark_accessed", "mark_page_accessed"),
+                "miss": (
+                    "folio_add_to_page_cache",  # mainline 5.15+
+                    "__filemap_add_folio",  # Android 6.1 (GKI) internal impl
+                    "filemap_add_folio",  # Android 6.1 (GKI) public wrapper
+                    "add_to_page_cache_lru",  # older kernels (pre-5.15)
+                ),
+                "dirty": (
+                    "folio_account_dirtied",
+                    "account_page_dirtied",
+                    "filemap_dirty_folio",
+                    "__set_page_dirty_nobuffers",
+                ),
+                "dirty2": ("mark_buffer_dirty",),
+            }
+            _prog_kind = {
+                "hit": "hit",
+                "miss": "miss",
+                "dirty": "dirty",
+                "dirty2": "dirty",
+            }
+            # the same defaults as before: the last candidate when none of them is in kallsyms #
+            _last_cand = {
+                "hit": "mark_page_accessed",
+                "miss": "add_to_page_cache_lru",
+                "dirty": None,
+                "dirty2": "mark_buffer_dirty",
+            }
+
+            def _pick_sym(ev):
+                for _cand_sym in _cands[ev]:
+                    if BpfMgr._kallsymExists(_cand_sym):
+                        return _cand_sym
+                return _last_cand[ev]
+
+            def _attachCache(ev):
+                """Attach the program of the event ev. fentry is tried first with -q FENTRY, on the first
+                candidate that is in BTF: kallsyms lists functions that BTF does not have (inlined, static),
+                so the candidate of the kprobe is not necessarily the one for fentry. Returns the symbol.
+                """
+                _kind = _prog_kind[ev]
+                if BpfMgr.wantFentry():
+                    # the first candidate that is in BTF, or the first one so that attachFuncPair() tells why not #
+                    _cand_sym = next(
+                        (
+                            _c
+                            for _c in _cands[ev]
+                            if BpfMgr._getBtfFuncInfo(_c)[0] > 0
+                        ),
+                        _cands[ev][0],
+                    )
+                    if BpfMgr.attachFuncPair(
+                        "bpfcachetop",
+                        _cand_sym,
+                        entry_gen=lambda n: _cache_insns(_kind, 2),
+                        tag="cs_" + {"dirty2": "dty2"}.get(ev, ev),
+                    ):
+                        return _cand_sym
+                _sym = _pick_sym(ev)
+                if not _sym:
+                    return None
+                _fd = BpfMgr.loadProg(
+                    BpfMgr.BPF_PROG_TYPE_KPROBE,
+                    _cache_insns(_kind),
+                    b"GPL",
+                    "cs_" + ev,
+                )
+                if _fd < 0:
+                    sys.exit(-1)
+                BpfMgr.attachKprobe(_fd, _sym, retprobe=False)
+                return _sym
+
+            _attachCache("hit")
+            _attachCache("miss")
+            if not _attachCache("dirty"):
                 SysMgr.printWarn(
                     "bpfcachetop: no kprobe symbol for page dirtying", True
                 )
-            BpfMgr.attachKprobe(dirty2_fd, "mark_buffer_dirty", retprobe=False)
+            _attachCache("dirty2")
 
             interval, total_time = BpfMgr._computeIntervalParams(
                 default_interval=1
@@ -165326,7 +166629,10 @@ class BpfMgr(object):
 
             # Setup perf ring buffers #
             perf_fds, mmap_bufs = BpfMgr._setupPerfRingBuffers(
-                cpu_list, perf_map_fd, warn_on_fail=False
+                cpu_list,
+                perf_map_fd,
+                warn_on_fail=False,
+                lost_fmt=True,
             )
 
             if not perf_fds:
@@ -165516,6 +166822,9 @@ class BpfMgr(object):
         except:
             SysMgr.printErr("bpftcplife failed", reason=True)
         finally:
+            BpfMgr._reportPerfLost(
+                perf_fds, "bpftcplife", records_warned=False
+            )
             for fd in perf_fds:
                 try:
                     os.close(fd)
@@ -166427,11 +167736,14 @@ class BpfMgr(object):
             BpfMgr.initFilters()
 
             HOOK = "security_file_open"
-            btf_id = BpfMgr._getBtfId(HOOK, _btf_path)
+            """ the kernel accepts only the bpf_lsm_<hook> stub as the attach target of a BPF_PROG_TYPE_LSM program,
+            attaching to the hook function itself is rejected with 'points to wrong type name' """
+            LSM_FUNC = "bpf_lsm_file_open"
+            btf_id = BpfMgr._getBtfId(LSM_FUNC, _btf_path)
             if btf_id < 0:
                 SysMgr.printErr(
                     "bpflsmopen: could not find BTF id for '%s' in %s"
-                    % (HOOK, _btf_path)
+                    % (LSM_FUNC, _btf_path)
                 )
                 sys.exit(-1)
 
@@ -166444,7 +167756,10 @@ class BpfMgr(object):
             if perf_map_fd < 0:
                 sys.exit(-1)
 
-            insns = BpfMgr.genLsmOpenProg(perf_map_fd, max_cpu)
+            _dentry_off, _name_off = BpfMgr._getLsmOpenOffsets(_btf_path)
+            insns = BpfMgr.genLsmOpenProg(
+                perf_map_fd, max_cpu, _dentry_off, _name_off
+            )
             prog_fd = BpfMgr.loadProg(
                 BpfMgr.BPF_PROG_TYPE_LSM,
                 insns,
@@ -166462,7 +167777,10 @@ class BpfMgr(object):
 
             # Set up perf ring buffers (same as bpfbindersnoop pattern) #
             perf_fds, mmap_bufs = BpfMgr._setupPerfRingBuffers(
-                cpu_list, perf_map_fd, warn_on_fail=True
+                cpu_list,
+                perf_map_fd,
+                warn_on_fail=True,
+                lost_fmt=True,
             )
 
             if not perf_fds:
@@ -166581,6 +167899,9 @@ class BpfMgr(object):
         except:
             SysMgr.printErr("bpflsmopen failed", reason=True)
         finally:
+            BpfMgr._reportPerfLost(
+                perf_fds, "bpflsmopen", records_warned=False
+            )
             for fd in perf_fds:
                 try:
                     os.close(fd)
@@ -167369,7 +168690,10 @@ class BpfMgr(object):
 
             # Set up per-CPU perf ring buffers #
             perf_fds, mmap_bufs = BpfMgr._setupPerfRingBuffers(
-                cpu_list, perf_map_fd, warn_on_fail=True
+                cpu_list,
+                perf_map_fd,
+                warn_on_fail=True,
+                lost_fmt=True,
             )
 
             if not perf_fds:
@@ -167680,6 +169004,7 @@ class BpfMgr(object):
         except:
             SysMgr.printErr("bpfwatch failed", reason=True)
         finally:
+            BpfMgr._reportPerfLost(perf_fds, "bpfwatch", records_warned=False)
             for fd in perf_fds:
                 try:
                     os.close(fd)
@@ -168339,7 +169664,10 @@ class BpfMgr(object):
 
             # Set up per-CPU ring buffers (same as bpfbindersnoop)
             perf_fds, mmap_bufs = BpfMgr._setupPerfRingBuffers(
-                cpu_list, perf_map_fd, warn_on_fail=False
+                cpu_list,
+                perf_map_fd,
+                warn_on_fail=False,
+                lost_fmt=True,
             )
 
             if not perf_fds:
@@ -168510,6 +169838,9 @@ class BpfMgr(object):
         except:
             SysMgr.printErr("bpfpktsnoop failed", reason=True)
         finally:
+            BpfMgr._reportPerfLost(
+                perf_fds, "bpfpktsnoop", records_warned=False
+            )
             for fd in perf_fds:
                 try:
                     os.close(fd)
@@ -169698,7 +171029,9 @@ class BpfMgr(object):
                     if SysMgr.filterGroup:
                         _comm_if = comm_of.get(tid_if)
                         if _comm_if is None:
-                            _comm_if = SysMgr.getComm(tid_if, default="") or "?"
+                            _comm_if = (
+                                SysMgr.getComm(tid_if, default="") or "?"
+                            )
                         if not BpfMgr._matchesFilter(
                             tid_if, tgid_if, _comm_if
                         ):
@@ -171471,7 +172804,10 @@ class BpfMgr(object):
 
             # Set up per-CPU perf ring buffers
             perf_fds, mmap_bufs = BpfMgr._setupPerfRingBuffers(
-                cpu_list, perf_map_fd, warn_on_fail=False
+                cpu_list,
+                perf_map_fd,
+                warn_on_fail=False,
+                lost_fmt=True,
             )
 
             if not perf_fds:
@@ -172104,6 +173440,9 @@ class BpfMgr(object):
         except Exception:
             SysMgr.printErr("bpfsyscallsnoop failed", reason=True)
         finally:
+            BpfMgr._reportPerfLost(
+                perf_fds, "bpfsyscallsnoop", records_warned=False
+            )
             for fd in perf_fds:
                 try:
                     os.close(fd)
@@ -174575,12 +175914,16 @@ class BpfMgr(object):
                 sys.exit(-1)
 
             # Use sched_process_fork + sched_process_exec (Android + Linux compatible)
+            # the pid fields of sched_process_fork move with the kernel version #
+            _fk_parent, _fk_child = BpfMgr._getForkPidOffsets()
             if show_ustack:
                 fork_insns = BpfMgr.genExecForkProgWithStack(
-                    ts_map_fd, ustack_fd
+                    ts_map_fd, ustack_fd, _fk_parent, _fk_child
                 )
             else:
-                fork_insns = BpfMgr.genExecForkProg(ts_map_fd)
+                fork_insns = BpfMgr.genExecForkProg(
+                    ts_map_fd, _fk_parent, _fk_child
+                )
             fork_fd = BpfMgr.loadProg(
                 BpfMgr.BPF_PROG_TYPE_TRACEPOINT,
                 fork_insns,
@@ -175100,6 +176443,7 @@ class BpfMgr(object):
                 perf_map_fd,
                 warn_on_fail=False,
                 default_pages=128 if argv_size else 64,
+                lost_fmt=True,
             )
 
             if not perf_fds:
@@ -175230,6 +176574,9 @@ class BpfMgr(object):
         except Exception:
             SysMgr.printErr("bpfexecsnoop failed", reason=True)
         finally:
+            BpfMgr._reportPerfLost(
+                perf_fds, "bpfexecsnoop", records_warned=False
+            )
             for fd in perf_fds:
                 try:
                     os.close(fd)
@@ -177287,7 +178634,10 @@ class BpfMgr(object):
                 )
 
             perf_fds, mmap_bufs = BpfMgr._setupPerfRingBuffers(
-                cpu_list, perf_map_fd, warn_on_fail=False
+                cpu_list,
+                perf_map_fd,
+                warn_on_fail=False,
+                lost_fmt=True,
             )
 
             if not perf_fds:
@@ -177492,6 +178842,9 @@ class BpfMgr(object):
         except Exception:
             SysMgr.printErr("bpfudpsnoop failed", reason=True)
         finally:
+            BpfMgr._reportPerfLost(
+                perf_fds, "bpfudpsnoop", records_warned=False
+            )
             for fd in perf_fds:
                 try:
                     os.close(fd)
@@ -183419,7 +184772,9 @@ class Debugger(object):
         # hart reservation and causes an infinite retry loop. Skip past matching SC.
         if instBytes and len(instBytes) >= 4:
             firstInsn = struct.unpack_from("<I", instBytes, 0)[0]
-            if (firstInsn & 0x7F) == 0x2F and ((firstInsn >> 27) & 0x1F) == 0x02:
+            if (firstInsn & 0x7F) == 0x2F and (
+                (firstInsn >> 27) & 0x1F
+            ) == 0x02:
                 scanPc = addr + 4
                 for _ in range(16):
                     sBytes = self.readMem(scanPc, 4)
@@ -187460,9 +188815,7 @@ typedef struct {
                 self.bpNewList[addr] = self.bpList[addr]
 
         inst = (
-            self.bpList[addr].get("brkInst")
-            if size == 1
-            else None
+            self.bpList[addr].get("brkInst") if size == 1 else None
         ) or self._getBrkInstForOrig(origWord, size)
 
         if not sym:
@@ -192423,8 +193776,7 @@ typedef struct {
                             rawv = vstate["regs"].get(vname)
                             if rawv:
                                 SysMgr.addPrint(
-                                    "%13s: 0x%s\n"
-                                    % (vname, rawv[::-1].hex()),
+                                    "%13s: 0x%s\n" % (vname, rawv[::-1].hex()),
                                     force=True,
                                 )
 
@@ -193741,9 +195093,7 @@ typedef struct {
 
         # get CFA offset for return address (RISC-V DWARF RA column is 1=ra) #
         pcIdx = (
-            1
-            if self.arch == "riscv64"
-            else ConfigMgr.pcRegIndex[SysMgr.arch]
+            1 if self.arch == "riscv64" else ConfigMgr.pcRegIndex[SysMgr.arch]
         )
 
         self.updateNamedRegs()
@@ -218437,7 +219787,7 @@ class TaskAnalyzer(object):
                 cmdlineLen = long(_cmdval[0])
             except:
                 pass
-        commHeader = "COMM / CMDLINE"
+        commHeader = "COMM | CMDLINE"
 
         prevPswpin = 0
         prevPswpout = 0
@@ -218571,7 +219921,7 @@ class TaskAnalyzer(object):
                     if cmdlineLen > 0 and cmdline:
                         cmdline = cmdline[-cmdlineLen:]
                     comm = (
-                        "%s / %s" % (commName, cmdline)
+                        "%s | %s" % (commName, cmdline)
                         if cmdline
                         else commName
                     )

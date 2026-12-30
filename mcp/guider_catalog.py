@@ -309,10 +309,10 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Per-TID BPF function call count (delta/interval)",
+        "description": "Per-TID BPF function call count (delta/interval). -q FENTRY attaches via fentry/fexit (BPF trampoline) instead of kprobe/kretprobe and falls back to kprobe per function when the kernel or BTF does not support it (a one-line warning names the function); the first kernel stack frame can differ from kprobe; ARGnHIST needs the function to have n arguments",
         "main_arg_name": "func_name",
         "main_arg_desc": "kernel function to trace (e.g. 'do_sys_openat2')",
-        "examples": ["guider bpftop do_sys_openat2", "guider bpftop -q LAT"],
+        "examples": ["guider bpftop do_sys_openat2", "guider bpftop -q LAT", "guider bpftop do_sys_openat2 -q FENTRY"],
     },
     "bpfsnoop": {
         "requires_root": True,
@@ -328,11 +328,12 @@ CATALOG: dict = {
         "filtering (FDCNTFILTER), full fd+path listing (FDLIST), in-kernel "
         "syscall-number filtering (SYSCALLFILTER), and process-name filtering "
         "by the target's own comm (PROCCOMMFILTER, unlike -g's per-thread match; "
-        "prefix a pattern with '!' to exclude a process instead of including it). -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
+        "prefix a pattern with '!' to exclude a process instead of including it). -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged. -q FENTRY attaches via fentry/fexit (BPF trampoline) instead of kprobe/kretprobe and falls back to kprobe per function when the kernel or BTF does not support it (a one-line warning names the function); the first kernel stack frame can differ from kprobe; a function with less than 5 arguments shows 0 for the missing ones. For a kernel function (kprobe/fentry) the calls made by guider itself are dropped in the BPF program (they feed back into the traced function and flood the ring buffer); -q INCLUDESELF keeps them",
         "main_arg_name": "func_name",
         "main_arg_desc": "kernel function to trace (e.g. 'do_sys_openat2')",
         "examples": [
             "guider bpfsnoop do_sys_openat2",
+            "guider bpfsnoop do_sys_openat2 -q FENTRY",
             "guider bpfsnoop raw_syscalls/sys_exit -q "
             "\"TRACEPOINT,SYSCALLFILTER:openat,ARG2FDNO,FDCOUNT,FDCNTFILTER:>999\"",
             "guider bpfsnoop raw_syscalls/sys_exit -q "
@@ -504,8 +505,8 @@ CATALOG: dict = {
         "mcp_tool": "networkTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Packet drop attribution by kernel stack via kfree_skb kprobe",
-        "examples": ["guider bpfdroptop"],
+        "description": "Packet drop attribution by kernel stack via kfree_skb kprobe. -q FENTRY attaches via fentry/fexit (BPF trampoline) instead of kprobe/kretprobe and falls back to kprobe per function when the kernel or BTF does not support it (a one-line warning names the function); the first kernel stack frame can differ from kprobe (applies to the sock_init_data/sk_free helpers)",
+        "examples": ["guider bpfdroptop", "guider bpfdroptop -q FENTRY"],
     },
     "bpftcplat": {
         "requires_root": True,
@@ -516,7 +517,7 @@ CATALOG: dict = {
         "mcp_tool": "networkTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "TCP RTT latency histogram (ns, log2 buckets) via tcp_probe tracepoint. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
+        "description": "TCP RTT latency histogram (ns, log2 buckets) via tcp_probe tracepoint; -q TRACKCONN streams tcp_v4_connect latency (kprobe, or fentry/fexit with -q FENTRY). -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
         "examples": ["guider bpftcplat"],
     },
     "bpfudptop": {
@@ -556,8 +557,8 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Futex/lock contention latency per stack via futex_wait kprobe (user-space mutex/condvar; kernel locks are not covered). -q options: ADDLOCKADDR (group by lock address; with ADDUSERSTACK each address also shows the user stack of its longest waiter), ADDUSERSTACK, ELAPFILTER, PROCCOMMFILTER, DRAWFLAME",
-        "examples": ["guider bpflocktop"],
+        "description": "Futex/lock contention latency per stack via futex_wait kprobe (user-space mutex/condvar; kernel locks are not covered). -q options: ADDLOCKADDR (group by lock address; with ADDUSERSTACK each address also shows the user stack of its longest waiter), ADDUSERSTACK, ELAPFILTER, PROCCOMMFILTER, DRAWFLAME, FENTRY (attach via fentry/fexit BPF trampoline instead of kprobe; falls back to kprobe if unavailable; kernel stacks then start at do_futex)",
+        "examples": ["guider bpflocktop", "guider bpflocktop -q FENTRY"],
     },
     "bpfbinderlat": {
         "requires_root": True,
@@ -592,7 +593,7 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": True,
-        "description": "Binder thread pool sync/async utilization monitor",
+        "description": "Binder thread pool sync/async utilization monitor. -q SHOWINTERFACE reads the interface of a transaction via binder_transaction (kprobe, or fentry with -q FENTRY, which needs 4 or more arguments)",
         "examples": ["guider bpfbinderpool"],
     },
     "bpfsyscalltop": {
@@ -738,8 +739,8 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Page cache hit/miss top monitor. -q options: HIT, MISS, DIRTY (select counters), -H <depth> for call stacks",
-        "examples": ["guider bpfcachetop"],
+        "description": "Page cache hit/miss top monitor. -q options: HIT, MISS, DIRTY (select counters), -H <depth> for call stacks. -q FENTRY attaches via fentry/fexit (BPF trampoline) instead of kprobe/kretprobe and falls back to kprobe per function when the kernel or BTF does not support it (a one-line warning names the function); the first kernel stack frame can differ from kprobe; the first symbol of each event that is in BTF is used",
+        "examples": ["guider bpfcachetop", "guider bpfcachetop -q FENTRY"],
     },
     "bpfkleaktop": {
         "requires_root": True,
@@ -750,8 +751,8 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": False,
-        "description": "Kernel memory leak detection top via __kmalloc/kfree kprobes. -q ACCU reads commands from stdin and is meant for an interactive terminal only (do not use it through MCP)",
-        "examples": ["guider bpfkleaktop"],
+        "description": "Kernel memory leak detection top via __kmalloc/kfree kprobes. -q ACCU reads commands from stdin and is meant for an interactive terminal only (do not use it through MCP). -q FENTRY attaches via fentry/fexit (BPF trampoline) instead of kprobe/kretprobe and falls back to kprobe per function when the kernel or BTF does not support it (a one-line warning names the function); the first kernel stack frame can differ from kprobe; __kmalloc and kfree are switched independently",
+        "examples": ["guider bpfkleaktop", "guider bpfkleaktop -q FENTRY"],
     },
     "bpflsmopen": {
         "requires_root": True,
