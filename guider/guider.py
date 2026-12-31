@@ -32920,6 +32920,13 @@ class LogMgr(object):
             size = SysMgr.syscall(
                 "syslog", LogMgr.SYSLOG_ACTION_SIZE_BUFFER, 0, 0
             )
+            if not size or size < 0:
+                SysMgr.printWarn(
+                    "failed to get the kernel log buffer size",
+                    True,
+                    code=True,
+                )
+                return
 
             buf = (c_char * size)()
 
@@ -32985,8 +32992,13 @@ class LogMgr(object):
                 ret = SysMgr.syscall(
                     "syslog", LogMgr.SYSLOG_ACTION_READ, buf, size
                 )
-                if ret < 1:
-                    continue
+                if not ret or ret < 1:
+                    SysMgr.printWarn(
+                        "failed to read the kernel log",
+                        True,
+                        code=True,
+                    )
+                    return
 
                 logBuf = memoryview(buf).tobytes().decode()
                 if not UtilMgr.isValidStr(logBuf):
@@ -61493,12 +61505,14 @@ Commands:
     def readProcStat(fd, name, obj, attr, err=False, retry=True):
         try:
             buf = []
-            while 1:
+            # bounded retry for shared descriptor: an empty file must not
+            # spin forever and hang the whole top/printinfo tick #
+            for _ in range(100):
                 fd.seek(0)
                 buf = fd.readlines()
-                # retry to read for shared descriptor #
                 if buf or not retry:
                     break
+                time.sleep(0.001)
         except SystemExit:
             sys.exit(0)
         except:
@@ -140111,7 +140125,9 @@ class BpfMgr(object):
         """Return the tgid of this process to be excluded from a snoop program, or None when the user wants it.
 
         None for -q INCLUDESELF, in a nested pid namespace, and when this process is a target of the user: its pid in
-        PIDFILTER/TIDFILTER, or a positive (not "!"/"^") -g / PROCCOMMFILTER pattern matching its own pid or comm.
+        PIDFILTER/TIDFILTER, a positive (not "!"/"^") -g / PROCCOMMFILTER pattern matching its own pid or comm, or
+        THREADCOMMFILTER naming the comm of one of its own threads (the main thread comm may have been changed
+        with -q COMM, so every thread comm is compared, not only SysMgr.comm).
         """
         if "INCLUDESELF" in SysMgr.environList:
             return None
@@ -140146,6 +140162,24 @@ class BpfMgr(object):
         for _p in _pats:
             if _p == str(mypid) or UtilMgr.isValidStr(SysMgr.comm, [_p]):
                 return None
+
+        _tcomm = SysMgr.environList.get("THREADCOMMFILTER", [None])[0]
+        if _tcomm:
+            if _tcomm == SysMgr.comm:
+                return None
+            try:
+                for _tid in os.listdir("/proc/self/task"):
+                    if (
+                        SysMgr.readFile(
+                            "/proc/self/task/%s/comm" % _tid, verb=False
+                        )
+                        == _tcomm
+                    ):
+                        return None
+            except SystemExit:
+                sys.exit(0)
+            except:
+                pass
 
         return mypid
 
@@ -165192,15 +165226,17 @@ class BpfMgr(object):
         the vlen of the BTF_KIND_FUNC_PROTO the FUNC refers to. The first FUNC of a name is the one indexed and
         a name seen more than once (e.g. a static function defined in several files) is put in "dups", since
         which one an attach would hit is not decided by the name.
-        A failure (no BTF, bad magic, parse error) returns None and is not cached.
+        A failure (no BTF, bad magic, parse error) returns None and is cached as False, so that a kernel
+        without BTF is not re-read (and does not report an error) on every lookup: the callers fall back
+        to kprobe, which is not an error of the command.
         """
-        idx = BpfMgr._btfIndexCache.get(btf_path)
-        if idx is not None:
-            return idx
+        if btf_path in BpfMgr._btfIndexCache:
+            return BpfMgr._btfIndexCache[btf_path] or None
 
         try:
-            data = SysMgr.readFile(btf_path, byte=True, strip=False)
+            data = SysMgr.readFile(btf_path, byte=True, strip=False, verb=False)
             if not data or len(data) < 24:
+                BpfMgr._btfIndexCache[btf_path] = False
                 return None
 
             (
@@ -165214,6 +165250,7 @@ class BpfMgr(object):
                 str_len,
             ) = struct.unpack_from("<HBBIIIII", data, 0)
             if magic != 0xEB9F:
+                BpfMgr._btfIndexCache[btf_path] = False
                 return None
 
             type_start = hdr_len + type_off
@@ -165257,6 +165294,7 @@ class BpfMgr(object):
         except SystemExit:
             sys.exit(0)
         except:
+            BpfMgr._btfIndexCache[btf_path] = False
             return None
 
         BpfMgr._btfIndexCache[btf_path] = idx
@@ -165273,7 +165311,8 @@ class BpfMgr(object):
         not found, is a bitfield, is not byte aligned or is found with different offsets in several structs
         of the same name is reported as -1. Members of anonymous struct/union members are found too and
         their offsets include the offset of the anonymous member. If the BTF cannot be read or parsed,
-        every member is -1 and nothing is cached.
+        every member is -1 and that is cached, so a kernel without BTF does not report an error (the
+        callers fall back to their former constants) or re-read the blob on every lookup.
         """
         res = {}
         cache = BpfMgr._btfMemberCache
@@ -165288,7 +165327,7 @@ class BpfMgr(object):
             return res
 
         try:
-            data = SysMgr.readFile(btf_path, byte=True, strip=False)
+            data = SysMgr.readFile(btf_path, byte=True, strip=False, verb=False)
             if not data or len(data) < 24:
                 raise ValueError("no BTF")
 
@@ -165385,6 +165424,7 @@ class BpfMgr(object):
             sys.exit(0)
         except:
             for key in need:
+                cache[(btf_path, key)] = -1
                 res[key] = -1
 
         return res
@@ -165569,7 +165609,8 @@ class BpfMgr(object):
                     if fd < 0:
                         why = "failed to load the %s program (%s)" % (
                             kind,
-                            BpfMgr._lastLoadErr.split("\n")[0],
+                            BpfMgr._lastLoadErr.split("\n")[0]
+                            or "unknown error",
                         )
                         break
                     fds.append(fd)
@@ -165580,7 +165621,9 @@ class BpfMgr(object):
                     for fd, atype in sorted(progs, key=lambda x: -x[1]):
                         link_fd = BpfMgr.attachTrace(fd, atype, quiet=True)
                         if link_fd < 0:
-                            why = BpfMgr._lastLoadErr
+                            why = BpfMgr._lastLoadErr or (
+                                "failed to attach the %s program" % kind
+                            )
                             # no BPF trampoline in this kernel (ENOTSUPP, EOPNOTSUPP, ENOSYS) #
                             if BpfMgr._lastAttachErrno in (524, 95, 38):
                                 BpfMgr._traceUnsupported = why

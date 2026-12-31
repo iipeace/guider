@@ -569,8 +569,8 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": True,
-        "description": "Binder caller blocking latency + kernel/user stack",
-        "examples": ["guider bpfbinderlat"],
+        "description": "Binder caller blocking latency + kernel/user stack. -q FENTRY attaches binder_ioctl (entry + return) via fentry/fexit BPF trampoline instead of kprobe/kretprobe, falling back to kprobe if unavailable; -q SHOWINTERFACE reads the interface of a transaction via binder_transaction (kprobe, or fentry with -q FENTRY, which needs 4 or more arguments)",
+        "examples": ["guider bpfbinderlat", "guider bpfbinderlat -q FENTRY"],
     },
     "bpfbindersnoop": {
         "requires_root": True,
@@ -581,8 +581,8 @@ CATALOG: dict = {
         "mcp_tool": "bpfTrace",
         "semaphore": False,
         "android_only": True,
-        "description": "Real-time Binder transaction stream via binder_transaction tracepoint. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged",
-        "examples": ["guider bpfbindersnoop"],
+        "description": "Real-time Binder transaction stream via binder_transaction tracepoint. -q RINGPAGES:<N> sets the perf ring buffer pages per CPU (power of two, default 64); an 'events lost' warning means it should be enlarged. -q SHOWINTERFACE reads the interface of a transaction via binder_transaction (kprobe, or fentry with -q FENTRY, which needs 4 or more arguments)",
+        "examples": ["guider bpfbindersnoop", "guider bpfbindersnoop -q SHOWINTERFACE,FENTRY"],
     },
     "bpfbinderpool": {
         "requires_root": True,
