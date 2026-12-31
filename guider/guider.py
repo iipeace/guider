@@ -63082,7 +63082,7 @@ Commands:
         memBuf = SysMgr.getMemList()
         if not memBuf:
             if retList:
-                return {}, memBuf
+                return memBuf, {}
             else:
                 return {}
 
@@ -63091,8 +63091,18 @@ Commands:
             if sfilter and line.startswith(sfilter):
                 break
 
+            # skip a malformed line instead of losing the whole tick;
+            # a missing key stays missing rather than becoming 0 #
             memList = line.split()
-            memData[memList[0][:-1]] = long(memList[1])
+            if len(memList) < 2 or not memList[0].endswith(":"):
+                continue
+
+            try:
+                memData[memList[0][:-1]] = long(memList[1])
+            except SystemExit:
+                sys.exit(0)
+            except:
+                continue
 
         if retList:
             return memBuf, memData
@@ -127076,15 +127086,17 @@ Key Value List:
             return
 
         for l in data:
+            # a short line (blank, or the 7-field partition format of
+            # old kernels whose layout differs) has no usable fields,
+            # and fields past the known ones are ignored silently so
+            # a future kernel does not spam a warning every tick #
+            items = l.split()
+            if len(items) < 14:
+                continue
+
             diskStat = {}
-            for idx, item in enumerate(list(l.split())):
-                if len(ConfigMgr.DISKSTAT) <= idx:
-                    SysMgr.printWarn(
-                        "failed to parse all diskstat because of overflow"
-                    )
-                    break
-                else:
-                    diskStat[ConfigMgr.DISKSTAT[idx]] = item
+            for idx, item in enumerate(items[: len(ConfigMgr.DISKSTAT)]):
+                diskStat[ConfigMgr.DISKSTAT[idx]] = item
 
             self.diskInfo[time][diskStat["name"]] = {}
             diskInfoBuf = self.diskInfo[time][diskStat["name"]]
@@ -255384,23 +255396,39 @@ function isAutoNamedPlot(name) {{
 
         zone = None
         for line in memBuf:
+            # skip a malformed line instead of losing the whole tick;
+            # a value line before any Node header has no zone to
+            # attach to, so it is dropped rather than guessed #
             zl = line.split()
+            if not zl:
+                continue
+
             item = zl[0]
-            if item == "Node":
-                zone = "%s-%s" % (zl[1][:-1], zl[3])
-                self.zoneData[zone] = {}
-            elif item == "pages" and zl[1] == "free":
-                self.zoneData[zone]["free"] = long(zl[2])
-            elif item in (
-                "min",
-                "low",
-                "high",
-                "spanned",
-                "present",
-                "managed",
-            ):
-                self.zoneData[zone][item] = long(zl[1])
-            else:
+            try:
+                if item == "Node":
+                    if len(zl) < 4:
+                        continue
+
+                    zone = "%s-%s" % (zl[1][:-1], zl[3])
+                    self.zoneData[zone] = {}
+                elif item == "pages" and len(zl) >= 3 and zl[1] == "free":
+                    if zone is not None:
+                        self.zoneData[zone]["free"] = long(zl[2])
+                elif item in (
+                    "min",
+                    "low",
+                    "high",
+                    "spanned",
+                    "present",
+                    "managed",
+                ):
+                    if zone is not None and len(zl) >= 2:
+                        self.zoneData[zone][item] = long(zl[1])
+                else:
+                    continue
+            except SystemExit:
+                sys.exit(0)
+            except:
                 continue
 
     def printIrqs(self):
@@ -256302,14 +256330,28 @@ function isAutoNamedPlot(name) {{
 
     def saveVmData(self):
         # vmstat list from https://access.redhat.com/solutions/406773 #
-        self.prevVmData = self.vmData
-        self.vmData = {}
         vmBuf = SysMgr.readProcStat(
             SysMgr.vmstatFd, "vmstat", SysMgr, "vmstatFd"
         )
-        for line in vmBuf:
+
+        # parse into a local dict first so a malformed line neither
+        # kills the tick nor leaves prevVmData rotated against a
+        # half-parsed vmData #
+        vmData = {}
+        for line in vmBuf or []:
             vmList = line.split()
-            self.vmData[vmList[0]] = long(vmList[1])
+            if len(vmList) < 2:
+                continue
+
+            try:
+                vmData[vmList[0]] = long(vmList[1])
+            except SystemExit:
+                sys.exit(0)
+            except:
+                continue
+
+        self.prevVmData = self.vmData
+        self.vmData = vmData
 
     def saveSystemStat(self, saveProc=True):
         SysMgr.updateUptime()
@@ -256320,35 +256362,51 @@ function isAutoNamedPlot(name) {{
         )
 
         # stat list from http://man7.org/linux/man-pages/man5/proc.5.html #
-        for line in cpuBuf:
+        for line in cpuBuf or []:
             statList = line.split()
+            if len(statList) < 2:
+                continue
+
             cpuId = statList[0]
-            if cpuId == "cpu":
-                if "all" not in self.cpuData:
-                    self.cpuData["all"] = {
-                        "user": long(statList[1]),
-                        "nice": long(statList[2]),
-                        "system": long(statList[3]),
-                        "idle": long(statList[4]),
-                        "iowait": long(statList[5]),
-                        "irq": long(statList[6]),
-                        "softirq": long(statList[7]),
-                        "steal": long(statList[8]),
-                    }
-            elif cpuId.startswith("cpu"):
-                if long(cpuId[3:]) not in self.cpuData:
-                    self.cpuData[int(cpuId[3:])] = {
-                        "user": long(statList[1]),
-                        "nice": long(statList[2]),
-                        "system": long(statList[3]),
-                        "idle": long(statList[4]),
-                        "iowait": long(statList[5]),
-                        "irq": long(statList[6]),
-                        "softirq": long(statList[7]),
-                        "steal": long(statList[8]),
-                    }
+            if cpuId == "cpu" or (
+                cpuId.startswith("cpu") and cpuId[3:].isdigit()
+            ):
+                key = "all" if cpuId == "cpu" else int(cpuId[3:])
+                if key in self.cpuData:
+                    continue
+
+                # old kernels end the cpu line before steal (and
+                # guest, which is not stored); the missing trailing
+                # fields default to 0, but a line too short to hold
+                # user/nice/system/idle is skipped as absent #
+                if len(statList) < 5:
+                    continue
+
+                try:
+                    cpuStat = [long(item) for item in statList[1:9]]
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    continue
+
+                cpuStat += [0] * (8 - len(cpuStat))
+                self.cpuData[key] = {
+                    "user": cpuStat[0],
+                    "nice": cpuStat[1],
+                    "system": cpuStat[2],
+                    "idle": cpuStat[3],
+                    "iowait": cpuStat[4],
+                    "irq": cpuStat[5],
+                    "softirq": cpuStat[6],
+                    "steal": cpuStat[7],
+                }
             elif cpuId not in self.cpuData:
-                self.cpuData[cpuId] = {cpuId: long(statList[1])}
+                try:
+                    self.cpuData[cpuId] = {cpuId: long(statList[1])}
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    continue
 
         # set the number of core #
         SysMgr.nrCore = 0
