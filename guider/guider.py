@@ -260121,24 +260121,51 @@ function isAutoNamedPlot(name) {{
         else:
             _memFactorPG = lambda x: x >> SysMgr.PAGEMBSHIFT
 
+        # every stat index read below, in the try and except branches alike #
+        _statMinLen = (
+            max(
+                self.rssIdx,
+                self.vssIdx,
+                self.starttimeIdx,
+                self.majfltIdx,
+                self.utimeIdx,
+                self.stimeIdx,
+                self.cutimeIdx,
+                self.cstimeIdx,
+                self.btimeIdx,
+                self.nrthreadIdx,
+            )
+            + 1
+        )
+
         for pid, value in self.procData.items():
+            # grab this pid's stat before anything can fail: the except
+            # branch below reads nowData, so assigning it inside the try
+            # let a pid with a missing/short stat inherit the previous
+            # pid's usage (or crash when it came first) #
+            nowData = value.get("stat")
+            if not isinstance(nowData, (list, tuple)) or len(nowData) < _statMinLen:
+                # no usable stat for this pid: report no usage instead of
+                # another process's, and do not mark it as newly created #
+                value["rss"] = value["vss"] = 0
+                value["read"] = value["write"] = value["rw"] = 0
+                continue
+
             try:
-                value["rss"] = _memFactorPG(long(value["stat"][self.rssIdx]))
+                value["rss"] = _memFactorPG(long(nowData[self.rssIdx]))
 
                 self.addProcInterval("mem", pid, value, "rssInt", value["rss"])
 
                 # vss (bytes -> MB or KB) #
                 try:
                     if "KBUNIT" in SysMgr.environList:
-                        value["vss"] = long(value["stat"][self.vssIdx]) >> 10
+                        value["vss"] = long(nowData[self.vssIdx]) >> 10
                     else:
-                        value["vss"] = long(value["stat"][self.vssIdx]) >> 20
+                        value["vss"] = long(nowData[self.vssIdx]) >> 20
                 except SystemExit:
                     sys.exit(0)
                 except:
                     value["vss"] = 0
-
-                nowData = value["stat"]
 
                 value["runtime"] = long(
                     SysMgr.uptime - (float(nowData[self.starttimeIdx]) / 100)
@@ -260193,7 +260220,7 @@ function isAutoNamedPlot(name) {{
                 if (
                     not rawDelta
                     and value["utime"] >= 100
-                    and value["stat"][self.nrthreadIdx] == "1"
+                    and nowData[self.nrthreadIdx] == "1"
                 ):
                     value["utime"] = 100
 
@@ -260202,7 +260229,7 @@ function isAutoNamedPlot(name) {{
                 if (
                     not rawDelta
                     and value["stime"] >= 100
-                    and value["stat"][self.nrthreadIdx] == "1"
+                    and nowData[self.nrthreadIdx] == "1"
                 ):
                     value["stime"] = 100
 
@@ -260214,7 +260241,7 @@ function isAutoNamedPlot(name) {{
                 if (
                     not rawDelta
                     and value["ttime"] >= 100
-                    and value["stat"][self.nrthreadIdx] == "1"
+                    and nowData[self.nrthreadIdx] == "1"
                 ):
                     value["ttime"] = 100
                 elif value["ttime"] == 0:
@@ -260249,7 +260276,7 @@ function isAutoNamedPlot(name) {{
                 if (
                     not rawDelta
                     and value["ttime"] + value["btime"] > 100
-                    and value["stat"][self.nrthreadIdx] == "1"
+                    and nowData[self.nrthreadIdx] == "1"
                 ):
                     value["btime"] = 100 - value["ttime"]
             except SystemExit:
@@ -260273,7 +260300,7 @@ function isAutoNamedPlot(name) {{
                     not SysMgr.totalEnable
                     and not rawDelta
                     and value["utime"] >= 100
-                    and value["stat"][self.nrthreadIdx] == "1"
+                    and nowData[self.nrthreadIdx] == "1"
                 ):
                     value["utime"] = 100
                 if SysMgr.floatEnable:
@@ -260286,7 +260313,7 @@ function isAutoNamedPlot(name) {{
                     not SysMgr.totalEnable
                     and not rawDelta
                     and value["stime"] >= 100
-                    and value["stat"][self.nrthreadIdx] == "1"
+                    and nowData[self.nrthreadIdx] == "1"
                 ):
                     value["stime"] = 100
                 if SysMgr.floatEnable:
@@ -260299,7 +260326,7 @@ function isAutoNamedPlot(name) {{
                     not SysMgr.totalEnable
                     and not rawDelta
                     and value["ttime"] >= 100
-                    and value["stat"][self.nrthreadIdx] == "1"
+                    and nowData[self.nrthreadIdx] == "1"
                 ):
                     value["ttime"] = 100
 
@@ -260321,7 +260348,7 @@ function isAutoNamedPlot(name) {{
                     not SysMgr.totalEnable
                     and not rawDelta
                     and value["ttime"] + value["btime"] > 100
-                    and value["stat"][self.nrthreadIdx] == "1"
+                    and nowData[self.nrthreadIdx] == "1"
                 ):
                     value["btime"] = 100 - value["ttime"]
 
