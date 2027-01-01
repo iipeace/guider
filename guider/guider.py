@@ -7498,9 +7498,10 @@ class UtilMgr(object):
     @staticmethod
     def getZipFileMap(path, onlyElf=False):
         try:
-            zfd = SysMgr.getPkg("zipfile", False).ZipFile(path, "r")
-            if not zfd:
+            zipMod = SysMgr.getPkg("zipfile", False)
+            if not zipMod:
                 return {}
+            zfd = zipMod.ZipFile(path, "r")
         except SystemExit:
             sys.exit(0)
         except:
@@ -7510,18 +7511,23 @@ class UtilMgr(object):
             return {}
 
         filemap = {}
-        for item in zfd.filelist:
-            fd = zfd.open(item.filename)
+        try:
+            for item in zfd.filelist:
+                with zfd.open(item.filename) as fd:
+                    if onlyElf:
+                        if not UtilMgr.isElfFile(fd=fd):
+                            continue
 
-            if onlyElf:
-                if not UtilMgr.isElfFile(fd=fd):
-                    continue
-
-            filemap[item.filename] = {
-                "offset": fd._orig_compress_start,
-                "size": item.file_size,
-                "compsize": item.compress_size,
-            }
+                    filemap[item.filename] = {
+                        "offset": fd._orig_compress_start,
+                        "size": item.file_size,
+                        "compsize": item.compress_size,
+                    }
+        finally:
+            try:
+                zfd.close()
+            except Exception:
+                pass
 
         return filemap
 
@@ -10074,9 +10080,10 @@ class UtilMgr(object):
                 ioPkg = SysMgr.getPkg("io", False)
                 if not gzipPkg or not ioPkg:
                     return None
-                raw = gzipPkg.GzipFile(
+                with gzipPkg.GzipFile(
                     fileobj=ioPkg.BytesIO(raw), mode="rb"
-                ).read()
+                ) as _gz:
+                    raw = _gz.read()
 
             extraGlobals = {
                 ("__main__", "ElfAnalyzer"): ElfAnalyzer,
@@ -22446,24 +22453,47 @@ class FunctionAnalyzer(object):
                 offset += maxArgLine
 
                 try:
-                    # arm the alarm to catch a hung addr2line/symbolizer #
-                    signal.alarm(timeout)
-
-                    proc.wait()
-
-                    signal.alarm(0)
+                    # drain stdout/stderr concurrently via communicate() so >64KB
+                    # symbolizer output never deadlocks on the OS pipe buffer #
+                    if sys.version_info >= (3, 3):
+                        outBytes, errBytes = proc.communicate(timeout=timeout)
+                    else:
+                        signal.alarm(timeout)
+                        try:
+                            outBytes, errBytes = proc.communicate()
+                        finally:
+                            signal.alarm(0)
                 except SystemExit:
+                    try:
+                        proc.kill()
+                        proc.communicate()
+                    except Exception:
+                        pass
                     sys.exit(0)
                 except:
+                    try:
+                        proc.kill()
+                        proc.communicate()
+                    except Exception:
+                        pass
                     SysMgr.printWarn(
                         "no response of addr2line for %s" % binPath
                     )
                     continue
 
-                while 1:
-                    addr = (
-                        proc.stdout.readline().decode().replace("\n", "")[2:]
-                    )
+                if errBytes:
+                    for errLine in errBytes.decode(
+                        "utf-8", "replace"
+                    ).splitlines():
+                        if errLine:
+                            SysMgr.printWarn(errLine[errLine.find(":") + 2 :])
+
+                outLines = outBytes.decode("utf-8", "replace").splitlines()
+                lineIdx = 0
+                nOut = len(outLines)
+                while lineIdx < nOut:
+                    addr = outLines[lineIdx][2:]
+                    lineIdx += 1
                     try:
                         addr = hex(long(addr, 16)).rstrip("L")
                     except SystemExit:
@@ -22471,12 +22501,10 @@ class FunctionAnalyzer(object):
                     except:
                         pass
 
-                    symbol = proc.stdout.readline().decode().replace("\n", "")
-                    src = proc.stdout.readline().decode().replace("\n", "")
-
-                    err = proc.stderr.readline().decode().replace("\n", "")
-                    if err:
-                        SysMgr.printWarn(err[err.find(":") + 2 :])
+                    symbol = outLines[lineIdx] if lineIdx < nOut else ""
+                    lineIdx += 1
+                    src = outLines[lineIdx] if lineIdx < nOut else ""
+                    lineIdx += 1
 
                     if _updateSymbol(addr, symbol, src, relocated):
                         break
@@ -33545,7 +33573,7 @@ class LLMMgr(object):
             SysMgr.llmPeriodicInterval = 0
 
     @staticmethod
-    def _postWithRetry(requestsMod, url, maxRetry, **kwargs):
+    def _postWithRetry(requestsMod, url, maxRetry, session=None, **kwargs):
         """POST with bounded retry+backoff for transient failures only.
 
         Retries on connection/timeout errors and 429/5xx status codes
@@ -33561,14 +33589,19 @@ class LLMMgr(object):
         request shape but don't share a common base class."""
         import time as _time
 
+        client = session if session is not None else requestsMod
+        excMod = getattr(requestsMod, "exceptions", None)
+        retryExcs = (
+            (excMod.Timeout, excMod.ConnectionError)
+            if excMod is not None
+            else ()
+        )
+
         lastExc = None
         for attempt in range(maxRetry):
             try:
-                response = requestsMod.post(url, **kwargs)
-            except (
-                requestsMod.exceptions.Timeout,
-                requestsMod.exceptions.ConnectionError,
-            ) as e:
+                response = client.post(url, **kwargs)
+            except retryExcs as e:
                 lastExc = e
                 if attempt < maxRetry - 1:
                     _time.sleep(min(2**attempt, 8))
@@ -33822,6 +33855,20 @@ class LLMMgr(object):
                 return int(maxTokens)
             return self.maxTokens
 
+        @staticmethod
+        def _usesMaxCompletionTokens(model):
+            m = (model or "").lower()
+            return (
+                m.startswith("o1")
+                or m.startswith("o3")
+                or m.startswith("o4")
+                or m.startswith("gpt-5")
+                or "/o1" in m
+                or "/o3" in m
+                or "/o4" in m
+                or "/gpt-5" in m
+            )
+
         def _getHttpSession(self, requestsMod):
             sess = getattr(self, "_httpSession", None)
             if sess is None:
@@ -33834,7 +33881,7 @@ class LLMMgr(object):
             a persistent requests.Session for TCP/TLS connection pooling."""
             sess = self._getHttpSession(requestsMod)
             return LLMMgr._postWithRetry(
-                sess, url, self.maxRetry, **kwargs
+                requestsMod, url, self.maxRetry, session=sess, **kwargs
             )
 
         @staticmethod
@@ -36755,20 +36802,6 @@ class LLMMgr(object):
                 headers["X-Project-Id"] = self.projectId
             return headers
 
-        @staticmethod
-        def _usesMaxCompletionTokens(model):
-            m = (model or "").lower()
-            return (
-                m.startswith("o1")
-                or m.startswith("o3")
-                or m.startswith("o4")
-                or m.startswith("gpt-5")
-                or "/o1" in m
-                or "/o3" in m
-                or "/o4" in m
-                or "/gpt-5" in m
-            )
-
         def _parseOpenAISSEStream(self, response):
             """Parse OpenAI-compatible SSE stream, stream tokens to stdout.
             Returns (text, promptTokens, completionTokens, usageDict) tuple."""
@@ -39508,7 +39541,15 @@ class LLMMgr(object):
                 LLMMgr._getEnvironValue("RAGFORCE")
             )
             ragMinScoreOpt = LLMMgr._getEnvironValue("RAGMINSCORE")
-            ragMinScore = float(ragMinScoreOpt) if ragMinScoreOpt else None
+            ragMinScore = None
+            if ragMinScoreOpt:
+                try:
+                    ragMinScore = float(ragMinScoreOpt)
+                except ValueError:
+                    SysMgr.printWarn(
+                        "invalid RAGMINSCORE value '%s' (ignored)"
+                        % ragMinScoreOpt
+                    )
             ragOnly = LLMMgr._parseBoolValue(
                 LLMMgr._getEnvironValue("RAGONLY")
             )
@@ -63439,15 +63480,17 @@ Commands:
         else:
             SysMgr.parseANRLines(mainContext, res, process=process, ts=ts)
 
-        if "MERGEALLSTACK" in SysMgr.environList:
+        if "MERGEALLSTACK" in SysMgr.environList and len(context) > 1:
             remainContext = context[1].split("----- pid ")[1:]
         else:
             remainContext = []
         for x in remainContext:
             context = x.splitlines()
+            if not context:
+                continue
 
             pid = context[0].split(" ", 1)[0]
-            if context[1].startswith("Cmd line:"):
+            if len(context) > 1 and context[1].startswith("Cmd line:"):
                 process = UtilMgr.lstrip(context[1], "Cmd line:").strip()
             else:
                 process = "?"
@@ -69814,7 +69857,8 @@ Commands:
                     targetList.append(line)
 
             if confData:
-                SysMgr.printInfo("loaded config from '%s'" % fname)
+                if verb:
+                    SysMgr.printInfo("loaded config from '%s'" % fname)
             else:
                 raise Exception("no data")
 
@@ -93948,23 +93992,37 @@ Key Value List:
                 % (outputFile, UtilMgr.convSize2Unit(totalSize))
             )
 
-            f = open(outputFile, "wb")
-            os.chmod(outputFile, 0o666)
-            if compressor:
-                f = compressor.GzipFile(mode="wb", fileobj=f)
+            rawFd = open(outputFile, "wb")
+            gzFd = None
+            try:
+                os.chmod(outputFile, 0o666)
+                if compressor:
+                    gzFd = compressor.GzipFile(mode="wb", fileobj=rawFd)
+                    f = gzFd
+                else:
+                    f = rawFd
 
-            if SysMgr.sysinfoBuffer:
-                magicStr = "%s\n" % SysMgr.magicStr
-                magicStr = magicStr.encode("latin-1")
+                if SysMgr.sysinfoBuffer:
+                    magicStr = "%s\n" % SysMgr.magicStr
+                    magicStr = magicStr.encode("latin-1")
 
-                f.write(magicStr)
+                    f.write(magicStr)
 
-                f.write(encodedInfoData)
+                    f.write(encodedInfoData)
 
-                f.write(magicStr)
+                    f.write(magicStr)
 
-            f.write(encodedTraceData)
-            f.close()
+                f.write(encodedTraceData)
+            finally:
+                if gzFd is not None:
+                    try:
+                        gzFd.close()
+                    except Exception:
+                        pass
+                try:
+                    rawFd.close()
+                except Exception:
+                    pass
 
             fsize = UtilMgr.getFileSizeStr(outputFile)
 
@@ -96173,11 +96231,13 @@ Key Value List:
         ts = time.strftime("%Y-%m-%dT%H:%M:%S")
         uptime = jd.get("system", {}).get("uptime", SysMgr.uptime)
         esc = SysMgr._csvEscape
+        memUnit = "kb" if "KBUNIT" in SysMgr.environList else "mb"
 
         if taskMode:
             if not SysMgr._csvHeaderPrinted:
                 SysMgr.printPipe(
-                    "timestamp,uptime,pid,comm,cpu_pct,rss_mb,vss_mb,read_kb,write_kb",
+                    "timestamp,uptime,pid,comm,cpu_pct,rss_%s,vss_%s,read_kb,write_kb"
+                    % (memUnit, memUnit),
                     trim=False,
                     colorCtl=False,
                 )
@@ -96203,9 +96263,11 @@ Key Value List:
         else:
             if not SysMgr._csvHeaderPrinted:
                 SysMgr.printPipe(
-                    "timestamp,uptime,cpu_total,cpu_user,cpu_kernel,cpu_iowait,"
-                    "mem_avail_mb,mem_free_mb,mem_anon_mb,mem_file_mb,mem_kernel_mb,"
-                    "swap_used_mb,psi_cpu,psi_mem,psi_io",
+                    (
+                        "timestamp,uptime,cpu_total,cpu_user,cpu_kernel,cpu_iowait,"
+                        "mem_avail_{u},mem_free_{u},mem_anon_{u},mem_file_{u},mem_kernel_{u},"
+                        "swap_used_{u},psi_cpu,psi_mem,psi_io"
+                    ).format(u=memUnit),
                     trim=False,
                     colorCtl=False,
                 )
@@ -96259,10 +96321,14 @@ Key Value List:
                         'guider_cpu_usage_percent{mode="%s"} %s' % (k, cpu[k])
                     )
 
+        kbUnit = "KBUNIT" in SysMgr.environList
+        memUnit = "kb" if kbUnit else "mb"
+        memUnitLabel = "KB" if kbUnit else "MB"
+
         mem = jd.get("mem", {}) or {}
         if mem:
-            out.append("# HELP guider_mem_mb Memory metrics in MB")
-            out.append("# TYPE guider_mem_mb gauge")
+            out.append("# HELP guider_mem_%s Memory metrics in %s" % (memUnit, memUnitLabel))
+            out.append("# TYPE guider_mem_%s gauge" % memUnit)
             for k in (
                 "total",
                 "available",
@@ -96273,15 +96339,15 @@ Key Value List:
                 "kernel",
             ):
                 if k in mem and isinstance(mem[k], (int, long, float)):
-                    out.append('guider_mem_mb{type="%s"} %s' % (k, mem[k]))
+                    out.append('guider_mem_%s{type="%s"} %s' % (memUnit, k, mem[k]))
 
         swap = jd.get("swap", {}) or {}
         if swap:
-            out.append("# HELP guider_swap_mb Swap metrics in MB")
-            out.append("# TYPE guider_swap_mb gauge")
+            out.append("# HELP guider_swap_%s Swap metrics in %s" % (memUnit, memUnitLabel))
+            out.append("# TYPE guider_swap_%s gauge" % memUnit)
             for k in ("total", "usage", "free"):
                 if k in swap and isinstance(swap[k], (int, long, float)):
-                    out.append('guider_swap_mb{type="%s"} %s' % (k, swap[k]))
+                    out.append('guider_swap_%s{type="%s"} %s' % (memUnit, k, swap[k]))
 
         psi = jd.get("psi", {}) or {}
         if psi:
@@ -96305,8 +96371,8 @@ Key Value List:
                 "# HELP guider_task_cpu_percent Per-task CPU usage percentage"
             )
             out.append("# TYPE guider_task_cpu_percent gauge")
-            out.append("# HELP guider_task_rss_mb Per-task RSS in MB")
-            out.append("# TYPE guider_task_rss_mb gauge")
+            out.append("# HELP guider_task_rss_%s Per-task RSS in %s" % (memUnit, memUnitLabel))
+            out.append("# TYPE guider_task_rss_%s gauge" % memUnit)
             for pid, pval in procs.items():
                 if not isinstance(pval, dict):
                     continue
@@ -96318,8 +96384,8 @@ Key Value List:
                     )
                 if isinstance(pval.get("rss"), (int, long, float)):
                     out.append(
-                        'guider_task_rss_mb{pid="%s",comm="%s"} %s'
-                        % (_lbl(pid), comm, pval["rss"])
+                        'guider_task_rss_%s{pid="%s",comm="%s"} %s'
+                        % (memUnit, _lbl(pid), comm, pval["rss"])
                     )
 
         return "\n".join(out) + ("\n" if out else "")
@@ -96336,8 +96402,20 @@ Key Value List:
         text = SysMgr.renderPrometheusMetrics(SysMgr.jsonData)
         SysMgr._promLatestMetrics = text
 
-        if target.isdigit():
+        bindHost = "127.0.0.1"
+        port = None
+        if len(targets) >= 2 and str(targets[1]).isdigit():
+            bindHost = str(targets[0]) or "127.0.0.1"
+            port = int(targets[1])
+        elif target.isdigit():
             port = int(target)
+        elif ":" in target:
+            _h, _p = target.rsplit(":", 1)
+            if _p.isdigit():
+                bindHost = _h or "127.0.0.1"
+                port = int(_p)
+
+        if port is not None:
             if not SysMgr._promServerStarted:
                 try:
                     try:
@@ -96373,19 +96451,20 @@ Key Value List:
                     class _ReuseHTTPServer(_hs.HTTPServer):
                         allow_reuse_address = True
 
-                    srv = _ReuseHTTPServer(("0.0.0.0", port), _PromHandler)
+                    srv = _ReuseHTTPServer((bindHost, port), _PromHandler)
                     t = _thMod.Thread(target=srv.serve_forever)
                     t.daemon = True
                     t.start()
                     SysMgr._promServerStarted = True
                     SysMgr._promServerPort = port
                     SysMgr.printInfo(
-                        "Prometheus /metrics listening on 0.0.0.0:%d" % port
+                        "Prometheus /metrics listening on %s:%d"
+                        % (bindHost, port)
                     )
                 except Exception as e:
                     SysMgr.printWarn(
-                        "failed to start Prometheus HTTP server on %s: %s"
-                        % (target, e)
+                        "failed to start Prometheus HTTP server on %s:%d: %s"
+                        % (bindHost, port, e)
                     )
         else:
             tmpPath = "%s.tmp.%d" % (target, os.getpid())
@@ -109041,17 +109120,20 @@ Key Value List:
         if SysMgr.hasMainArg():
             targetList = SysMgr.getMainArgs(False, token)
         elif SysMgr.filterGroup:
-            targetList = ",".join(SysMgr.filterGroup)
+            targetList = []
+            for _item in SysMgr.filterGroup:
+                targetList += UtilMgr.cleanItem(str(_item).split(token), False)
         else:
             targetList = []
 
         if not targetList:
             while 1:
                 l = sys.stdin.readline()
-                if l:
-                    l = l.strip()
-                if not l:
+                if l == "":
                     break
+                l = l.strip()
+                if not l:
+                    continue
                 targetList += UtilMgr.cleanItem(l.split(token), False)
 
         jsonData = {}
@@ -109061,10 +109143,14 @@ Key Value List:
             if SysMgr.jsonEnable:
                 jsonData[s] = sym
             else:
-                SysMgr.printPipe(sym)
+                SysMgr.printPipe(sym, trim=False, colorCtl=False)
 
         if SysMgr.jsonEnable:
-            SysMgr.printPipe(UtilMgr.convDict2Str(jsonData, gpretty=True))
+            SysMgr.printPipe(
+                UtilMgr.convDict2Str(jsonData, gpretty=True),
+                trim=False,
+                colorCtl=False,
+            )
 
     @staticmethod
     def doPrintInfo():
@@ -109127,7 +109213,7 @@ Key Value List:
 
         sep = SysMgr.environList.get("SEP", [","])[0]
 
-        if "PRINTCNT" in SysMgr.environList:
+        if "PRINTCNT" in SysMgr.environList and not SysMgr.jsonEnable:
             print(len(ret))
 
         nrCnt = UtilMgr.getEnvironNum(
@@ -109139,19 +109225,25 @@ Key Value List:
         if SysMgr.hasEnvironVar(["PRINTCOMM", "PRINTCMDLINE"]):
             isCmdline = "PRINTCMDLINE" in SysMgr.environList
             if SysMgr.jsonEnable:
-                print(
-                    {
-                        targetList: SysMgr.getCommList(
-                            ret, isList=True, cmdline=isCmdline
-                        )
-                    }
-                )
+                _jsonMod = SysMgr.getPkg("json")
+                _payload = {
+                    targetList: SysMgr.getCommList(
+                        ret, isList=True, cmdline=isCmdline
+                    )
+                }
+                if "PRINTCNT" in SysMgr.environList:
+                    _payload["count"] = len(ret)
+                print(_jsonMod.dumps(_payload))
             else:
                 print(SysMgr.getCommList(ret, cmdline=isCmdline))
             return
 
         if SysMgr.jsonEnable:
-            print({targetList: ret})
+            _jsonMod = SysMgr.getPkg("json")
+            _payload = {targetList: ret}
+            if "PRINTCNT" in SysMgr.environList:
+                _payload["count"] = len(ret)
+            print(_jsonMod.dumps(_payload))
         else:
             for res in sep.join(ret).split("\\n"):
                 print(res)
@@ -110787,26 +110879,88 @@ Key Value List:
                 runtime = SysMgr.getRuntime()
                 sysStr = ""
 
-            isPrinted = False
-            outStr = ""
+            if SysMgr.jsonEnable:
+                _jsonMod = SysMgr.getPkg("json")
+                _jFiles = []
+                for path, vals in sorted(
+                    fileSummary.items(),
+                    key=lambda e: e[1]["TOTAL"],
+                    reverse=True,
+                ):
+                    if not path:
+                        continue
+                    _procs = {
+                        p: dict(sv) for p, sv in vals.items() if p != "TOTAL"
+                    }
+                    _jFiles.append(
+                        {
+                            "path": path,
+                            "total": vals.get("TOTAL", 0),
+                            "procs": _procs,
+                        }
+                    )
+                _jProcs = []
+                for proc, vals in sorted(
+                    procSummary.items(),
+                    key=lambda e: e[1]["TOTAL"],
+                    reverse=True,
+                ):
+                    _files = {
+                        p: dict(sv) for p, sv in vals.items() if p != "TOTAL"
+                    }
+                    _jProcs.append(
+                        {
+                            "proc": proc,
+                            "total": vals.get("TOTAL", 0),
+                            "files": _files,
+                        }
+                    )
+                SysMgr.printPipe(
+                    _jsonMod.dumps(
+                        {
+                            "type": "watch_top" if isTopMode else "watch_summary",
+                            "time": SysMgr.uptime,
+                            "final": bool(final),
+                            "nrFile": len(fileSummary),
+                            "nrProc": len(procSummary),
+                            "files": _jFiles,
+                            "procs": _jProcs,
+                        }
+                    ),
+                    trim=False,
+                    colorCtl=False,
+                )
+                if isTopMode:
+                    fileSummary.clear()
+                    procSummary.clear()
+                    SysMgr.clearPrint()
+                return
 
-            outStr += "[%s] [Time: %.3f] [%s: %s] [NrFile: %s]%s%s%s\n%s\n" % (
-                title,
-                SysMgr.uptime,
-                timename,
-                runtime,
-                convNum(len(fileSummary)),
-                (
-                    " [nrProc: %s]" % convNum(len(procSummary))
-                    if procSummary
-                    else ""
-                ),
-                sysStr,
-                ioStr,
-                twoLine,
+            isPrinted = False
+            outParts = []
+
+            outParts.append(
+                "[%s] [Time: %.3f] [%s: %s] [NrFile: %s]%s%s%s\n%s\n"
+                % (
+                    title,
+                    SysMgr.uptime,
+                    timename,
+                    runtime,
+                    convNum(len(fileSummary)),
+                    (
+                        " [nrProc: %s]" % convNum(len(procSummary))
+                        if procSummary
+                        else ""
+                    ),
+                    sysStr,
+                    ioStr,
+                    twoLine,
+                )
             )
-            outStr += "{0:<32} {1:<32} {2:<32}\n{3:1}\n".format(
-                "File", "Proc", "Attr", twoLine
+            outParts.append(
+                "{0:<32} {1:<32} {2:<32}\n{3:1}\n".format(
+                    "File", "Proc", "Attr", twoLine
+                )
             )
 
             watchList = SysMgr.fileWatchTotalList
@@ -110821,8 +110975,10 @@ Key Value List:
                 faccess = convNum(vals.get("TOTAL", 0))
                 full = path.rsplit("/", 1)
                 if len(full) == 2:
-                    path = full[0] + "/" + convColor(full[1], "GREEN")
-                outStr += path + " (%s)" % faccess + fsize + "\n"
+                    dispPath = full[0] + "/" + convColor(full[1], "GREEN")
+                else:
+                    dispPath = path
+                outParts.append(dispPath + " (%s)" % faccess + fsize + "\n")
                 isPrinted = True
 
                 if "NOPROC" in SysMgr.environList:
@@ -110832,7 +110988,7 @@ Key Value List:
                     if proc == "TOTAL":
                         continue
 
-                    outStr += "{0:32} {1:32} ".format(" ", proc)
+                    outParts.append("{0:32} {1:32} ".format(" ", proc))
 
                     evtList = []
                     for attr, cnt in sorted(
@@ -110864,13 +111020,15 @@ Key Value List:
                             watchList[path][proc][attr] = cnt
 
                     evtStr = "|".join(evtList)
-                    outStr += "%s\n" % evtStr
-                outStr += oneLine + "\n"
+                    outParts.append("%s\n" % evtStr)
+                outParts.append(oneLine + "\n")
 
             if not fileSummary or not isPrinted:
-                outStr += UtilMgr.NONE_STR + "\n" + oneLine + "\n"
+                outParts.append(UtilMgr.NONE_STR + "\n" + oneLine + "\n")
             elif "NOPROC" in SysMgr.environList:
-                outStr += oneLine + "\n"
+                outParts.append(oneLine + "\n")
+
+            outStr = "".join(outParts)
 
             if isTopMode:
                 if SysMgr.outPath:
@@ -110901,9 +111059,7 @@ Key Value List:
 
                 return
 
-            outStr = ""
-
-            outStr += (
+            procParts = [
                 "[Watch Proc Summary] [Time: %.3f] [%s: %s] [NrProc: %s]\n%s\n"
                 % (
                     SysMgr.uptime,
@@ -110911,21 +111067,20 @@ Key Value List:
                     runtime,
                     convNum(len(procSummary)),
                     twoLine,
-                )
-            )
-
-            outStr += "{0:<32} {1:<32} {2:<32}\n{3:1}\n".format(
-                "Proc", "File", "Attr", twoLine
-            )
+                ),
+                "{0:<32} {1:<32} {2:<32}\n{3:1}\n".format(
+                    "Proc", "File", "Attr", twoLine
+                ),
+            ]
             for proc, vals in sorted(
                 procSummary.items(), key=lambda e: e[1]["TOTAL"], reverse=True
             ):
-                outStr += proc + "\n"
+                procParts.append(proc + "\n")
                 for path, subvals in vals.items():
                     if path == "TOTAL":
                         continue
 
-                    outStr += "{0:32} {1:32}".format(" ", path)
+                    procParts.append("{0:32} {1:32}".format(" ", path))
 
                     evtList = []
                     for attr, cnt in sorted(
@@ -110934,12 +111089,12 @@ Key Value List:
                         evtList.append("%s(%s)" % (attr, convNum(cnt)))
 
                     evtStr = "|".join(evtList)
-                    outStr += " [%s]\n" % evtStr
-                outStr += oneLine + "\n"
+                    procParts.append(" [%s]\n" % evtStr)
+                procParts.append(oneLine + "\n")
 
             if not procSummary:
-                outStr += UtilMgr.NONE_STR + "\n" + oneLine + "\n"
-            SysMgr.printPipe(outStr + "\n")
+                procParts.append(UtilMgr.NONE_STR + "\n" + oneLine + "\n")
+            SysMgr.printPipe("".join(procParts) + "\n")
 
             SysMgr.printPipe("\n")
             SysMgr.doPrint(clear=True)
@@ -119575,103 +119730,109 @@ Key Value List:
                 suffix=False,
             )
 
-            if compType == "base64":
-                outfd = open(outfile, "wb")
-                os.chmod(outfile, 0o666)
+            outfd = None
+            try:
+                if compType == "base64":
+                    outfd = open(outfile, "wb")
+                    os.chmod(outfile, 0o666)
 
-                buf = UtilMgr.encodeBase64(infd.read())
-                wroteSize = outfd.write(buf)
-            elif compType == "zip":
-                outfd = compressor.ZipFile(
-                    outfile, "a", compressor.ZIP_DEFLATED
-                )
-                os.chmod(outfile, 0o666)
-
-                """ optional DEFLATE level (0-9); unset keeps the library default (6). It must be passed to writestr()
-                -- the ZipFile constructor's level is ignored when the entry is added through a ZipInfo with its own
-                compress_type, which is how every file is added below (device-verified). writestr(compresslevel=) exists
-                only on python 3.7+ # verb=True prints the error for a non-numeric value instead of silently falling
-                back to the default level """
-                zipLevel = (
-                    UtilMgr.getEnvironNum(
-                        "COMPLEVEL", False, None, True, isInt=True
+                    buf = UtilMgr.encodeBase64(infd.read())
+                    wroteSize = outfd.write(buf)
+                elif compType == "zip":
+                    outfd = compressor.ZipFile(
+                        outfile, "a", compressor.ZIP_DEFLATED
                     )
-                    if "COMPLEVEL" in SysMgr.environList
-                    else None
-                )
-                if zipLevel is not None and not 0 <= zipLevel <= 9:
-                    SysMgr.printWarn(
-                        "ignored COMPLEVEL %s, it should be 0 to 9" % zipLevel,
-                        True,
+                    os.chmod(outfile, 0o666)
+
+                    """ optional DEFLATE level (0-9); unset keeps the library default (6). It must be passed to writestr()
+                    -- the ZipFile constructor's level is ignored when the entry is added through a ZipInfo with its own
+                    compress_type, which is how every file is added below (device-verified). writestr(compresslevel=) exists
+                    only on python 3.7+ # verb=True prints the error for a non-numeric value instead of silently falling
+                    back to the default level """
+                    zipLevel = (
+                        UtilMgr.getEnvironNum(
+                            "COMPLEVEL", False, None, True, isInt=True
+                        )
+                        if "COMPLEVEL" in SysMgr.environList
+                        else None
                     )
-                    zipLevel = None
-                elif zipLevel is not None and sys.version_info < (3, 7, 0):
-                    SysMgr.printWarn(
-                        "ignored COMPLEVEL, it needs python 3.7 or later",
-                        True,
-                    )
-                    zipLevel = None
+                    if zipLevel is not None and not 0 <= zipLevel <= 9:
+                        SysMgr.printWarn(
+                            "ignored COMPLEVEL %s, it should be 0 to 9"
+                            % zipLevel,
+                            True,
+                        )
+                        zipLevel = None
+                    elif zipLevel is not None and sys.version_info < (3, 7, 0):
+                        SysMgr.printWarn(
+                            "ignored COMPLEVEL, it needs python 3.7 or later",
+                            True,
+                        )
+                        zipLevel = None
 
-                def _add2Zip(outfd, abspath, relpath):
-                    info = compressor.ZipInfo(relpath)
-                    info.compress_type = compressor.ZIP_DEFLATED
+                    def _add2Zip(outfd, abspath, relpath):
+                        info = compressor.ZipInfo(relpath)
+                        info.compress_type = compressor.ZIP_DEFLATED
 
-                    # define file time: ZIP does not support dates before 1980 #
-                    datetime = SysMgr.getPkg("datetime", False)
-                    if datetime:
-                        now = datetime.datetime.now()
-                        threshold = datetime.datetime(1980, 1, 1)
+                        # define file time: ZIP does not support dates before 1980 #
+                        datetime = SysMgr.getPkg("datetime", False)
+                        if datetime:
+                            now = datetime.datetime.now()
+                            threshold = datetime.datetime(1980, 1, 1)
 
-                        if now < threshold:
-                            info.date_time = (1980, 1, 1, 0, 0, 0)
+                            if now < threshold:
+                                info.date_time = (1980, 1, 1, 0, 0, 0)
+                            else:
+                                info.date_time = (
+                                    now.year,
+                                    now.month,
+                                    now.day,
+                                    now.hour,
+                                    now.minute,
+                                    now.second,
+                                )
                         else:
-                            info.date_time = (
-                                now.year,
-                                now.month,
-                                now.day,
-                                now.hour,
-                                now.minute,
-                                now.second,
-                            )
-                    else:
-                        info.date_time = (1980, 1, 1, 0, 0, 0)
+                            info.date_time = (1980, 1, 1, 0, 0, 0)
 
-                    if os.path.isdir(abspath):
-                        outfd.writestr(info, b"")
-                    elif zipLevel is None:
-                        with open(abspath, "rb") as f:
-                            outfd.writestr(info, f.read())
-                    else:
-                        with open(abspath, "rb") as f:
-                            outfd.writestr(
-                                info, f.read(), compresslevel=zipLevel
-                            )
+                        if os.path.isdir(abspath):
+                            outfd.writestr(info, b"")
+                        elif zipLevel is None:
+                            with open(abspath, "rb") as f:
+                                outfd.writestr(info, f.read())
+                        else:
+                            with open(abspath, "rb") as f:
+                                outfd.writestr(
+                                    info, f.read(), compresslevel=zipLevel
+                                )
 
-                for root, dirs, files in os.walk(infile):
-                    for f in files:
-                        fpath = os.path.join(root, f)
-                        relpath = os.path.relpath(fpath, infile)
-                        _add2Zip(outfd, fpath, relpath)
+                    for root, dirs, files in os.walk(infile):
+                        for f in files:
+                            fpath = os.path.join(root, f)
+                            relpath = os.path.relpath(fpath, infile)
+                            _add2Zip(outfd, fpath, relpath)
 
-            else:
-                outfd = compressor.open(outfile, "wb")
-                os.chmod(outfile, 0o666)
+                else:
+                    outfd = compressor.open(outfile, "wb")
+                    os.chmod(outfile, 0o666)
 
-                while 1:
-                    chunk = infd.read(chunkSize)
-                    if not chunk:
-                        outfd.flush()
-                        break
+                    while 1:
+                        chunk = infd.read(chunkSize)
+                        if not chunk:
+                            outfd.flush()
+                            break
 
-                    outfd.write(chunk)
+                        outfd.write(chunk)
 
-                    wroteSize += len(chunk)
-                    UtilMgr.printProgress(wroteSize, fileSize)
-
-            if wroteSize:
-                UtilMgr.deleteProgress()
-
-            outfd.close()
+                        wroteSize += len(chunk)
+                        UtilMgr.printProgress(wroteSize, fileSize)
+            finally:
+                if wroteSize:
+                    UtilMgr.deleteProgress()
+                if outfd is not None:
+                    try:
+                        outfd.close()
+                    except Exception:
+                        pass
             outfileSizeStr = UtilMgr.getFileSizeStr(outfile)
 
             if rm:
@@ -186426,6 +186587,7 @@ class DltAnalyzer(object):
                         fileEnd = startTimeList[fidx - 1]
 
                     if fileEnd < since:
+                        dltObj.dlt_file_free(byref(dltFile), verb)
                         break
 
                     clockTime = time.strftime(
@@ -193576,6 +193738,8 @@ typedef struct {
         nrPalette = len(palette)
         zlib = SysMgr.getPkg("zlib", False)
         hiddenCnt = [0]
+        _convHtml = UtilMgr.convHTMLChar
+        _convNum = UtilMgr.convNum
 
         def _getColor(name):
             # same name always gets the same color #
@@ -193632,8 +193796,7 @@ typedef struct {
                     )
 
                 indent = "    "
-                tagStr = "<g>\n"
-                name = UtilMgr.convHTMLChar(node)
+                name = _convHtml(node)
 
                 # assign color based on diff type (current or inherited) #
                 color = ""
@@ -193668,24 +193831,29 @@ typedef struct {
                     color = _getColor(node)
                     displayName = name
 
-                tagStr += "%s<title>%s (%s samples, %.1f%%)</title>\n" % (
-                    indent,
-                    displayName,
-                    UtilMgr.convNum(cnt),
-                    per,
-                )
-                tagStr += (
+                array.append(
+                    "<g>\n"
+                    "%s<title>%s (%s samples, %.1f%%)</title>\n"
                     '%s<rect x="%.4f%%" y="%s" width="%.4f%%" '
                     'height="%s" fill="%s"/>\n'
-                ) % (indent, pos, height, per, hsize, color)
-                tagStr += '%s<text x="%.4f%%" y="%.2f"></text>\n' % (
-                    indent,
-                    pos + 0.25,
-                    height + 10.5,
+                    '%s<text x="%.4f%%" y="%.2f"></text>\n'
+                    "</g>"
+                    % (
+                        indent,
+                        displayName,
+                        _convNum(cnt),
+                        per,
+                        indent,
+                        pos,
+                        height,
+                        per,
+                        hsize,
+                        color,
+                        indent,
+                        pos + 0.25,
+                        height + 10.5,
+                    )
                 )
-                tagStr += "</g>"
-
-                array.append(tagStr)
 
                 pos += per
 
@@ -205474,19 +205642,23 @@ class ApkAnalyzer(object):
             SysMgr.printErr("not a valid ZIP/APK: '%s'" % self.path, True)
             return
 
-        self._analyze_inventory(entries)
-        self._analyze_manifest(entries, zfd)
-        if not self.noDex and not self.onlyHdr:
-            self._analyze_dex(entries, zfd)
-        if not self.noLib:
-            self._analyze_native_libs(entries, zfd)
-        if not self.noSign:
-            self._analyze_signing(entries, zfd, raw)
-        if not self.noRes and not self.onlyHdr:
-            self._analyze_resources(entries, zfd)
-        self._analyze_build_info(entries, zfd)
-
-        zfd.close()
+        try:
+            self._analyze_inventory(entries)
+            self._analyze_manifest(entries, zfd)
+            if not self.noDex and not self.onlyHdr:
+                self._analyze_dex(entries, zfd)
+            if not self.noLib:
+                self._analyze_native_libs(entries, zfd)
+            if not self.noSign:
+                self._analyze_signing(entries, zfd, raw)
+            if not self.noRes and not self.onlyHdr:
+                self._analyze_resources(entries, zfd)
+            self._analyze_build_info(entries, zfd)
+        finally:
+            try:
+                zfd.close()
+            except Exception:
+                pass
 
         if self.debug:
             self._print_all()
@@ -220045,7 +220217,9 @@ class TaskAnalyzer(object):
                     if prevList in statFileList:
                         _prevByName = {}
                         for proc, pval in statFileList[prevList][res].items():
-                            _prevByName.setdefault(_getProcName(proc), pval)
+                            _prevByName.setdefault(_getProcName(proc), []).append(
+                                pval
+                            )
 
                 for pinfo, value in sorted(procUsage.items()):
                     pname = _getProcName(pinfo)
@@ -220058,16 +220232,19 @@ class TaskAnalyzer(object):
                             continue
 
                         tval = value.get(item, 0)
-                        if pname not in _prevByName:
+                        matches = _prevByName.get(pname)
+                        if not matches:
                             value["diff"] = tval
-                        else:
-                            target = _prevByName[pname]
+                        elif len(matches) == 1:
+                            target = matches[0]
                             if isinstance(tval, list):
                                 value["diff"] = UtilMgr.calcLists(
                                     "sub", tval, target[item]
                                 )
                             else:
                                 value["diff"] = tval - target[item]
+                        else:
+                            pass
 
                 if len(validFlist) == 1:
                     targetStats = statFileList[lfile][res]
@@ -221196,7 +221373,7 @@ class TaskAnalyzer(object):
                 parts = s.split("/")
                 best = 0.0
                 for p in parts:
-                    p = p.strip().rstrip("%MKBGTmkbgt ")
+                    p = p.strip().replace(",", "").rstrip("%MKBGTmkbgt ")
                     if not p:
                         continue
                     try:
@@ -252561,7 +252738,7 @@ function isAutoNamedPlot(name) {{
                 return "", 0
 
             cpu = 0
-            treestr = ""
+            treeParts = []
             initStatus = enable
             convColor = UtilMgr.convColor
             convSize = UtilMgr.convSize2Unit
@@ -252635,14 +252812,16 @@ function isAutoNamedPlot(name) {{
                     if str(pid) not in targets and not UtilMgr.isValidStr(
                         comm, targets
                     ):
-                        treestr += _printTreeNodes(
-                            children,
-                            depth + 1,
-                            targets,
-                            enable,
-                            current,
-                            indent,
-                        )[0]
+                        treeParts.append(
+                            _printTreeNodes(
+                                children,
+                                depth + 1,
+                                targets,
+                                enable,
+                                current,
+                                indent,
+                            )[0]
+                        )
                         continue
                     else:
                         if SysMgr.showAll:
@@ -252650,7 +252829,7 @@ function isAutoNamedPlot(name) {{
                                 pid, depth, targets, current, pindent
                             )
                             if ppid != prevPpid:
-                                treestr += retstr
+                                treeParts.append(retstr)
                             prevPpid = ppid
 
                         enable = True
@@ -252951,7 +253130,7 @@ function isAutoNamedPlot(name) {{
                     nrThread,
                     userInfo,
                 )
-                treestr += "%s- %-22s %s" % (
+                rowStr = "%s- %-22s %s" % (
                     (indent[:-1] + "|") if isLast else indent,
                     procInfo,
                     stats,
@@ -252959,11 +253138,11 @@ function isAutoNamedPlot(name) {{
 
                 nrChild = len(children)
                 if nrChild > 0:
-                    treestr = treestr.rstrip() + " {%s}" % nrChild
+                    rowStr = rowStr.rstrip() + " {%s}" % nrChild
 
-                treestr += "\n%s" % treestrret
+                treeParts.append("%s\n%s" % (rowStr, treestrret))
 
-            return treestr, cpu
+            return "".join(treeParts), cpu
 
         if targets:
             enable = False
@@ -258192,7 +258371,41 @@ function isAutoNamedPlot(name) {{
 
             diffList[irq] = {"total": total - prevTotal, "diff": diffStats}
 
-        totalCnt = sum([x["total"] for x in diffList.values()])
+        totalCnt = sum(x["total"] for x in diffList.values())
+        nrCore = (
+            len(next(iter(diffList.values()))["diff"])
+            if diffList
+            else SysMgr.getNrCore()
+        )
+
+        if SysMgr.jsonEnable:
+            _jsonMod = SysMgr.getPkg("json")
+            _jIrqs = [
+                {
+                    "irq": irq,
+                    "total": data["total"],
+                    "perCore": data["diff"],
+                    "info": self.irqInfo.get(irq, {}).get("info", ""),
+                }
+                for irq, data in sorted(
+                    diffList.items(), key=lambda e: e[1]["total"], reverse=True
+                )
+            ]
+            SysMgr.printPipe(
+                _jsonMod.dumps(
+                    {
+                        "type": "irqtop",
+                        "time": SysMgr.uptime,
+                        "nrIrqs": len(self.irqData),
+                        "total": totalCnt,
+                        "nrCore": nrCore,
+                        "irqs": _jIrqs,
+                    }
+                ),
+                trim=False,
+                colorCtl=False,
+            )
+            return
 
         SysMgr.addPrint(
             (
@@ -258203,19 +258416,16 @@ function isAutoNamedPlot(name) {{
                 SysMgr.uptime,
                 UtilMgr.convNum(len(self.irqData)),
                 UtilMgr.convNum(totalCnt),
-                UtilMgr.convNum(len(list(diffList.values())[0]["diff"])),
+                UtilMgr.convNum(nrCore),
                 twoLine,
             ),
             newline=2,
         )
-        title = "{0:>7} {1:>7} ".format("IRQ", "TOTAL")
-        title += " ".join(
-            [
-                "{0:>5}".format("CPU%s" % core)
-                for core in range(len(list(diffList.values())[0]["diff"]))
-            ]
+        title = "{0:>7} {1:>7} {2} Info".format(
+            "IRQ",
+            "TOTAL",
+            " ".join("{0:>5}".format("CPU%s" % core) for core in range(nrCore)),
         )
-        title += " Info"
         ret = SysMgr.addPrint(title + "\n" + twoLine + "\n", newline=2)
         if not ret:
             return
@@ -258224,13 +258434,12 @@ function isAutoNamedPlot(name) {{
         for irq, data in sorted(
             diffList.items(), key=lambda e: e[1]["total"], reverse=True
         ):
-            statstr = "{0:>7} {1:>7} ".format(
-                irq, UtilMgr.convNum(data["total"])
+            statstr = "{0:>7} {1:>7} {2} {3}\n".format(
+                irq,
+                UtilMgr.convNum(data["total"]),
+                " ".join("{0:>5}".format(stat) for stat in data["diff"]),
+                self.irqInfo[irq]["info"],
             )
-            statstr += " ".join(
-                ["{0:>5}".format(stat) for stat in data["diff"]]
-            )
-            statstr += " %s\n" % (self.irqInfo[irq]["info"])
             ret = SysMgr.addPrint(statstr)
             if not ret:
                 break
@@ -266684,9 +266893,23 @@ function isAutoNamedPlot(name) {{
         cgExcFilter = SysMgr.environList.get("CGEXCFILTER", [])
 
         # add JSON stats #
-        if SysMgr.jsonEnable:
+        _needTaskJson = (
+            SysMgr.jsonEnable
+            or "PROMETHEUS" in SysMgr.environList
+            or (
+                "CSV" in SysMgr.environList
+                and any(
+                    isinstance(v, str) and v.upper() == "TASK"
+                    for v in SysMgr.environList.get("CSV", [])
+                )
+            )
+        )
+        if _needTaskJson:
             jtype = mode.lower()
-            SysMgr.jsonData.setdefault(jtype, {})
+            if SysMgr.jsonEnable:
+                SysMgr.jsonData.setdefault(jtype, {})
+            else:
+                SysMgr.jsonData[jtype] = {}
             jsonData = SysMgr.jsonData[jtype]
 
             # printTopStats() drops these keys from process entries only #
@@ -266883,17 +267106,6 @@ function isAutoNamedPlot(name) {{
                         self.stackTable.pop(idx, None)
 
             # add task data into JSON repo #
-            _needTaskJson = (
-                SysMgr.jsonEnable
-                or "PROMETHEUS" in SysMgr.environList
-                or (
-                    "CSV" in SysMgr.environList
-                    and any(
-                        isinstance(v, str) and v.upper() == "TASK"
-                        for v in SysMgr.environList.get("CSV", [])
-                    )
-                )
-            )
             if _needTaskJson and idx not in jsonData:
                 # skip the keys printTopStats() would drop anyway, so the
                 # snapshot round trip does not convert them #
