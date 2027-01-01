@@ -62961,15 +62961,18 @@ Commands:
         try:
             memBuf, memData = SysMgr.getMemDict("Buffers", True)
 
-            if not free and memData.get("MemAvailable"):
-                sysMemStr = memData["MemAvailable"] << 10
+            # a present MemAvailable of 0 is a real reading (OOM is
+            # imminent), not a missing value to replace with MemFree #
+            memAvail = memData.get("MemAvailable")
+            if not free and memAvail is not None:
+                sysMemStr = memAvail << 10
             elif "MemFree" in memData:
                 sysMemStr = memData["MemFree"] << 10
             else:
                 sysMemStr = 0
 
             try:
-                if sysMemStr != 0:
+                if sysMemStr != 0 or (not free and memAvail is not None):
                     raise Exception()
 
                 for line in memBuf:
@@ -62979,10 +62982,10 @@ Commands:
                     memData[memList[0][:-1]] = long(memList[1])
 
                 sysMemStr = (
-                    memData["MemFree"]
-                    + memData["Inactive(file)"]
-                    + memData["SReclaimable"]
-                    + memData["SwapCached"]
+                    memData.get("MemFree", 0)
+                    + memData.get("Inactive(file)", 0)
+                    + memData.get("SReclaimable", 0)
+                    + memData.get("SwapCached", 0)
                 )
                 sysMemStr = sysMemStr << 10
             except SystemExit:
@@ -257852,36 +257855,48 @@ function isAutoNamedPlot(name) {{
             failedStat.append("MemFree")
 
         # available memory #
+        # availKnown separates a real reading of 0 (or below one display
+        # unit) from a failed collection: only the latter may fall back
+        # to free memory below, and only for this tick. freeMemEnable
+        # is the user's -d a choice, so a transient failure must not
+        # latch it on and hide MemAvailable for the rest of the run #
+        availKnown = False
         try:
             if SysMgr.freeMemEnable:
-                raise Exception()
-
-            # assume MemAvailable #
-            if "MemAvailable" not in memData:
-                memData["MemAvailable"] = (
-                    memData["MemFree"]
-                    + memData["Inactive(file)"]
-                    + memData["SReclaimable"]
-                    + memData["SwapCached"]
-                )
-
-            availMem = memData["MemAvailable"] >> kbshift
-            prevAvailMem = prevMemData.get("MemAvailable", 0)
-            if prevAvailMem:
-                availMemDiff = availMem - (prevAvailMem >> kbshift)
+                availMem = freeMem
+                availMemDiff = freeMemDiff
+                availMemPer = freeMemPer
+                availKnown = True
             else:
-                availMemDiff = 0
+                # assume MemAvailable #
+                if "MemAvailable" not in memData:
+                    if "MemFree" not in memData:
+                        raise Exception("no MemFree")
+                    memData["MemAvailable"] = (
+                        memData["MemFree"]
+                        + memData.get("Inactive(file)", 0)
+                        + memData.get("SReclaimable", 0)
+                        + memData.get("SwapCached", 0)
+                    )
 
-            availMemPer = long(
-                ((effTotalMem - availMem) / float(effTotalMem)) * 100
-            )
-            if availMemPer < 0:
-                availMemPer = 0
+                availMem = memData["MemAvailable"] >> kbshift
+                prevAvailMem = prevMemData.get("MemAvailable", 0)
+                if prevAvailMem:
+                    availMemDiff = availMem - (prevAvailMem >> kbshift)
+                else:
+                    availMemDiff = 0
+
+                availMemPer = long(
+                    ((effTotalMem - availMem) / float(effTotalMem)) * 100
+                )
+                if availMemPer < 0:
+                    availMemPer = 0
+                availKnown = True
         except SystemExit:
             sys.exit(0)
         except:
-            SysMgr.freeMemEnable = True
             availMem = availMemDiff = availMemPer = 0
+            failedStat.append("MemAvail")
 
         # anonymous memory #
         try:
@@ -258212,7 +258227,7 @@ function isAutoNamedPlot(name) {{
                 self.addSysInterval("mem", mn, mv)
 
         # check available memory type #
-        if SysMgr.freeMemEnable:
+        if SysMgr.freeMemEnable or not availKnown:
             memTitle = "MemFre"
         else:
             memTitle = "MemAvl"
@@ -258471,7 +258486,7 @@ function isAutoNamedPlot(name) {{
             netIO = "-/-"
 
         # check available memory #
-        if availMem == 0:
+        if availMem == 0 and not availKnown:
             availMem = freeMem
             availMemDiff = freeMemDiff
             availMemPer = freeMemPer
