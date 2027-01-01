@@ -7113,6 +7113,7 @@ class UtilMgr(object):
         if var not in SysMgr.environList:
             return _sizeChecker
 
+        filters = ""
         try:
             filters = SysMgr.environList[var][0]
             filterCode = filters[0]
@@ -8376,6 +8377,8 @@ class UtilMgr(object):
 
         return final
 
+    _validStrCache = {}
+
     @staticmethod
     def isValidStr(
         string, key=None, inc=False, ignCap=False, byte=False, incAny=False
@@ -8393,41 +8396,65 @@ class UtilMgr(object):
         if ignCap:
             string = string.lower()
 
-        ast = b"*" if byte else "*"
-        strType = bytes if byte else str
+        rules = None
+        cacheKey = None
+        try:
+            if len(key) <= 32:
+                cacheKey = (tuple(key), bool(inc), bool(ignCap), bool(byte))
+                rules = UtilMgr._validStrCache.get(cacheKey)
+        except TypeError:
+            cacheKey = None
 
-        for cond in key:
-            if not cond:
-                continue
+        if rules is None:
+            ast = b"*" if byte else "*"
+            strType = bytes if byte else str
+            built = []
+            for cond in key:
+                if not cond:
+                    continue
+                if not isinstance(cond, strType):
+                    if byte:
+                        cond = (
+                            cond.encode("utf-8", "replace")
+                            if isinstance(cond, str)
+                            else str(cond).encode("utf-8", "replace")
+                        )
+                    else:
+                        cond = str(cond)
+                if ignCap:
+                    cond = cond.lower()
+                if inc:
+                    built.append((1, cond))
+                elif cond == ast:
+                    built.append((0, cond))
+                elif cond.startswith(ast) and cond.endswith(ast):
+                    built.append((1, cond.strip(ast)))
+                elif cond.startswith(ast):
+                    built.append((2, cond[1:]))
+                elif cond.endswith(ast):
+                    built.append((3, cond[:-1]))
+                else:
+                    built.append((4, cond))
+            rules = tuple(built)
+            if cacheKey is not None:
+                if len(UtilMgr._validStrCache) > 512:
+                    UtilMgr._validStrCache.clear()
+                UtilMgr._validStrCache[cacheKey] = rules
 
-            if not isinstance(cond, strType):
-                cond = (
-                    cond.encode("utf-8", "replace")
-                    if byte and isinstance(cond, str)
-                    else str(cond)
-                )
-
-            if ignCap:
-                cond = cond.lower()
-
-            if inc:
-                if cond in string:
+        for mode, val in rules:
+            if mode == 0:
+                return True
+            elif mode == 1:
+                if val in string:
                     return True
-            else:
-                if cond == ast:
+            elif mode == 2:
+                if string.endswith(val):
                     return True
-                elif (
-                    cond.startswith(ast)
-                    and cond.endswith(ast)
-                    and cond.strip(ast) in string
-                ):
+            elif mode == 3:
+                if string.startswith(val):
                     return True
-                elif cond.startswith(ast) and string.endswith(cond[1:]):
-                    return True
-                elif cond.endswith(ast) and string.startswith(cond[:-1]):
-                    return True
-                elif cond == string:
-                    return True
+            elif val == string:
+                return True
 
         return False
 
@@ -14987,6 +15014,8 @@ class NetworkMgr(object):
                         "failed to bind client socket to %s:%s" % (ip, port),
                         reason=True,
                     )
+            if isBound:
+                break
 
         if isBound:
             return True
@@ -15211,7 +15240,7 @@ class NetworkMgr(object):
         if isinstance(message, list):
             if not message:
                 message = "".encode()
-            elif message[0][-1] == "\n":
+            elif message[0].endswith("\n"):
                 message = "".join(message).encode()
             else:
                 message = "\n".join(message).encode()
@@ -15272,8 +15301,7 @@ class NetworkMgr(object):
             sys.exit(0)
         except:
             SysMgr.printErr(
-                "failed to send data to %s:%s as client"
-                % (self.ip, self.port),
+                "failed to send data to %s:%s as client" % (ip, port),
                 True,
             )
             return False
@@ -15542,13 +15570,13 @@ class NetworkMgr(object):
             else:
                 NetworkMgr.setRemoteServer(addr, tcp=True)
         # set server address again #
-        elif SysMgr.remoteServObj:
+        elif isinstance(SysMgr.remoteServObj, NetworkMgr):
             servObj = SysMgr.remoteServObj
             ip = servObj.ip
             port = servObj.port
             NetworkMgr.setRemoteServer("%s:%s" % (ip, port), tcp=True)
 
-        if not SysMgr.remoteServObj:
+        if not isinstance(SysMgr.remoteServObj, NetworkMgr):
             _printErr()
             return None
 
@@ -15857,7 +15885,7 @@ class NetworkMgr(object):
                 anyPort=True,
                 reuse=reuse,
             )
-        if not networkObject.ip and not uds:
+        if not networkObject.socket or (not networkObject.ip and not uds):
             SysMgr.printWarn("failed to set server IP", verb)
             return
 
@@ -31114,6 +31142,64 @@ class LogMgr(object):
 
         SysMgr.updateTimer()
 
+    _RE_TRACE_KV = re.compile(r"(\w+)=(.+?(?=\s\w+=|\Z))")
+
+    @staticmethod
+    def _getMaxLines():
+        val = SysMgr.environList.get("MAXLINES")
+        if not val:
+            return 0
+        try:
+            n = int(val[0])
+            return n if n > 0 else 0
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _parseRagExts():
+        raw = LLMMgr._getEnvironValue("RAGEXT")
+        if not raw:
+            return None
+        exts = set()
+        for tok in str(raw).replace(";", ",").split(","):
+            t = tok.strip().lower()
+            if not t:
+                continue
+            if not t.startswith("."):
+                t = "." + t
+            exts.add(t)
+        return frozenset(exts) if exts else None
+
+    @staticmethod
+    def _chunkTextBoundary(docText, chunkSize, overlap):
+        """Split docText into chunks snapping end boundaries to paragraph/line/word
+        breaks within the trailing 20% of chunkSize."""
+        chunks = []
+        textLen = len(docText)
+        chunkSize = max(1, int(chunkSize))
+        overlap = max(0, min(int(overlap), chunkSize - 1))
+        start = 0
+        while start < textLen:
+            end = min(start + chunkSize, textLen)
+            if end < textLen:
+                snapped = -1
+                for sep, ratio in (("\n\n", 0.5), ("\n", 0.5), (" ", 0.8)):
+                    minEnd = start + int(chunkSize * ratio)
+                    pos = docText.rfind(sep, minEnd, end)
+                    if pos > start:
+                        snapped = pos + (len(sep) if sep == "\n\n" else 0)
+                        break
+                if snapped > start:
+                    end = snapped
+            piece = docText[start:end].strip()
+            if piece:
+                chunks.append(piece)
+            if end >= textLen:
+                break
+            nextStart = end - overlap
+            start = nextStart if nextStart > start else end
+        return chunks
+
     @staticmethod
     def printTrace(
         console=False, targets=None, cb=None, parser=None, main=True
@@ -31185,6 +31271,7 @@ class LogMgr(object):
 
             SysMgr.enableTracing()
 
+            tracePath = ""
             try:
                 eventPath = SysMgr.getTraceEventPath()
                 tracePath = "%s/../trace" % eventPath
@@ -31364,7 +31451,7 @@ class LogMgr(object):
 
             if SysMgr.jsonEnable:
                 # extract key=value pairs from the trailing "etc" field #
-                addAttrs = re.findall(r"(\w+)=(.+?(?=\s\w+=|\Z))", d["etc"])
+                addAttrs = LogMgr._RE_TRACE_KV.findall(d["etc"])
                 for name, val in addAttrs:
                     d[name] = val.rstrip()
 
@@ -31398,6 +31485,13 @@ class LogMgr(object):
                     print(log)
 
             SysMgr.checkLogCond(log, watchcond, refilter)
+            _traceMax = LogMgr._getMaxLines()
+            if _traceMax:
+                _traceEmitted = getattr(LogMgr, "_traceMaxCnt", 0) + 1
+                LogMgr._traceMaxCnt = _traceEmitted
+                if _traceEmitted >= _traceMax:
+                    LogMgr._traceMaxCnt = 0
+                    break
 
         if traceFd:
             try:
@@ -32032,11 +32126,12 @@ class LogMgr(object):
                     else:
                         cur = long(
                             datetime.datetime.strptime(
-                                ltime, "%m-%dT%H:%M:%S.%f"
+                                "2024-" + ltime, "%Y-%m-%dT%H:%M:%S.%f"
                             ).timestamp()
                         )
                     if startDateTime == 0:
                         startDateTime = cur
+                        endDateTime = cur
                     else:
                         endDateTime = cur
                     SysMgr.uptimeDiff = endDateTime - startDateTime
@@ -32159,6 +32254,13 @@ class LogMgr(object):
                     log = UtilMgr.highlightWord(log, word)
 
                 _printLog()
+                _andMax = LogMgr._getMaxLines()
+                if _andMax:
+                    _andCnt = getattr(LogMgr, "_andMaxCnt", 0) + 1
+                    LogMgr._andMaxCnt = _andCnt
+                    if _andCnt >= _andMax:
+                        LogMgr._andMaxCnt = 0
+                        break
 
             if taskObj:
                 SysMgr.drawTimeline(
@@ -32403,176 +32505,263 @@ class LogMgr(object):
             SysMgr.setPipeSize(rdPipe)
 
             pidlen = len(str(SysMgr.maxPid))
-            buf = b""
+            buf = bytearray()
+            bufOff = 0
+            eof = False
+            lastSec = None
+            lastSecStr = ""
+            maxLines = LogMgr._getMaxLines()
+            emittedLines = 0
 
             datetime = SysMgr.getPkg("datetime")
 
-            while 1:
-                if len(buf) < LOGGER_ENTRY_MAX_LEN:
-                    ret = rdPipe.read(LOGGER_ENTRY_MAX_LEN)
-                    if not ret:
-                        if console:
-                            break
+            try:
+                while 1:
+                    avail = len(buf) - bufOff
+                    if avail < LENSTRUCT and not eof:
+                        if bufOff > 0:
+                            del buf[:bufOff]
+                            bufOff = 0
+                        ret = rdPipe.read(LOGGER_ENTRY_MAX_LEN)
+                        if not ret:
+                            if console:
+                                eof = True
+                                if len(buf) - bufOff < LENSTRUCT:
+                                    break
+                            else:
+                                time.sleep(0.1)
+                                continue
                         else:
-                            time.sleep(0.1)
+                            buf.extend(ret)
                             continue
+
+                    if len(buf) - bufOff < LENSTRUCT:
+                        break
+
+                    # parse struct header #
+                    (
+                        logLen,
+                        hdrSize,
+                        pid,
+                        tid,
+                        sec,
+                        nsec,
+                        lid,
+                        uid,
+                    ) = struct.unpack(
+                        "HHiIIIII", buf[bufOff : bufOff + LENSTRUCT]
+                    )
+
+                    # end offset of this entry (header + payload) in buf #
+                    last = logLen + hdrSize
+                    if last < LENSTRUCT:
+                        bufOff += LENSTRUCT
+                        continue
+
+                    # ensure complete payload is buffered before slicing #
+                    while len(buf) - bufOff < last:
+                        if bufOff > 0:
+                            del buf[:bufOff]
+                            bufOff = 0
+                        if eof:
+                            break
+                        ret = rdPipe.read(LOGGER_ENTRY_MAX_LEN)
+                        if not ret:
+                            if console:
+                                eof = True
+                                break
+                            else:
+                                time.sleep(0.1)
+                                continue
+                        buf.extend(ret)
+
+                    if len(buf) - bufOff < last:
+                        break
+
+                    # parse payload: priority(1B) + tag(\0) + msg(\0) #
+                    entryStart = bufOff
+                    bufOff += last
+                    if bufOff > 65536 and bufOff * 2 >= len(buf):
+                        entryView = bytes(buf[entryStart:bufOff])
+                        del buf[:bufOff]
+                        bufOff = 0
+                        entryStart = 0
                     else:
-                        buf += ret
+                        entryView = buf
 
-                # parse struct header #
-                logLen, hdrSize, pid, tid, sec, nsec, lid, uid = struct.unpack(
-                    "HHiIIIII", buf[:LENSTRUCT]
-                )
-
-                # end offset of this entry (header + payload) in buf #
-                last = logLen + hdrSize
-
-                # parse payload: priority(1B) + tag(\0) + msg(\0) #
-                try:
-                    priority = buf[hdrSize]
-                    payload = buf[hdrSize + 1 : last]
-                    payload_str = payload.decode("utf-8")
-                except SystemExit:
-                    sys.exit(0)
-                except:
                     try:
-                        payload = buf[hdrSize + 1 : last]
-                        payload_str = payload.decode(
-                            "latin-1", errors="replace"
+                        priority = entryView[entryStart + hdrSize]
+                        payload = bytes(
+                            entryView[
+                                entryStart + hdrSize + 1 : entryStart + last
+                            ]
                         )
-                        priority = buf[hdrSize] if hdrSize < len(buf) else 0
+                        payload_str = payload.decode("utf-8")
                     except SystemExit:
                         sys.exit(0)
                     except:
-                        buf = buf[last:]
-                        continue
+                        try:
+                            payload = bytes(
+                                entryView[
+                                    entryStart + hdrSize + 1 : entryStart + last
+                                ]
+                            )
+                            payload_str = payload.decode(
+                                "latin-1", errors="replace"
+                            )
+                            priority = (
+                                entryView[entryStart + hdrSize]
+                                if entryStart + hdrSize < len(entryView)
+                                else 0
+                            )
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            continue
 
-                buf = buf[last:]
-
-                # split tag and message at null byte #
-                null_pos = payload_str.find("\0")
-                if null_pos >= 0:
-                    tag = payload_str[:null_pos].rstrip()
-                    msg = payload_str[null_pos + 1 :].rstrip("\0").rstrip()
-                else:
-                    tag = ""
-                    msg = payload_str.rstrip()
-
-                # get level from priority byte #
-                lev = LogMgr.ANDROID_LOG_LEVEL.get(priority, "N/A")[0]
-
-                # check level filter #
-                try:
-                    if levList and levList.get(lev, 0) < levFilter:
-                        continue
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    pass
-
-                if levSet and lev not in levSet:
-                    continue
-
-                if tagFilter and not UtilMgr.isValidStr(tag, tagFilter):
-                    continue
-                elif tagExFilter and UtilMgr.isValidStr(tag, tagExFilter):
-                    continue
-
-                if not UtilMgr.isValidStr(msg, inc=True):
-                    continue
-
-                ltime = datetime.datetime.fromtimestamp(sec).strftime(
-                    "%Y-%m-%dT%H:%M:%S"
-                )
-                ltime += "." + "%03d" % (nsec / 1000000)
-
-                if onlyMsg:
-                    log = msg.rstrip()
-                    if SysMgr.outPath and console:
-                        print(log)
-                    SysMgr.printPipe(log)
-                    SysMgr.checkLogCond(log, watchcond, refilter)
-                    continue
-
-                pcomm = " "
-                if pid:
-                    if SysMgr.cmdlineEnable:
-                        pcomm = SysMgr.getCmdline(pid, cache=True, default=" ")
+                    # split tag and message at null byte #
+                    null_pos = payload_str.find("\0")
+                    if null_pos >= 0:
+                        tag = payload_str[:null_pos].rstrip()
+                        msg = payload_str[null_pos + 1 :].rstrip("\0").rstrip()
                     else:
-                        pcomm = SysMgr.getComm(
-                            pid, cache=True, save=True, default=" "
-                        )
+                        tag = ""
+                        msg = payload_str.rstrip()
 
-                if commFilter and not UtilMgr.isValidStr(pcomm, commFilter):
-                    continue
-                elif commExFilter and UtilMgr.isValidStr(pcomm, commExFilter):
-                    continue
+                    # get level from priority byte #
+                    lev = LogMgr.ANDROID_LOG_LEVEL.get(priority, "N/A")[0]
 
-                # ERROR/FATAL levels always pass; otherwise require a match
-                # against the critical-pattern regex #
-                if onlyCritical and lev not in ("E", "F"):
-                    if not criticalRe.search(msg) and not criticalRe.search(
-                        tag
+                    # check level filter #
+                    try:
+                        if levList and levList.get(lev, 0) < levFilter:
+                            continue
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        pass
+
+                    if levSet and lev not in levSet:
+                        continue
+
+                    if tagFilter and not UtilMgr.isValidStr(tag, tagFilter):
+                        continue
+                    elif tagExFilter and UtilMgr.isValidStr(tag, tagExFilter):
+                        continue
+
+                    if not UtilMgr.isValidStr(msg, inc=True):
+                        continue
+
+                    if sec != lastSec:
+                        lastSec = sec
+                        lastSecStr = datetime.datetime.fromtimestamp(
+                            sec
+                        ).strftime("%Y-%m-%dT%H:%M:%S")
+                    ltime = lastSecStr + "." + "%03d" % (nsec / 1000000)
+
+                    if onlyMsg:
+                        log = msg.rstrip()
+                        if SysMgr.outPath and console:
+                            print(log)
+                        SysMgr.printPipe(log)
+                        SysMgr.checkLogCond(log, watchcond, refilter)
+                        emittedLines += 1
+                        if maxLines and emittedLines >= maxLines:
+                            break
+                        continue
+
+                    pcomm = " "
+                    if pid:
+                        if SysMgr.cmdlineEnable:
+                            pcomm = SysMgr.getCmdline(
+                                pid, cache=True, default=" "
+                            )
+                        else:
+                            pcomm = SysMgr.getComm(
+                                pid, cache=True, save=True, default=" "
+                            )
+
+                    if commFilter and not UtilMgr.isValidStr(
+                        pcomm, commFilter
+                    ):
+                        continue
+                    elif commExFilter and UtilMgr.isValidStr(
+                        pcomm, commExFilter
                     ):
                         continue
 
-                proc = "{0:>16}({1:>{pidlen}})".format(
-                    pcomm, pid, pidlen=pidlen
-                )
+                    # ERROR/FATAL levels always pass; otherwise require a match
+                    # against the critical-pattern regex #
+                    if onlyCritical and lev not in ("E", "F"):
+                        if not criticalRe.search(
+                            msg
+                        ) and not criticalRe.search(tag):
+                            continue
 
-                tcomm = ""
-                thread = ""
-                if not SysMgr.processEnable:
-                    if tid:
-                        if SysMgr.cmdlineEnable:
-                            tcomm = SysMgr.getCmdline(
-                                tid, cache=True, default=" "
-                            )
-                        else:
-                            tcomm = SysMgr.getComm(
-                                tid, cache=True, save=True, default=" "
-                            )
-                    else:
-                        tcomm = " "
-
-                    if not SysMgr.jsonEnable:
-                        thread = "{0:>16}({1:>{pidlen}})".format(
-                            tcomm, tid, pidlen=pidlen
-                        )
-                        proc += "->" + thread
-
-                if SysMgr.jsonEnable:
-                    msgDict = {
-                        "pid": pid,
-                        "tid": tid,
-                        "level": lev,
-                        "tag": tag,
-                        "tcomm": tcomm,
-                        "pcomm": pcomm,
-                        "message": msg,
-                    }
-                    if not noTime:
-                        msgDict["time"] = ltime
-                    log = UtilMgr.convDict2Str(msgDict, pretty=not console)
-                else:
-                    lcolor = colorList.get(lev)
-                    tstr = "" if noTime else ltime
-                    log = "%s %s %s %s" % (
-                        tstr,
-                        proc,
-                        UtilMgr.convColor(lev, lcolor),
-                        UtilMgr.convColor(msg, lcolor),
+                    proc = "{0:>16}({1:>{pidlen}})".format(
+                        pcomm, pid, pidlen=pidlen
                     )
 
-                for word in highFilter:
-                    log = UtilMgr.highlightWord(log, word)
+                    tcomm = ""
+                    thread = ""
+                    if not SysMgr.processEnable:
+                        if tid:
+                            if SysMgr.cmdlineEnable:
+                                tcomm = SysMgr.getCmdline(
+                                    tid, cache=True, default=" "
+                                )
+                            else:
+                                tcomm = SysMgr.getComm(
+                                    tid, cache=True, save=True, default=" "
+                                )
+                        else:
+                            tcomm = " "
 
-                if SysMgr.outPath and console:
-                    print(log)
+                        if not SysMgr.jsonEnable:
+                            thread = "{0:>16}({1:>{pidlen}})".format(
+                                tcomm, tid, pidlen=pidlen
+                            )
+                            proc += "->" + thread
 
-                SysMgr.printPipe(log)
+                    if SysMgr.jsonEnable:
+                        msgDict = {
+                            "pid": pid,
+                            "tid": tid,
+                            "level": lev,
+                            "tag": tag,
+                            "tcomm": tcomm,
+                            "pcomm": pcomm,
+                            "message": msg,
+                        }
+                        if not noTime:
+                            msgDict["time"] = ltime
+                        log = UtilMgr.convDict2Str(msgDict, pretty=not console)
+                    else:
+                        lcolor = colorList.get(lev)
+                        tstr = "" if noTime else ltime
+                        log = "%s %s %s %s" % (
+                            tstr,
+                            proc,
+                            UtilMgr.convColor(lev, lcolor),
+                            UtilMgr.convColor(msg, lcolor),
+                        )
 
-                SysMgr.checkLogCond(log, watchcond, refilter)
+                    for word in highFilter:
+                        log = UtilMgr.highlightWord(log, word)
+
+                    if SysMgr.outPath and console:
+                        print(log)
+
+                    SysMgr.printPipe(log)
+
+                    SysMgr.checkLogCond(log, watchcond, refilter)
+                    emittedLines += 1
+                    if maxLines and emittedLines >= maxLines:
+                        break
+            finally:
+                try:
+                    rdPipe.close()
+                except Exception:
+                    pass
 
         # child branch (forked logcat -B process) #
         elif pid == 0:
@@ -32848,6 +33037,8 @@ class LogMgr(object):
             systemdObj.sd_journal_seek_tail(jrl)
 
         table = {}
+        maxLines = LogMgr._getMaxLines()
+        emittedLines = 0
 
         SysMgr.printPipe("\n")
 
@@ -32981,6 +33172,9 @@ class LogMgr(object):
                         SysMgr.printPipe(output, flush=True)
 
                         SysMgr.checkLogCond(decstr, watchcond, refilter)
+                        emittedLines += 1
+                        if maxLines and emittedLines >= maxLines:
+                            break
                     except SystemExit:
                         sys.exit(0)
                     except:
@@ -33217,6 +33411,8 @@ class LogMgr(object):
         td = len(str(SysMgr.getUptime()).split(".", 1)[0])
 
         # read from /dev/kmsg directly #
+        kmsgMaxLines = LogMgr._getMaxLines()
+        kmsgEmitted = 0
         while 1:
             jsonResult = {}
             log = SysMgr.kmsgFd.readline()
@@ -33302,6 +33498,9 @@ class LogMgr(object):
                 SysMgr.printPipe(log.rstrip())
 
             SysMgr.checkLogCond(log, watchcond, refilter)
+            kmsgEmitted += 1
+            if kmsgMaxLines and kmsgEmitted >= kmsgMaxLines:
+                break
 
     @staticmethod
     def doLogTrace(msg=None, level=None):
@@ -33322,6 +33521,7 @@ class LogMgr(object):
 
         SysMgr.enableTracing()
 
+        tracePath = ""
         try:
             if not SysMgr.traceFd:
                 tracePath = "%s/../trace_marker" % SysMgr.getTraceEventPath()
@@ -38145,13 +38345,15 @@ class LLMMgr(object):
         return kwargs
 
     @staticmethod
-    def _computeDocsFingerprint(ragDocs):
+    def _computeDocsFingerprint(ragDocs, ragExts=None):
         """
         Build a fingerprint of a RAG source path (file or directory) from
         each member file's (relative path, mtime, size), so a saved index
         can detect that its source docs changed since it was built.
         """
         try:
+            if ragExts is None:
+                ragExts = LogMgr._parseRagExts()
             entries = []
             if os.path.isdir(ragDocs):
                 import glob as _glob
@@ -38162,6 +38364,10 @@ class LLMMgr(object):
                     )
                 ):
                     if os.path.isfile(fpath):
+                        if ragExts is not None:
+                            _, _ext = os.path.splitext(fpath.lower())
+                            if _ext not in ragExts:
+                                continue
                         st = os.stat(fpath)
                         entries.append(
                             "{0}:{1}:{2}".format(
@@ -39692,6 +39898,7 @@ class LLMMgr(object):
                     except Exception:
                         return True
 
+                ragExts = LogMgr._parseRagExts()
                 docEntries = []  # [(source_label, text)]
                 if os.path.isdir(ragDocs):
                     for fpath in sorted(
@@ -39704,6 +39911,10 @@ class LLMMgr(object):
                         rel = os.path.relpath(fpath, ragDocs)
                         if "/.git/" in ("/" + rel.replace("\\", "/") + "/"):
                             continue
+                        if ragExts is not None:
+                            _, _ext = os.path.splitext(fpath.lower())
+                            if _ext not in ragExts:
+                                continue
                         if _isBinaryFile(fpath):
                             continue
                         try:
@@ -39724,20 +39935,15 @@ class LLMMgr(object):
                     ) as f:
                         docEntries.append((os.path.basename(ragDocs), f.read()))
 
-                # Chunk text per file with source attribution
+                # Boundary-aware chunking per file with source attribution
                 chunks = []
                 chunkSources = []
-                step = max(1, chunkSize - overlap)
                 for srcLabel, docText in docEntries:
-                    start = 0
-                    textLen = len(docText)
-                    while start < textLen:
-                        end = min(start + chunkSize, textLen)
-                        chunk = docText[start:end].strip()
-                        if chunk:
-                            chunks.append(chunk)
-                            chunkSources.append(srcLabel)
-                        start += step
+                    for chunk in LogMgr._chunkTextBoundary(
+                        docText, chunkSize, overlap
+                    ):
+                        chunks.append(chunk)
+                        chunkSources.append(srcLabel)
 
                 SysMgr.printInfo(
                     "chunked into {0} pieces across {1} file(s) (size={2}, overlap={3})".format(
@@ -48934,12 +49140,17 @@ class AndroidMgr(object):
                 pobj.wait()
 
             SysMgr.printFd = finalOutFd = open(finalOutFile, "wb")
-            for f in outFileList:
-                if not os.path.exists(f):
-                    continue
-                SysMgr.copyFile(
-                    f, None, backup=False, rperm="rb", newFd=finalOutFd
-                )
+            try:
+                for f in outFileList:
+                    if not os.path.exists(f):
+                        continue
+                    SysMgr.copyFile(
+                        f, None, backup=False, rperm="rb", newFd=finalOutFd
+                    )
+                finalOutFd.flush()
+            finally:
+                finalOutFd.close()
+                SysMgr.printFd = None
             SysMgr.removeFiles(outFileList, verb=False)
 
             SysMgr.printInfo(
@@ -52346,6 +52557,7 @@ trigger_config {
                     else:
                         time.sleep(0.1)
 
+            recPid = 0
             try:
                 procObj.stdin.write(config)
                 procObj.stdin.close()
@@ -52453,6 +52665,15 @@ trigger_config {
 
                 if recPid and not javaTarget:
                     SysMgr.sendSignalProcs(signal.SIGINT, [recPid], verb=False)
+                for _st in (
+                    getattr(procObj, "stdout", None),
+                    getattr(procObj, "stderr", None),
+                ):
+                    try:
+                        if _st:
+                            _st.close()
+                    except Exception:
+                        pass
 
                 dlist = (
                     True
@@ -53340,6 +53561,7 @@ trigger_config {
             )
             if not ret:
                 _printErr("failed to report from '%s'" % outPath)
+                return -1
 
             if "SAVESAMPLE" in SysMgr.environList:
                 sampleOutPath = outPath + ".sample"
@@ -53352,12 +53574,14 @@ trigger_config {
                     else:
                         gzip = SysMgr.getPkg("gzip")
                         f = gzip.open(sampleOutPath, "wb")
-                    while 1:
-                        l = ret.read(chunk)
-                        if not l:
-                            break
-                        f.write(l.encode())
-                    f.close()
+                    try:
+                        while 1:
+                            l = ret.read(chunk)
+                            if not l:
+                                break
+                            f.write(l.encode())
+                    finally:
+                        f.close()
 
                     _printInfo(
                         "saved the sample file '%s%s'"
@@ -53401,6 +53625,8 @@ trigger_config {
                 fd = SysMgr.getCompFd(path)
                 if fd:
                     compressed = True
+                elif sys.version_info >= (3, 0):
+                    fd = open(path, "r", encoding="utf-8", errors="replace")
                 else:
                     fd = open(path)
 
@@ -53419,6 +53645,12 @@ trigger_config {
                         "failed to read samples from '%s'" % realpath, True
                     )
                     return -1
+                finally:
+                    try:
+                        if fd:
+                            fd.close()
+                    except Exception:
+                        pass
         except SystemExit:
             sys.exit(0)
         except:
@@ -57589,8 +57821,14 @@ class RetraceMgr(object):
     @staticmethod
     def retraceStackFile(path, mappings):
         try:
-            for line in open(path):
-                yield RetraceMgr.retraceStackLine(line, mappings)
+            _rf = (
+                open(path, "r", encoding="utf-8", errors="replace")
+                if sys.version_info >= (3, 0)
+                else open(path, "r")
+            )
+            with _rf as fd:
+                for line in fd:
+                    yield RetraceMgr.retraceStackLine(line, mappings)
         except SystemExit:
             sys.exit(0)
         except GeneratorExit:
@@ -96639,6 +96877,8 @@ Key Value List:
             v = float(cpu.get("total", 0) or 0)
             metrics.append(("CPU%", v, 100.0, _fmt(v, "%")))
 
+        memUnit = "KB" if "KBUNIT" in SysMgr.environList else "MB"
+
         mem = jsonData.get("mem", {}) or {}
         if mem:
             v = float(mem.get("available", 0) or 0)
@@ -96646,13 +96886,13 @@ Key Value List:
             total = float(SysMgr.graphInfoCache.get("memTotal", 0) or v or 1)
             if total > balloon > 0:
                 total -= balloon
-            metrics.append(("MEM", v, total, _fmt(v, "MB")))
+            metrics.append(("MEM", v, total, _fmt(v, memUnit)))
 
         swap = jsonData.get("swap", {}) or {}
         swapTotal = float(SysMgr.graphInfoCache.get("swapTotal", 0) or 0)
         if swap and swapTotal > 0:
             v = float(swap.get("usage", 0) or 0)
-            metrics.append(("SWAP", v, swapTotal, _fmt(v, "MB")))
+            metrics.append(("SWAP", v, swapTotal, _fmt(v, memUnit)))
 
         gpu = jsonData.get("gpu", {}) or {}
         for devname in sorted(gpu.keys()):
@@ -96708,7 +96948,7 @@ Key Value List:
             unit = (
                 "%"
                 if label in ("CPU%",) or label.startswith("GPU/")
-                else ("MB" if label in ("MEM", "SWAP") else "KB")
+                else (memUnit if label in ("MEM", "SWAP") else "KB")
             )
 
             # scale: fixed for CPU/MEM/SWAP/GPU, dynamic (hist max) for BLK/NET #
@@ -101008,7 +101248,7 @@ Key Value List:
 
             ret = DbusMgr.runDbusSnooper(mode=cmd)
 
-            if SysMgr.jsonEnable:
+            if SysMgr.jsonEnable and ret is not None:
                 SysMgr.printPipe(UtilMgr.convDict2Str(ret, gpretty=True))
 
         elif SysMgr.isPrintLogMode():
@@ -102646,7 +102886,8 @@ Key Value List:
         verb=True,
         path=None,
     ):
-        if not netObj:
+        ownedNetObj = not netObj
+        if ownedNetObj:
             if path:
                 netObj = NetworkMgr(
                     "client", path=path, uds=True, udsStream=False
@@ -102695,80 +102936,87 @@ Key Value List:
         else:
             procInfo = ""
 
-        for item in event:
-            try:
-                netObj.request = item
-                ret = netObj.send(
-                    "%s%s" % (item, ("@%s" % uptime) if uptime else "")
-                )
-                if not ret:
-                    raise Exception("send error")
+        try:
+            for item in event:
+                try:
+                    netObj.request = item
+                    ret = netObj.send(
+                        "%s%s" % (item, ("@%s" % uptime) if uptime else "")
+                    )
+                    if not ret:
+                        raise Exception("send error")
 
-                SysMgr.printInfo(
-                    "sent event '%s' to %s%s" % (item, cliInfo, procInfo)
-                )
-
-                if not (
-                    item.startswith(("EVENT_CMD_GETDUMP", "EVENT_CMD_GETSUM"))
-                    or item == "EVENT_CMD_GETINFO"
-                ):
-                    continue
-
-                # TODO: handle UDS socket #
-                if path:
-                    raise Exception("no support UDS socket")
-
-                if not SysMgr.localServObj:
-                    NetworkMgr.setServerNetwork(
-                        None, None, reuse=False, weakPort=True
+                    SysMgr.printInfo(
+                        "sent event '%s' to %s%s" % (item, cliInfo, procInfo)
                     )
 
-                data = NetworkMgr.recvData(netObj, SysMgr.localServObj.ip)
-                if data:
-                    data = data.decode()
-                else:
-                    raise Exception("no data")
+                    if not (
+                        item.startswith(("EVENT_CMD_GETDUMP", "EVENT_CMD_GETSUM"))
+                        or item == "EVENT_CMD_GETINFO"
+                    ):
+                        continue
 
-                if not verb:
+                    # TODO: handle UDS socket #
+                    if path:
+                        raise Exception("no support UDS socket")
+
+                    if not SysMgr.localServObj:
+                        NetworkMgr.setServerNetwork(
+                            None, None, reuse=False, weakPort=True
+                        )
+
+                    data = NetworkMgr.recvData(netObj, SysMgr.localServObj.ip)
+                    if data:
+                        data = data.decode()
+                    else:
+                        raise Exception("no data")
+
+                    if not verb:
+                        return data
+
+                    if (
+                        item.startswith("EVENT_CMD_GETDUMP")
+                        or item == "EVENT_CMD_GETINFO"
+                    ):
+                        SysMgr.printPipe(data, pager=False)
+                    else:
+                        try:
+                            data = data.replace("\n\n", "NEWSTAT\n\n")
+                            if "CLEANCHAR" in SysMgr.environList:
+                                data = data.replace(
+                                    "[Top Info] ", "NEWSTAT[Top Info] "
+                                )
+
+                            SysMgr.procBuffer = data.split("NEWSTAT")
+                            TaskAnalyzer.getSummaryData(None, update=True)
+
+                            SysMgr.reorderProcBuffer(SysMgr.procBuffer)
+
+                            TaskAnalyzer.printIntervalUsage(current=False)
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            SysMgr.printErr("failed to print summary", True)
+
                     return data
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    SysMgr.printWarn(
+                        "failed to send event '%s' to %s%s"
+                        % (item, cliInfo, procInfo),
+                        True,
+                        True,
+                    )
+                    return None
 
-                if (
-                    item.startswith("EVENT_CMD_GETDUMP")
-                    or item == "EVENT_CMD_GETINFO"
-                ):
-                    SysMgr.printPipe(data, pager=False)
-                else:
-                    try:
-                        data = data.replace("\n\n", "NEWSTAT\n\n")
-                        if "CLEANCHAR" in SysMgr.environList:
-                            data = data.replace(
-                                "[Top Info] ", "NEWSTAT[Top Info] "
-                            )
-
-                        SysMgr.procBuffer = data.split("NEWSTAT")
-                        TaskAnalyzer.getSummaryData(None, update=True)
-
-                        SysMgr.reorderProcBuffer(SysMgr.procBuffer)
-
-                        TaskAnalyzer.printIntervalUsage(current=False)
-                    except SystemExit:
-                        sys.exit(0)
-                    except:
-                        SysMgr.printErr("failed to print summary", True)
-
-                return data
-            except SystemExit:
-                sys.exit(0)
-            except:
-                SysMgr.printWarn(
-                    "failed to send event '%s' to %s%s"
-                    % (item, cliInfo, procInfo),
-                    True,
-                    True,
-                )
-                return None
-
-        return True
+            return True
+        finally:
+            if ownedNetObj and netObj:
+                try:
+                    netObj.close()
+                except Exception:
+                    pass
 
     @staticmethod
     def updateBgProcs(cache=False):
@@ -106312,16 +106560,21 @@ Key Value List:
                 SysMgr.setSignal(signal.SIGCHLD, signal.SIG_DFL)
 
                 printFlag = SysMgr.getPrintFlag()
+                procObj = None
+                nullFd = None
                 if printFlag:
                     procOut = subprocess.PIPE
+                    procErr = subprocess.STDOUT
                 else:
-                    procOut = open(SysMgr.nullPath, "wb")
+                    nullFd = open(SysMgr.nullPath, "wb")
+                    procOut = nullFd
+                    procErr = nullFd
 
                 procObj = subprocess.Popen(
                     value,
                     shell=True,
                     stdout=procOut,
-                    stderr=procOut,
+                    stderr=procErr,
                     env=myEnv,
                     bufsize=0,
                     preexec_fn=os.setsid,
@@ -106334,8 +106587,6 @@ Key Value List:
                 listenFds = []
                 if procObj.stdout:
                     listenFds.append(procObj.stdout)
-                if procObj.stderr:
-                    listenFds.append(procObj.stderr)
                 if connObj.socket:
                     listenFds.append(connObj.socket)
 
@@ -106354,19 +106605,18 @@ Key Value List:
                             if robj == connObj.socket:
                                 raise Exception()
 
-                            while 1:
-                                if readChunkSize:
-                                    output = robj.read(readChunkSize)
-                                else:
-                                    output = robj.readline()
+                            if readChunkSize:
+                                output = robj.read(readChunkSize)
+                            else:
+                                output = robj.readline()
 
-                                if output == b"\n":
-                                    continue
-                                elif output and len(output) > 0:
-                                    if not connObj.write(output):
-                                        raise Exception()
-                                else:
-                                    break
+                            if output == b"\n":
+                                continue
+                            elif output and len(output) > 0:
+                                if not connObj.write(output):
+                                    raise Exception()
+                            else:
+                                raise Exception()
                     except:
                         break
 
@@ -106379,10 +106629,21 @@ Key Value List:
                     "failed to execute '%s' from %s" % (value, addr), True
                 )
             finally:
+                if procObj is not None:
+                    try:
+                        SysMgr.killProcGroup(procObj.pid, signal.SIGKILL)
+                    except:
+                        pass
+                if nullFd is not None:
+                    try:
+                        nullFd.close()
+                    except:
+                        pass
                 try:
-                    SysMgr.killProcGroup(procObj.pid, signal.SIGKILL)
-
                     connObj.socket.shutdown(socket.SHUT_RDWR)
+                except:
+                    pass
+                try:
                     connObj.close()
                 except:
                     pass
@@ -106614,10 +106875,10 @@ Key Value List:
                     except:
                         pass
 
-                    if cliObj.connected:
+                    if cliObj and cliObj.connected:
                         cliObj.close()
-
-                    cliObj.connected = False
+                    if cliObj:
+                        cliObj.connected = False
 
                     time.sleep(1)
 
@@ -106716,35 +106977,36 @@ Key Value List:
                 return
 
             pid = 0
-            for name, value in eventHandlers.items():
-                if "command" in value:
-                    for cmd in value["command"]:
-                        SysMgr.printInfo(
-                            "execute '%s' via %s event" % (cmd, event)
-                        )
+            evCfg = eventHandlers[event]
+            if "command" in evCfg:
+                for cmd in evCfg["command"]:
+                    SysMgr.printInfo(
+                        "execute '%s' via %s event" % (cmd, event)
+                    )
 
-                        pid = SysMgr.createProcess(cmd)
-                        if pid == 0:
-                            sys.exit(0)
+                    pid = SysMgr.createProcess(cmd)
+                    if pid == 0:
+                        sys.exit(0)
 
-                if "handler" in value:
-                    for value in value["handler"]:
-                        SysMgr.printInfo(
-                            "call '%s' via %s event" % (value, event)
-                        )
+            if "handler" in evCfg:
+                for handlerStr in evCfg["handler"]:
+                    SysMgr.printInfo(
+                        "call '%s' via %s event" % (handlerStr, event)
+                    )
 
-                        pid = SysMgr.createProcess()
-                        if pid != 0:
-                            continue
+                    pid = SysMgr.createProcess()
+                    if pid != 0:
+                        continue
 
-                        cmd = value.split(":")
-                        path, func = cmd[:2]
-                        if len(cmd) > 2:
-                            argset = cmd[2:]
-                        else:
-                            argset = []
+                    cmd = handlerStr.split(":")
+                    path, func = cmd[:2]
+                    if len(cmd) > 2:
+                        argset = cmd[2:]
+                    else:
+                        argset = []
 
-                        res = UtilMgr.callPyFunc(path, func, argset)
+                    UtilMgr.callPyFunc(path, func, argset)
+                    sys.exit(0)
 
             if pid != 0:
                 SysMgr.waitChild()
@@ -106836,8 +107098,8 @@ Key Value List:
             req = connObj.recvfrom()
 
             if isinstance(req, tuple):
-                if req[0] == "":
-                    return
+                if not req[0]:
+                    return False
 
                 message = UtilMgr.safeDecode(req[0])
 
@@ -107009,12 +107271,12 @@ Key Value List:
         connMan = NetworkMgr.setServerNetwork(
             ip, port, force=True, blocking=True, tcp=True
         )
+        if not connMan:
+            return
         serverstr = "%s:%s" % (
             SysMgr.localServObj.ip,
             SysMgr.localServObj.port,
         )
-        if not connMan:
-            return
 
         if SysMgr.remoteServObj:
             threadObj = SysMgr.getPkg("threading")
@@ -107071,8 +107333,18 @@ Key Value List:
                 "server", addr[0], addr[1], tcp=True, bind=False
             )
             if not connObj.ip:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                connObj.close()
                 continue
 
+            if connObj.socket and connObj.socket is not sock:
+                try:
+                    connObj.socket.close()
+                except Exception:
+                    pass
             connObj.socket = sock
             connObj.fileno = sock.fileno()
 
@@ -107397,7 +107669,12 @@ Key Value List:
                                 break
                             continue
                         elif not output:
-                            cmdPipeList.pop(robj, None)
+                            popped = cmdPipeList.pop(robj, None)
+                            if popped and popped[1]:
+                                try:
+                                    popped[1].close()
+                                except Exception:
+                                    pass
                             break
 
                         if len(cmdPipeList) == 1:
@@ -112840,12 +113117,12 @@ Key Value List:
                 else "?"
             )
             dir1 = (
-                convSize(dict1[name1]["_nrDir_"])
+                UtilMgr.convNum(dict1[name1]["_nrDir_"])
                 if "_nrDir_" in dict1[name1]
                 else "?"
             )
             file1 = (
-                convSize(dict1[name1]["_nrFile_"])
+                UtilMgr.convNum(dict1[name1]["_nrFile_"])
                 if "_nrFile_" in dict1[name1]
                 else "?"
             )
@@ -112856,12 +113133,12 @@ Key Value List:
                 else "?"
             )
             dir2 = (
-                convSize(dict2[name2]["_nrDir_"])
+                UtilMgr.convNum(dict2[name2]["_nrDir_"])
                 if "_nrDir_" in dict2[name2]
                 else "?"
             )
             file2 = (
-                convSize(dict2[name2]["_nrFile_"])
+                UtilMgr.convNum(dict2[name2]["_nrFile_"])
                 if "_nrFile_" in dict2[name2]
                 else "?"
             )
@@ -182101,19 +182378,7 @@ class DbusMgr(object):
                 _cleanUp(msg, reply, procStr)
                 return
 
-            strRes = c_char_p("".encode())
-            res = dbusObj.dbus_message_get_args(
-                reply,
-                DbusMgr.getErrP(),
-                d["DBUS_TYPE_STRING"],
-                byref(strRes),
-                d["DBUS_TYPE_INVALID"],
-            )
-            if not res:
-                _printWarn(procStr, getLine(), getErr())
-                return
-
-            buf = str(strRes.value.decode())
+            buf = str(strRes.value.decode()) if strRes.value else ""
 
             _cleanUp(msg, reply, procStr, False)
 
@@ -182505,18 +182770,24 @@ class DbusMgr(object):
                 break
 
             if ret in (d["DBUS_TYPE_STRING"], d["DBUS_TYPE_OBJECT_PATH"]):
-                dbusObj.dbus_message_iter_get_basic(iterP, byref(value))
-                val = value.value.decode()
+                strBuf = c_char_p(None)
+                dbusObj.dbus_message_iter_get_basic(iterP, byref(strBuf))
+                val = (
+                    strBuf.value.decode("utf-8", "replace")
+                    if strBuf.value
+                    else ""
+                )
             elif ret == d["DBUS_TYPE_ARRAY"]:
                 array = DbusMgr.getVariantItems(iterP, value, d, rd)
                 val = str(array)
             elif ret == d["DBUS_TYPE_STRUCT"]:
                 val = DbusMgr.getVariantItems(iterP, value, d, rd)
             elif ret in rd:
-                dbusObj.dbus_message_iter_get_basic(iterP, byref(value))
                 ctype = DbusMgr.getCtype(rd[ret])
                 if ctype:
-                    val = cast(byref(value), POINTER(ctype)).contents.value
+                    buf = ctype()
+                    dbusObj.dbus_message_iter_get_basic(iterP, byref(buf))
+                    val = buf.value
                 else:
                     SysMgr.printWarn(
                         "no implementation of type (%s)" % ret, True
@@ -182524,7 +182795,7 @@ class DbusMgr(object):
                     val = None
             else:
                 SysMgr.printWarn(
-                    "no implementation of arg type (%s)" % rd[ret], True
+                    "no implementation of arg type (%s)" % ret, True
                 )
                 val = None
 
@@ -182800,9 +183071,8 @@ class DbusMgr(object):
                     _printWarn(des, getLine(), getErr())
                     break
 
-                statList[sname] = DbusMgr.getVariantItems(
-                    dictIterP, value, d, rd
-                )[0]
+                _varItems = DbusMgr.getVariantItems(dictIterP, value, d, rd)
+                statList[sname] = _varItems[0] if _varItems else None
 
                 if not dbusObj.dbus_message_iter_next(dictIterP):
                     break
@@ -183022,11 +183292,19 @@ class DbusMgr(object):
         gioObj.g_dbus_message_get_error_name.argtypes = [c_ulong]
         gioObj.g_dbus_message_get_error_name.restype = c_char_p
 
+        if hasattr(gioObj, "g_dbus_message_get_path"):
+            gioObj.g_dbus_message_get_path.argtypes = [c_ulong]
+            gioObj.g_dbus_message_get_path.restype = c_char_p
+
         gioObj.g_dbus_message_get_serial.argtypes = [c_ulong]
         gioObj.g_dbus_message_get_serial.restype = c_ulong
 
         gioObj.g_dbus_message_print.argtypes = [c_ulong, c_ulong]
-        gioObj.g_dbus_message_print.restype = c_char_p
+        gioObj.g_dbus_message_print.restype = c_void_p
+
+        if hasattr(gioObj, "g_free"):
+            gioObj.g_free.argtypes = [c_void_p]
+            gioObj.g_free.restype = None
 
         gioObj.g_dbus_message_get_reply_serial.argtypes = [c_ulong]
         gioObj.g_dbus_message_get_reply_serial.restype = c_ulong
@@ -183284,7 +183562,7 @@ class DbusMgr(object):
 
         if onlyBoot:
             if retList:
-                resList = {"systemd": resList["systemd"]}
+                resList = {"systemd": resList.get("systemd", {})}
             else:
                 SysMgr.printPipe(
                     "\n[Systemd Boot Info] (Bus: %s) \n%s" % (bus, twoLine)
@@ -183990,6 +184268,9 @@ class DbusMgr(object):
         # pylint: disable=undefined-variable
 
         taskManager = None
+        _hoistedMtFilter = DbusMgr._parseMsgTypeFilter()
+        _hoistedJsonMod = SysMgr.getPkg("json") if SysMgr.jsonEnable else None
+        _jsonOut = {}
 
         def _updateTaskInfo(dbusData, sentData, recvData):
             try:
@@ -184493,8 +184774,7 @@ class DbusMgr(object):
                         TaskAnalyzer.dbusData["totalErr"] += 1
                         continue
 
-                    _mtFilter = DbusMgr._parseMsgTypeFilter()
-                    if _mtFilter and mtype not in _mtFilter:
+                    if _hoistedMtFilter and mtype not in _hoistedMtFilter:
                         continue
 
                     effectiveReply = False
@@ -184515,28 +184795,37 @@ class DbusMgr(object):
                         else:
                             backtrace = ""
 
+                        iface = (
+                            gioObj.g_dbus_message_get_interface(addr) or b""
+                        )
+                        member = gioObj.g_dbus_message_get_member(addr) or b""
+                        ifaceStr = (
+                            iface.decode("utf-8", "replace")
+                            if isinstance(iface, bytes)
+                            else str(iface)
+                        )
+                        memberStr = (
+                            member.decode("utf-8", "replace")
+                            if isinstance(member, bytes)
+                            else str(member)
+                        )
+
                         if isTopMode or SysMgr.showAll:
-                            addInfo = "\n%s%s" % (
-                                gioObj.g_dbus_message_print(
-                                    c_ulong(gdmsg), c_ulong(0)
-                                ).decode(),
-                                backtrace,
+                            _ptr = gioObj.g_dbus_message_print(
+                                c_ulong(gdmsg), c_ulong(0)
                             )
+                            _printedStr = ""
+                            if _ptr:
+                                try:
+                                    _printedStr = string_at(_ptr).decode(
+                                        "utf-8", "replace"
+                                    )
+                                finally:
+                                    if hasattr(gioObj, "g_free"):
+                                        gioObj.g_free(_ptr)
+                            addInfo = "\n%s%s" % (_printedStr, backtrace)
                         else:
-
-                            iface = (
-                                gioObj.g_dbus_message_get_interface(addr)
-                                or b""
-                            )
-
-                            member = (
-                                gioObj.g_dbus_message_get_member(addr) or b""
-                            )
-
-                            addInfo = " %s.%s" % (
-                                iface.decode(),
-                                member.decode(),
-                            )
+                            addInfo = " %s.%s" % (ifaceStr, memberStr)
                             addInfo = UtilMgr.convColor(addInfo, "GREEN")
 
                         serial = gioObj.g_dbus_message_get_serial(addr) or b""
@@ -184563,25 +184852,48 @@ class DbusMgr(object):
 
                         if not isTopMode:
                             if SysMgr.jsonEnable:
-                                _jsonMod = SysMgr.getPkg("json")
-                                SysMgr.printPipe(
-                                    _jsonMod.dumps(
-                                        {
-                                            "time": jsonData["time"],
-                                            "comm": jsonData["comm"],
-                                            "tid": tid,
-                                            "direction": direction,
-                                            "type": mtype,
-                                            "src": srcInfo,
-                                            "dst": desInfo,
-                                            "serial": (
-                                                serial.decode()
-                                                if isinstance(serial, bytes)
-                                                else serial
-                                            ),
-                                            "size": hsize,
-                                        }
+                                _jRec = {
+                                    "time": jsonData["time"],
+                                    "comm": jsonData["comm"],
+                                    "tid": tid,
+                                    "direction": direction,
+                                    "type": mtype,
+                                    "src": srcInfo,
+                                    "dst": desInfo,
+                                    "serial": (
+                                        serial.decode()
+                                        if isinstance(serial, bytes)
+                                        else serial
                                     ),
+                                    "size": hsize,
+                                    "interface": ifaceStr,
+                                    "member": memberStr,
+                                }
+                                if hasattr(gioObj, "g_dbus_message_get_path"):
+                                    _mpath = (
+                                        gioObj.g_dbus_message_get_path(addr)
+                                        or b""
+                                    )
+                                    _jRec["path"] = (
+                                        _mpath.decode("utf-8", "replace")
+                                        if isinstance(_mpath, bytes)
+                                        else str(_mpath)
+                                    )
+                                if mtype == "ERROR":
+                                    _merr = (
+                                        gioObj.g_dbus_message_get_error_name(
+                                            addr
+                                        )
+                                        or b""
+                                    )
+                                    _jRec["error"] = (
+                                        _merr.decode("utf-8", "replace")
+                                        if isinstance(_merr, bytes)
+                                        else str(_merr)
+                                    )
+                                _jm = _hoistedJsonMod or SysMgr.getPkg("json")
+                                SysMgr.printPipe(
+                                    _jm.dumps(_jRec),
                                     flush=True,
                                     trim=False,
                                     colorCtl=False,
@@ -185000,10 +185312,9 @@ class DbusMgr(object):
                 services = None
 
             introList = {}
+            busProcList = {}
             busServiceList.setdefault(tid, {})
             if services:
-                busProcList = {}
-
                 for idx, service in enumerate(services):
                     pinfo = DbusMgr.getServiceProc(bus, service)
                     busProcList[service] = pinfo
@@ -185029,7 +185340,10 @@ class DbusMgr(object):
             procStr = SysMgr.getTaskStr(tid, cache=True)
 
             if mode == "printintro":
-                DbusMgr.printIntrospection(tid, introList)
+                if SysMgr.jsonEnable:
+                    _jsonOut[procStr] = introList
+                else:
+                    DbusMgr.printIntrospection(tid, introList)
 
             elif mode == "printmonitor":
                 DbusMgr.runMonitor(bus)
@@ -185038,7 +185352,15 @@ class DbusMgr(object):
                 ret = DbusMgr.getStats(bus, "allmatch", procStr=procStr)
                 if ret:
                     perProc, perSig = ret
-                    DbusMgr.printSignalInfo(tid, perProc, perSig, busProcList)
+                    if SysMgr.jsonEnable:
+                        _jsonOut[procStr] = {
+                            "perProc": perProc,
+                            "perSig": perSig,
+                        }
+                    else:
+                        DbusMgr.printSignalInfo(
+                            tid, perProc, perSig, busProcList
+                        )
                 else:
                     SysMgr.printWarn(
                         "no subscription info for %s" % procStr, True
@@ -185046,7 +185368,10 @@ class DbusMgr(object):
 
             elif mode == "printstat":
                 ret = DbusMgr.getStats(bus, "stats")
-                DbusMgr.printStatInfo(tid, ret)
+                if SysMgr.jsonEnable:
+                    _jsonOut[procStr] = ret or {}
+                else:
+                    DbusMgr.printStatInfo(tid, ret)
 
             elif mode in ("printsdinfo", "getunitlist"):
                 if mode == "printsdinfo":
@@ -185142,13 +185467,9 @@ class DbusMgr(object):
             return pidList
         elif mode in ("getunitlist", "getunitstat"):
             return unitList
-        elif mode in (
-            "printintro",
-            "printsub",
-            "printstat",
-            "printsdunit",
-            "printsdinfo",
-        ):
+        elif mode in ("printintro", "printsub", "printstat"):
+            return _jsonOut if SysMgr.jsonEnable else None
+        elif mode in ("printsdunit", "printsdinfo"):
             return
 
         if syncLock:
@@ -185761,6 +186082,10 @@ class DltAnalyzer(object):
             )
             if ret < 0:
                 SysMgr.printErr("failed to register context '%s'" % context)
+                try:
+                    dltObj.dlt_unregister_app()
+                except Exception:
+                    pass
                 return -1
 
             SysMgr.dltCtx = ctx
@@ -186622,6 +186947,10 @@ class DltAnalyzer(object):
                 ret = dltObj.dlt_file_open(byref(dltFile), path, verb)
                 if ret != 0:
                     SysMgr.printErr("failed to open '%s'" % pathOrig)
+                    try:
+                        dltObj.dlt_file_free(byref(dltFile), verb)
+                    except Exception:
+                        pass
                     continue
                 elif dltFile.file_length == 0:
                     SysMgr.printErr(
