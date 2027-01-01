@@ -8885,17 +8885,13 @@ class UtilMgr(object):
                 with open(path, encoding="latin-1") as fd:
                     content = fd.read()
 
-            strList = list(re.findall("[^\x00-\x1f\x7f-\xff]{4,}", content))
-
             if pos:
-                lastPos = 0
                 dictList = {}
-                for item in strList:
-                    dictList.setdefault(item, content.find(item, lastPos))
-                    lastPos = dictList[item]
+                for m in re.finditer("[^\x00-\x1f\x7f-\xff]{4,}", content):
+                    dictList.setdefault(m.group(0), m.start())
                 return dictList
 
-            return strList
+            return list(re.findall("[^\x00-\x1f\x7f-\xff]{4,}", content))
         except SystemExit:
             sys.exit(0)
         except:
@@ -8904,33 +8900,19 @@ class UtilMgr(object):
 
     @staticmethod
     def bisect_left(a, x, lo=0, hi=None):
-        # copied from python standard library bisect.py #
         if lo < 0:
             raise ValueError("lo must be non-negative")
-        if not hi:
+        if hi is None:
             hi = len(a)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if a[mid] < x:
-                lo = mid + 1
-            else:
-                hi = mid
-        return lo
+        return SysMgr.getPkg("bisect").bisect_left(a, x, lo, hi)
 
     @staticmethod
     def bisect_right(a, x, lo=0, hi=None):
-        # copied from python standard library bisect.py #
         if lo < 0:
             raise ValueError("lo must be non-negative")
-        if not hi:
+        if hi is None:
             hi = len(a)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if x < a[mid]:
-                hi = mid
-            else:
-                lo = mid + 1
-        return lo
+        return SysMgr.getPkg("bisect").bisect_right(a, x, lo, hi)
 
     @staticmethod
     def getFlagBit(vlist, flist):
@@ -9691,6 +9673,8 @@ class UtilMgr(object):
 
         return sec
 
+    _RE_NATURAL_KEY = re.compile(r"([0-9]+)")
+
     @staticmethod
     def getNaturalKey(name):
         """Return a sort key that compares the digits of name as numbers,
@@ -9699,7 +9683,7 @@ class UtilMgr(object):
         which keeps every pair of keys comparable"""
         return [
             long(token) if idx % 2 else token
-            for idx, token in enumerate(re.split(r"([0-9]+)", name))
+            for idx, token in enumerate(UtilMgr._RE_NATURAL_KEY.split(name))
         ]
 
     @staticmethod
@@ -32817,6 +32801,10 @@ class LogMgr(object):
         res = systemdObj.sd_journal_seek_head(jrl)
         if res < 0:
             SysMgr.printErr(errstr + " because there is no journal head")
+            try:
+                systemdObj.sd_journal_close(jrl)
+            except Exception:
+                pass
             return
 
         # get item for log filter #
@@ -33144,7 +33132,9 @@ class LogMgr(object):
                 "syslog", LogMgr.SYSLOG_ACTION_READ_ALL, buf, size
             )
             if ret > 0:
-                logBuf = memoryview(buf).tobytes().decode()
+                logBuf = (
+                    memoryview(buf)[:ret].tobytes().decode("utf-8", "replace")
+                )
                 for line in logBuf.split("\n"):
                     if not UtilMgr.isValidStr(line):
                         continue
@@ -33210,7 +33200,9 @@ class LogMgr(object):
                     )
                     return
 
-                logBuf = memoryview(buf).tobytes().decode()
+                logBuf = (
+                    memoryview(buf)[:ret].tobytes().decode("utf-8", "replace")
+                )
                 if not UtilMgr.isValidStr(logBuf):
                     continue
 
@@ -33238,7 +33230,7 @@ class LogMgr(object):
             pos = log.find(";")
             meta = log[:pos].split(",")
             if pos >= 0 and len(meta) > 2:
-                nrLevel = long(meta[0])
+                nrLevel = long(meta[0]) & 0x7
                 try:
                     level = ConfigMgr.LOG_LEVEL[nrLevel]
                 except:
@@ -33597,19 +33589,21 @@ class LLMMgr(object):
             else ()
         )
 
+        attempts = max(1, int(maxRetry or 1))
         lastExc = None
-        for attempt in range(maxRetry):
+        response = None
+        for attempt in range(attempts):
             try:
                 response = client.post(url, **kwargs)
             except retryExcs as e:
                 lastExc = e
-                if attempt < maxRetry - 1:
+                if attempt < attempts - 1:
                     _time.sleep(min(2**attempt, 8))
                     continue
                 raise
             if (
                 response.status_code in (429, 500, 502, 503, 504)
-                and attempt < maxRetry - 1
+                and attempt < attempts - 1
             ):
                 try:
                     response.close()
@@ -33822,10 +33816,11 @@ class LLMMgr(object):
             # Max retry attempts: use -q LLMMAXRETRY, env var, or default
             llmMaxRetryOpt = LLMMgr._getEnvironValue("LLMMAXRETRY")
             envMaxRetry = os.getenv("LLM_MAX_RETRY")
+            _mrVal = LLMMgr._toInt(llmMaxRetryOpt, low=1)
+            if _mrVal is None:
+                _mrVal = LLMMgr._toInt(envMaxRetry, low=1)
             self.maxRetry = (
-                (int(llmMaxRetryOpt) if llmMaxRetryOpt else None)
-                or (int(envMaxRetry) if envMaxRetry else None)
-                or self.DEFAULT_MAX_RETRY
+                _mrVal if _mrVal is not None else self.DEFAULT_MAX_RETRY
             )
             # Max output tokens: -q LLMMAXTOKENS > config MAX_TOKENS > LLM_MAX_TOKENS
             llmMaxTokOpt = LLMMgr._getEnvironValue("LLMMAXTOKENS")
@@ -35610,62 +35605,68 @@ class LLMMgr(object):
             otherwise fall back to regular JSON (server ignored stream flag).
             Returns (text, usageData) tuple."""
             json_mod = SysMgr.getPkg("json", isExit=False)
-            content_type = response.headers.get("content-type", "")
+            content_type = response.headers.get("content-type", "").lower()
             accumulated = []
             usageData = {}
 
-            if "event-stream" in content_type:
-                # True SSE format (handles both "data: " and "data:" without space)
-                for line in response.iter_lines():
-                    if not line:
-                        continue
-                    lineStr = (
-                        line.decode("utf-8")
-                        if isinstance(line, bytes)
-                        else line
-                    )
-                    if lineStr.startswith("data:"):
-                        dataStr = lineStr[5:].lstrip(" ")
-                        if dataStr == "[DONE]":
-                            break
-                        try:
-                            evt = json_mod.loads(dataStr)
-                            evtType = evt.get("type", "")
-                            if evtType == "content_block_delta":
-                                text = evt.get("delta", {}).get("text", "")
-                                if text:
-                                    sys.stdout.write(text)
-                                    sys.stdout.flush()
-                                    accumulated.append(text)
-                            elif evtType == "message_start":
-                                """input_tokens only ever appears here; the later message_delta.usage carries only
-                                output_tokens, so merge rather than overwrite.
-                                """
-                                usageData.update(
-                                    evt.get("message", {}).get("usage", {})
-                                )
-                            elif evtType == "message_delta":
-                                usageData.update(evt.get("usage", {}))
-                        except:
-                            pass
-            else:
-                # Server returned regular JSON (stream flag ignored)
+            try:
+                if "event-stream" in content_type:
+                    # True SSE format (handles both "data: " and "data:" without space)
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+                        lineStr = (
+                            line.decode("utf-8", errors="replace")
+                            if isinstance(line, bytes)
+                            else line
+                        )
+                        if lineStr.startswith("data:"):
+                            dataStr = lineStr[5:].lstrip(" ")
+                            if dataStr == "[DONE]":
+                                break
+                            try:
+                                evt = json_mod.loads(dataStr)
+                                evtType = evt.get("type", "")
+                                if evtType == "content_block_delta":
+                                    text = evt.get("delta", {}).get("text", "")
+                                    if text:
+                                        sys.stdout.write(text)
+                                        sys.stdout.flush()
+                                        accumulated.append(text)
+                                elif evtType == "message_start":
+                                    """input_tokens only ever appears here; the later message_delta.usage carries only
+                                    output_tokens, so merge rather than overwrite.
+                                    """
+                                    usageData.update(
+                                        evt.get("message", {}).get("usage", {})
+                                    )
+                                elif evtType == "message_delta":
+                                    usageData.update(evt.get("usage", {}))
+                            except:
+                                pass
+                else:
+                    # Server returned regular JSON (stream flag ignored)
+                    try:
+                        result = response.json()
+                        text = self._extractText(result)
+                        if text:
+                            sys.stdout.write(text)
+                            sys.stdout.flush()
+                            accumulated.append(text)
+                        usageData = {
+                            "input_tokens": result.get("usage", {}).get(
+                                "input_tokens", 0
+                            ),
+                            "output_tokens": result.get("usage", {}).get(
+                                "output_tokens", 0
+                            ),
+                        }
+                    except:
+                        pass
+            finally:
                 try:
-                    result = response.json()
-                    text = self._extractText(result)
-                    if text:
-                        sys.stdout.write(text)
-                        sys.stdout.flush()
-                        accumulated.append(text)
-                    usageData = {
-                        "input_tokens": result.get("usage", {}).get(
-                            "input_tokens", 0
-                        ),
-                        "output_tokens": result.get("usage", {}).get(
-                            "output_tokens", 0
-                        ),
-                    }
-                except:
+                    response.close()
+                except Exception:
                     pass
 
             sys.stdout.write("\n")
@@ -36235,41 +36236,45 @@ class LLMMgr(object):
                         sys.stdout.flush()
                         accumulated.append(text)
 
-            if "event-stream" in content_type:
-                for line in response.iter_lines():
-                    if not line:
-                        continue
-                    lineStr = (
-                        line.decode("utf-8", errors="replace")
-                        if isinstance(line, bytes)
-                        else line
-                    )
-                    if lineStr.startswith("data:"):
-                        dataStr = lineStr[5:].lstrip(" ")
-                        if dataStr == "[DONE]":
-                            break
-                        try:
-                            _emitRes(json_mod.loads(dataStr))
-                        except Exception:
-                            pass
-            else:
-                buf = b""
-                for rawChunk in response.iter_content(chunk_size=None):
-                    buf += rawChunk
+            try:
+                if "event-stream" in content_type:
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+                        lineStr = (
+                            line.decode("utf-8", errors="replace")
+                            if isinstance(line, bytes)
+                            else line
+                        )
+                        if lineStr.startswith("data:"):
+                            dataStr = lineStr[5:].lstrip(" ")
+                            if dataStr == "[DONE]":
+                                break
+                            try:
+                                _emitRes(json_mod.loads(dataStr))
+                            except Exception:
+                                pass
+                else:
+                    buf = b"".join(response.iter_content(chunk_size=None))
+                    try:
+                        rawStr = buf.decode("utf-8", errors="replace").strip()
+                        if rawStr.startswith("data:"):
+                            for lineStr in rawStr.splitlines():
+                                if lineStr.startswith("data:"):
+                                    dataStr = lineStr[5:].lstrip(" ")
+                                    if dataStr and dataStr != "[DONE]":
+                                        _emitRes(json_mod.loads(dataStr))
+                        else:
+                            results = json_mod.loads(rawStr)
+                            if not isinstance(results, list):
+                                results = [results]
+                            for res in results:
+                                _emitRes(res)
+                    except Exception:
+                        pass
+            finally:
                 try:
-                    rawStr = buf.decode("utf-8", errors="replace").strip()
-                    if rawStr.startswith("data:"):
-                        for lineStr in rawStr.splitlines():
-                            if lineStr.startswith("data:"):
-                                dataStr = lineStr[5:].lstrip(" ")
-                                if dataStr and dataStr != "[DONE]":
-                                    _emitRes(json_mod.loads(dataStr))
-                    else:
-                        results = json_mod.loads(rawStr)
-                        if not isinstance(results, list):
-                            results = [results]
-                        for res in results:
-                            _emitRes(res)
+                    response.close()
                 except Exception:
                     pass
             sys.stdout.write("\n")
@@ -36810,40 +36815,48 @@ class LLMMgr(object):
             promptTokens = 0
             completionTokens = 0
             lastUsage = None
-            for line in response.iter_lines():
-                if not line:
-                    continue
-                lineStr = (
-                    line.decode("utf-8", errors="replace")
-                    if isinstance(line, bytes)
-                    else line
-                )
-                if lineStr.startswith("data:"):
-                    dataStr = lineStr[5:].lstrip(" ")
-                    if dataStr == "[DONE]":
-                        break
-                    try:
-                        chunk = json_mod.loads(dataStr)
-                        choices = chunk.get("choices", [])
-                        if choices:
-                            text = (
-                                choices[0].get("delta", {}).get("content", "")
-                            )
-                            if text:
-                                sys.stdout.write(text)
-                                sys.stdout.flush()
-                                accumulated.append(text)
-                        usage = chunk.get("usage")
-                        if usage:
-                            lastUsage = usage
-                            promptTokens = usage.get(
-                                "prompt_tokens", promptTokens
-                            )
-                            completionTokens = usage.get(
-                                "completion_tokens", completionTokens
-                            )
-                    except Exception:
-                        pass
+            try:
+                for line in response.iter_lines():
+                    if not line:
+                        continue
+                    lineStr = (
+                        line.decode("utf-8", errors="replace")
+                        if isinstance(line, bytes)
+                        else line
+                    )
+                    if lineStr.startswith("data:"):
+                        dataStr = lineStr[5:].lstrip(" ")
+                        if dataStr == "[DONE]":
+                            break
+                        try:
+                            chunk = json_mod.loads(dataStr)
+                            choices = chunk.get("choices", [])
+                            if choices:
+                                text = (
+                                    choices[0]
+                                    .get("delta", {})
+                                    .get("content", "")
+                                )
+                                if text:
+                                    sys.stdout.write(text)
+                                    sys.stdout.flush()
+                                    accumulated.append(text)
+                            usage = chunk.get("usage")
+                            if usage:
+                                lastUsage = usage
+                                promptTokens = usage.get(
+                                    "prompt_tokens", promptTokens
+                                )
+                                completionTokens = usage.get(
+                                    "completion_tokens", completionTokens
+                                )
+                        except Exception:
+                            pass
+            finally:
+                try:
+                    response.close()
+                except Exception:
+                    pass
             sys.stdout.write("\n")
             sys.stdout.flush()
             return "".join(accumulated), promptTokens, completionTokens, lastUsage
@@ -37218,10 +37231,13 @@ class LLMMgr(object):
             # (same 3-tier resolution as BaseLLM.maxRetry)
             llmMaxRetryOpt = LLMMgr._getEnvironValue("LLMMAXRETRY")
             envMaxRetry = os.getenv("LLM_MAX_RETRY")
+            _mrVal = LLMMgr._toInt(llmMaxRetryOpt, low=1)
+            if _mrVal is None:
+                _mrVal = LLMMgr._toInt(envMaxRetry, low=1)
             self.maxRetry = (
-                (int(llmMaxRetryOpt) if llmMaxRetryOpt else None)
-                or (int(envMaxRetry) if envMaxRetry else None)
-                or LLMMgr.BaseLLM.DEFAULT_MAX_RETRY
+                _mrVal
+                if _mrVal is not None
+                else LLMMgr.BaseLLM.DEFAULT_MAX_RETRY
             )
 
         def _getApiKeyFromEnv(self):
@@ -37233,23 +37249,36 @@ class LLMMgr(object):
         def embed(self, inputText, dimensions=None, encodingFormat="float"):
             raise NotImplementedError
 
+        def _getHttpSession(self, requestsMod):
+            sess = getattr(self, "_httpSession", None)
+            if sess is None and hasattr(requestsMod, "Session"):
+                sess = requestsMod.Session()
+                self._httpSession = sess
+            return sess
+
         def _postWithRetry(self, requestsMod, url, **kwargs):
             """Instance-friendly wrapper around LLMMgr._postWithRetry();
-            see BaseLLM._postWithRetry for the shared implementation."""
+            reuses a persistent requests.Session for connection pooling."""
+            sess = self._getHttpSession(requestsMod)
             return LLMMgr._postWithRetry(
-                requestsMod, url, self.maxRetry, **kwargs
+                requestsMod, url, self.maxRetry, session=sess, **kwargs
             )
 
-        @staticmethod
-        def cosineSimilarity(vecA, vecB, normA=None):
-            """Compute cosine similarity between two vectors (pure Python)"""
-            import operator as _op
+        _OP_MUL = None
 
-            _mul = _op.mul
+        @staticmethod
+        def cosineSimilarity(vecA, vecB, normA=None, normB=None):
+            """Compute cosine similarity between two vectors (pure Python)"""
+            _mul = LLMMgr.BaseEmbedder._OP_MUL
+            if _mul is None:
+                import operator as _op
+
+                _mul = LLMMgr.BaseEmbedder._OP_MUL = _op.mul
             dot = sum(map(_mul, vecA, vecB))
             if normA is None:
                 normA = sum(map(_mul, vecA, vecA)) ** 0.5
-            normB = sum(map(_mul, vecB, vecB)) ** 0.5
+            if normB is None:
+                normB = sum(map(_mul, vecB, vecB)) ** 0.5
             if normA == 0.0 or normB == 0.0:
                 return 0.0
             return dot / (normA * normB)
@@ -39528,15 +39557,16 @@ class LLMMgr(object):
             topKOpt = LLMMgr._getEnvironValue("RAGTOPK")
             topK = int(topKOpt) if topKOpt else 5
             chunkOpt = LLMMgr._getEnvironValue("RAGCHUNK")
-            chunkSize = int(chunkOpt) if chunkOpt else 500
+            chunkSize = LLMMgr._toInt(chunkOpt, low=1) or 500
             overlapOpt = LLMMgr._getEnvironValue("RAGOVERLAP")
-            overlap = int(overlapOpt) if overlapOpt else 50
+            _ov = LLMMgr._toInt(overlapOpt, low=0)
+            overlap = _ov if _ov is not None else 50
             embedModel = LLMMgr._getEnvironValue("EMBEDMODEL") or os.getenv(
                 "EMBED_MODEL"
             )
             embedProvider = LLMMgr._getEnvironValue("EMBEDPROVIDER")
             dimOpt = LLMMgr._getEnvironValue("EMBEDDIM")
-            dimensions = int(dimOpt) if dimOpt else None
+            dimensions = LLMMgr._toInt(dimOpt, low=1)
             ragForce = LLMMgr._parseBoolValue(
                 LLMMgr._getEnvironValue("RAGFORCE")
             )
@@ -71586,8 +71616,8 @@ Commands:
             path = "/sys/kernel/debug/sched_features"
 
         try:
-            fd = open(path, "r")
-            return sorted(fd.readline().split())
+            with open(path, "r") as fd:
+                return sorted(fd.readline().split())
         except SystemExit:
             sys.exit(0)
         except:
@@ -91924,10 +91954,14 @@ Key Value List:
     @staticmethod
     def reqHandler(signum, frame):
         def _sendErrMsg(connObj, msg):
-            connObj.write('{"error": %s}' % msg)
+            connObj.write(
+                UtilMgr.convDict2Str({"error": str(msg)}, pretty=False)
+            )
 
         def _sendInfoMsg(connObj, msg):
-            connObj.write('{"info": %s}' % msg)
+            connObj.write(
+                UtilMgr.convDict2Str({"info": str(msg)}, pretty=False)
+            )
 
         def _printErr(msg, reason=False):
             SysMgr.printErr(msg, reason=reason)
@@ -92010,6 +92044,10 @@ Key Value List:
                         )
                         % (UtilMgr.convNum(nrJobs), UtilMgr.convNum(nrMaxJob))
                     )
+                    try:
+                        connObj.close()
+                    except:
+                        pass
                     return
 
             localServObj = SysMgr.localServObj
@@ -92045,7 +92083,11 @@ Key Value List:
                         SysMgr.parseAnalOption(optStr)
                 except:
                     _printErr("failed to apply options '%s'" % optStr, True)
-                    return
+                    try:
+                        connObj.close()
+                    except:
+                        pass
+                    sys.exit(-1)
 
             SysMgr.setSignal(SysMgr.commSig, signal.SIG_IGN)
             SysMgr.setSignal(signal.SIGINT, SysMgr.termHandler)
@@ -94133,15 +94175,23 @@ Key Value List:
             if fd:
                 return _readFile(fd)
 
-            fd = SysMgr.getCompFd(path, perm=perm, verb=verb) if comp else None
-            if fd:
+            ownedFd = (
+                SysMgr.getCompFd(path, perm=perm, verb=verb) if comp else None
+            )
+            if ownedFd:
                 pass
             elif sys.version_info >= (3, 0, 0):
-                fd = open(path, perm, encoding=None if byte else "UTF-8")
+                ownedFd = open(path, perm, encoding=None if byte else "UTF-8")
             else:
-                fd = open(path, perm)
+                ownedFd = open(path, perm)
 
-            return _readFile(fd)
+            try:
+                return _readFile(ownedFd)
+            finally:
+                try:
+                    ownedFd.close()
+                except Exception:
+                    pass
         except SystemExit:
             sys.exit(0)
         except:
@@ -96242,7 +96292,7 @@ Key Value List:
                     colorCtl=False,
                 )
                 SysMgr._csvHeaderPrinted = True
-            procs = jd.get("process", {}) or {}
+            procs = jd.get("process") or jd.get("thread") or {}
             for pid, pval in procs.items():
                 if not isinstance(pval, dict):
                     continue
@@ -96289,9 +96339,18 @@ Key Value List:
                 mem.get("file", 0),
                 mem.get("kernel", 0),
                 swap.get("usage", 0),
-                (psi.get("cpu", {}) or {}).get("some-avg10", 0),
-                (psi.get("memory", {}) or {}).get("some-avg10", 0),
-                (psi.get("io", {}) or {}).get("some-avg10", 0),
+                (psi.get("cpu", {}) or {}).get(
+                    "some",
+                    (psi.get("cpu", {}) or {}).get("some-avg10", 0),
+                ),
+                (psi.get("memory", {}) or {}).get(
+                    "some",
+                    (psi.get("memory", {}) or {}).get("some-avg10", 0),
+                ),
+                (psi.get("io", {}) or {}).get(
+                    "some",
+                    (psi.get("io", {}) or {}).get("some-avg10", 0),
+                ),
             ]
             SysMgr.printPipe(
                 ",".join(esc(x) for x in row), trim=False, colorCtl=False
@@ -96356,7 +96415,7 @@ Key Value List:
             for res in ("cpu", "memory", "io"):
                 rdict = psi.get(res)
                 if isinstance(rdict, dict):
-                    for kind in ("some-avg10", "full-avg10"):
+                    for kind in ("some", "full", "some-avg10", "full-avg10"):
                         if kind in rdict and isinstance(
                             rdict[kind], (int, long, float)
                         ):
@@ -96365,7 +96424,7 @@ Key Value List:
                                 % (res, kind, rdict[kind])
                             )
 
-        procs = jd.get("process", {}) or {}
+        procs = jd.get("process") or jd.get("thread") or {}
         if procs:
             out.append(
                 "# HELP guider_task_cpu_percent Per-task CPU usage percentage"
@@ -108343,6 +108402,29 @@ Key Value List:
 
         totalSize = sum([x["size"] for x in vmallocData.values()])
 
+        if SysMgr.jsonEnable:
+            sortedItems = [
+                {"name": name, "size": items["size"]}
+                for name, items in sorted(
+                    vmallocData.items(),
+                    key=lambda x: x[1]["size"],
+                    reverse=True,
+                )
+            ]
+            SysMgr.jsonData = {
+                "time": SysMgr.uptime if topMode else SysMgr.updateUptime(),
+                "nrItems": len(vmallocData),
+                "totalBytes": totalSize,
+                "items": sortedItems,
+            }
+            if topMode:
+                SysMgr.printTopStats()
+            else:
+                SysMgr.printPipe(
+                    UtilMgr.convDict2Str(SysMgr.jsonData, gpretty=True)
+                )
+            return
+
         SysMgr.addPrint(
             "[%s] %s[NrItems: %s] [Total: %s] \n%s\n"
             % (
@@ -108439,6 +108521,43 @@ Key Value List:
             slabData = instance.slabData
 
         totalSize = sum([x["totsize"] for x in slabData.values()])
+
+        if SysMgr.jsonEnable:
+            sortedItems = []
+            for name, items in sorted(
+                slabData.items(),
+                key=lambda x: x[1][sortval],
+                reverse=True,
+            ):
+                total = items["total"]
+                active = items["active"]
+                actper = (
+                    long((active / float(total)) * 100) if total > 0 else 0
+                )
+                sortedItems.append(
+                    {
+                        "name": name,
+                        "total": total,
+                        "active": active,
+                        "usePct": actper,
+                        "objSize": items["size"],
+                        "actSize": items["actsize"],
+                        "totSize": items["totsize"],
+                    }
+                )
+            SysMgr.jsonData = {
+                "time": SysMgr.uptime if topMode else SysMgr.updateUptime(),
+                "nrItems": len(slabData),
+                "totalBytes": totalSize,
+                "items": sortedItems,
+            }
+            if topMode:
+                SysMgr.printTopStats()
+            else:
+                SysMgr.printPipe(
+                    UtilMgr.convDict2Str(SysMgr.jsonData, gpretty=True)
+                )
+            return
 
         SysMgr.addPrint(
             "[%s] %s[NrItems: %s] [Total: %s]\n%s\n"
@@ -112278,7 +112397,7 @@ Key Value List:
                         ppid, exceptBpFileList
                     )
                     objectList = objectList.get(ppid, objectList)
-                    lockList = lockList.get(ppid, lockList)
+                    lockObj = lockList.get(ppid, None)
                 else:
                     ppid = SysMgr.pid
 
@@ -115476,6 +115595,9 @@ Key Value List:
                             pass
             else:
                 gObj = SysMgr.localServObj
+                if not gObj or not hasattr(gObj, "ip"):
+                    SysMgr.printErr("failed to get local network endpoint")
+                    sys.exit(-1)
                 networkObject = NetworkMgr(
                     "client", gObj.ip, gObj.port, tcp=False
                 )
@@ -115509,17 +115631,37 @@ Key Value List:
             if elapsed > 0 and totalBytes > 0:
                 mbps = (totalBytes / elapsed) * 8 / (1024 * 1024)
                 avgRtt = (totalRtt / repeat) * 1000 if repeat > 0 else 0
-                SysMgr.printInfo(
-                    "%s summary: %.2f Mbps | avg RTT=%.3f ms | "
-                    "total=%s in %.3f sec\n"
-                    % (
-                        prot.upper(),
-                        mbps,
-                        avgRtt,
-                        UtilMgr.convSize2Unit(totalBytes),
-                        elapsed,
+                if SysMgr.jsonEnable:
+                    SysMgr.printPipe(
+                        UtilMgr.convDict2Str(
+                            {
+                                "proto": prot,
+                                "ip": ip,
+                                "port": port,
+                                "pktsize": pktSize,
+                                "repeat": repeat,
+                                "total_bytes": totalBytes,
+                                "elapsed_sec": round(elapsed, 6),
+                                "mbps": round(mbps, 3),
+                                "avg_rtt_ms": round(avgRtt, 3),
+                            },
+                            pretty=False,
+                        ),
+                        trim=False,
+                        colorCtl=False,
                     )
-                )
+                else:
+                    SysMgr.printInfo(
+                        "%s summary: %.2f Mbps | avg RTT=%.3f ms | "
+                        "total=%s in %.3f sec\n"
+                        % (
+                            prot.upper(),
+                            mbps,
+                            avgRtt,
+                            UtilMgr.convSize2Unit(totalBytes),
+                            elapsed,
+                        )
+                    )
 
             sys.exit(0)
 
@@ -121845,9 +121987,11 @@ Key Value List:
             sys.exit(0)
         except:
             SysMgr.printWarn("failed to sort tasks", True, True)
-            sortedProcData = list(obj.procData)
+            sortedProcData = list(obj.procData.items())
 
-        pd = max(4, max(list(map(len, obj.procData))))
+        pd = max(
+            [4] + [len(p) for p in obj.procData]
+        )
 
         if "COMMLEN" in SysMgr.environList:
             cl = UtilMgr.getEnvironNum("COMMLEN")
@@ -125467,11 +125611,11 @@ Key Value List:
 
         for name, path in (
             ("EVENTPID", "../set_event_pid"),
-            ("FTRACEPID", "../set_event_pid"),
+            ("FTRACEPID", "../set_ftrace_pid"),
         ):
             pids = SysMgr.environList.get(name)
             if pids:
-                SysMgr.writeTraceCmd(path, ",".join(pids))
+                SysMgr.writeTraceCmd(path, " ".join(pids))
 
         if not targets and "ENABLETP" not in SysMgr.environList:
             return
@@ -130319,6 +130463,8 @@ Key Value List:
                 except:
                     pass
 
+        cgValueSet = frozenset(ConfigMgr.CGROUP_VALUE)
+
         def _getPaths(root, path, deadline=None):
             for dirpath, subdirs, subfiles in path:
                 if deadline and time.time() > deadline:
@@ -130330,11 +130476,12 @@ Key Value List:
                     root[subdir] = {}
 
                 for item in subfiles:
-                    if item not in ConfigMgr.CGROUP_VALUE:
+                    if item not in cgValueSet:
                         continue
 
                     root.setdefault(dirpath, {})
                     _updateValues(dirpath, subfiles, root[dirpath])
+                    break
 
         cgroupPath = self.getCgroupPath()
         if not cgroupPath:
@@ -131786,16 +131933,22 @@ Key Value List:
                 )
             )
 
-        SysMgr.infoBufferPrint(
-            "{0:>12} {1:>12} {2:>12}({3:>3}%){4:1}|\n{5:1}".format(
-                "TOTAL",
-                UtilMgr.convSize2Unit(totalSize, isInt=True, unit="M"),
-                UtilMgr.convSize2Unit(totalUsed, isInt=True, unit="M"),
-                long((totalUsed / float(totalSize)) * 100),
-                " " * (maxLen - 45),
-                oneLineLoc,
+        if not SysMgr.jsonEnable:
+            totPer = (
+                long((totalUsed / float(totalSize)) * 100)
+                if totalSize > 0
+                else 0
             )
-        )
+            SysMgr.infoBufferPrint(
+                "{0:>12} {1:>12} {2:>12}({3:>3}%){4:1}|\n{5:1}".format(
+                    "TOTAL",
+                    UtilMgr.convSize2Unit(totalSize, isInt=True, unit="M"),
+                    UtilMgr.convSize2Unit(totalUsed, isInt=True, unit="M"),
+                    totPer,
+                    " " * (maxLen - 45),
+                    oneLineLoc,
+                )
+            )
 
     def printBlockInfo(self):
         if "NOBLOCKINFO" in SysMgr.environList:
@@ -133260,7 +133413,9 @@ class FuncPerfMgr(object):
             proc = subprocess.Popen(
                 script_cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL
+                if hasattr(subprocess, "DEVNULL")
+                else open(os.devnull, "wb"),
                 bufsize=1 << 16,
             )
         except Exception:
@@ -133280,13 +133435,14 @@ class FuncPerfMgr(object):
                 else:
                     gzip = SysMgr.getPkg("gzip")
                     sf = gzip.open(samplePath, "wb")
-                while True:
-                    l = proc.stdout.read(chunk)
-                    if not l:
-                        break
-                    sf.write(l)
-                sf.close()
-                proc.wait()
+                try:
+                    while True:
+                        l = proc.stdout.read(chunk)
+                        if not l:
+                            break
+                        sf.write(l)
+                finally:
+                    sf.close()
                 SysMgr.printInfo(
                     "saved the sample file '%s%s'"
                     % (samplePath, UtilMgr.getFileSizeStr(samplePath))
@@ -133295,6 +133451,15 @@ class FuncPerfMgr(object):
                 SysMgr.printErr(
                     "failed to save samples to '%s'" % samplePath, reason=True
                 )
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait()
+                except Exception:
+                    pass
             sys.exit(0)
 
         try:
@@ -133308,13 +133473,21 @@ class FuncPerfMgr(object):
                     f.write("# comm: %s\n" % comm)
                 f.write("#\n")
                 n_samples = FuncPerfMgr._parseLines(proc.stdout, f)
-                proc.wait()
                 f.write("# samples: %d\n" % n_samples)
 
         except Exception:
             UtilMgr.deleteProgress()
             SysMgr.printErr("failed to convert perf data", reason=True)
             return False
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                proc.wait()
+            except Exception:
+                pass
 
         UtilMgr.deleteProgress()
         SysMgr.printInfo("parsed %s samples" % UtilMgr.convNum(n_samples))
@@ -204594,7 +204767,8 @@ typedef struct {
                 raise Exception("not support setregset")
 
             if newObj:
-                addr = addressof(self.getIovec(newObj))
+                _iov = self.getIovec(newObj)
+                addr = addressof(_iov)
             elif temp:
                 addr = addressof(self.tempIovecObj)
             else:
@@ -204667,7 +204841,8 @@ typedef struct {
                 raise Exception("not support getregset")
 
             if new:
-                addr = addressof(self.getIovec(newObj))
+                _iov = self.getIovec(newObj)
+                addr = addressof(_iov)
             elif temp:
                 addr = addressof(self.tempIovecFpObj)
             else:
@@ -204811,7 +204986,8 @@ typedef struct {
                 raise Exception("not support getregset")
 
             if new:
-                addr = addressof(self.getIovec(newObj))
+                _iov = self.getIovec(newObj)
+                addr = addressof(_iov)
             elif temp:
                 addr = addressof(self.tempIovecObj)
             else:
@@ -205190,42 +205366,40 @@ class EventAnalyzer(object):
             eventData[name] = {"list": [], "summary": []}
 
         try:
-            sumfunc = (
-                __builtins__.get("sum", sum)
-                if hasattr(__builtins__, "get")
-                else sum
-            )
-            eventData[name]["list"].append(
-                [
-                    ID,
-                    time,
-                    sumfunc([t[0] == ID for t in eventData[name]["list"]]) + 1,
-                ]
-            )
+            summaryList = eventData[name]["summary"]
+            sId = id(summaryList)
+            idxMap = getattr(EventAnalyzer, "_summaryIdx", None)
+            if idxMap is None:
+                idxMap = EventAnalyzer._summaryIdx = {}
+            if not summaryList and sId in idxMap:
+                idxMap[sId].clear()
+            perList = idxMap.setdefault(sId, {})
+            entry = perList.get(ID)
+            if entry is None:
+                # Re-sync if summaryList was externally populated
+                for n in summaryList:
+                    perList[n[0]] = n
+                entry = perList.get(ID)
 
-            if (
-                sumfunc([eid[0] == ID for eid in eventData[name]["summary"]])
-                == 0
-            ):
-                eventData[name]["summary"].append(
-                    [ID, 1, -1, -1, -1, time, time]
-                )
+            if entry is None:
+                entry = [ID, 1, -1, -1, -1, time, time]
+                summaryList.append(entry)
+                perList[ID] = entry
+                eventData[name]["list"].append([ID, time, 1])
             else:
-                for n in eventData[name]["summary"]:
-                    if n[0] == ID:
-                        interval = float(time) - float(n[6])
-                        n[1] += 1
-                        if n[3] < 0 or interval < n[3]:
-                            n[3] = interval
-                        if n[4] < 0 or interval > n[4]:
-                            n[4] = interval
-                        nrIntervals = n[1] - 1
-                        if n[2] < 0:
-                            n[2] = interval
-                        else:
-                            n[2] += (interval - n[2]) / nrIntervals
-                        n[6] = time
-                        break
+                interval = float(time) - float(entry[6])
+                entry[1] += 1
+                if entry[3] < 0 or interval < entry[3]:
+                    entry[3] = interval
+                if entry[4] < 0 or interval > entry[4]:
+                    entry[4] = interval
+                nrIntervals = entry[1] - 1
+                if entry[2] < 0:
+                    entry[2] = interval
+                else:
+                    entry[2] += (interval - entry[2]) / nrIntervals
+                entry[6] = time
+                eventData[name]["list"].append([ID, time, entry[1]])
         except:
             SysMgr.printWarn("failed to get event stats", True, True)
 
@@ -205344,15 +205518,17 @@ class MemoryFile(object):
         # source is the live memory address
         if self.addr:
             optr = self.addr
+            copySize = size
         # source is the current anonymous buffer
         else:
             orig = self.mem
             optr = (c_char * len(orig)).from_buffer(orig)
+            copySize = min(len(orig), size)
 
         self.mem = bytearray(size)
         nptr = (c_char * size).from_buffer(self.mem)
 
-        ret = memmove(nptr, optr, size)
+        ret = memmove(nptr, optr, copySize) if copySize > 0 else 0
         if ret < 0:
             if self.addr:
                 SysMgr.printErr("failed to copy memory from %s" % self.addr)
@@ -205368,7 +205544,7 @@ class MemoryFile(object):
 
     def readline(self):
         # check EOF #
-        if self.pos == self.size - 1:
+        if self.pos >= self.size:
             return ""
 
         targetPos = self.mem.find(b"\n", self.pos, self.size)
@@ -205437,7 +205613,7 @@ class MemoryFile(object):
         return self
 
     def __next__(self):
-        if self.pos >= self.size - 1:
+        if self.pos >= self.size:
             raise StopIteration
 
         return self.readline()
@@ -211461,6 +211637,7 @@ class ElfAnalyzer(object):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=-1,
+                universal_newlines=True,
             )
         except SystemExit:
             sys.exit(0)
@@ -211470,42 +211647,58 @@ class ElfAnalyzer(object):
             )
             sys.exit(-1)
 
-        while 1:
-            try:
-                line = proc.stdout.readline()
-            except SystemExit:
-                sys.exit(0)
-            except:
-                SysMgr.printErr("failed to read output from objdump", True)
+        try:
+            while 1:
+                line = ""
+                try:
+                    line = proc.stdout.readline()
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    SysMgr.printErr("failed to read output from objdump", True)
 
-            # handle error #
-            if not line:
-                err = proc.stderr.read()
-                if err:
+                # handle error #
+                if not line:
+                    err = proc.stderr.read()
+                    if isinstance(err, bytes):
+                        err = err.decode("utf-8", "replace")
+                    if err:
+                        try:
+                            proc.terminate()
+                        except:
+                            pass
+
+                        SysMgr.printErr(err[err.find(":") + 2 :])
+                        sys.exit(-1)
+                    break
+
+                # parse line to find offset of symbol #
+                if isinstance(line, bytes):
+                    line = line.decode("utf-8", "replace")
+                m = ElfAnalyzer._RE_SYM_OFFSET.match(line)
+                if not m:
+                    continue
+
+                d = m.groupdict()
+                if d["symbol"] == symbol:
                     try:
                         proc.terminate()
                     except:
                         pass
-
-                    SysMgr.printErr(err[err.find(":") + 2 :])
-                    sys.exit(-1)
-                break
-
-            # parse line to find offset of symbol #
-            line = str(line)
-            m = ElfAnalyzer._RE_SYM_OFFSET.match(line)
-            if not m:
-                continue
-
-            d = m.groupdict()
-            if d["symbol"] == symbol:
+                    return d["offset"]
+                elif symbol in d["symbol"]:
+                    syms.append([d["symbol"], d["offset"]])
+        finally:
+            for _st in (proc.stdout, proc.stderr):
                 try:
-                    proc.terminate()
-                except:
+                    if _st:
+                        _st.close()
+                except Exception:
                     pass
-                return d["offset"]
-            elif symbol in d["symbol"]:
-                syms.append([d["symbol"], d["offset"]])
+            try:
+                proc.wait()
+            except Exception:
+                pass
 
         if not syms:
             return None
@@ -220744,7 +220937,7 @@ class TaskAnalyzer(object):
                         diff = "0"
 
                     jsonData[res][pname][fname] = {
-                        "diff": diff.strip(" %"),
+                        "diff": UtilMgr.removeColor(diff).strip(" %"),
                         "total": procStat["total"],
                         "cnt": procStat["cnt"],
                         "min": procStat["minimum"],
@@ -220881,7 +221074,9 @@ class TaskAnalyzer(object):
         isPrinted = False
 
         for pname, value in sorted(
-            sorted(unionBlkList.items()), key=lambda e: sum(e[1]), reverse=True
+            sorted(unionBlkList.items()),
+            key=lambda e: sum(e[1]) if isinstance(e[1], list) else e[1],
+            reverse=True,
         ):
             if pname == "[ TOTAL ]":
                 continue
@@ -220947,7 +221142,7 @@ class TaskAnalyzer(object):
                 total = blkProcStat["total"]
 
                 jsonData["blk"][pname][fname] = {
-                    "diff": diffStr,
+                    "diff": UtilMgr.removeColor(diffStr).strip(),
                     "total": convNum(total),
                     "cnt": blkProcStat["cnt"],
                     "min": blkProcStat["minimum"],
@@ -221093,7 +221288,7 @@ class TaskAnalyzer(object):
                     diff = "0"
 
                 jsonData["mem"][pname][fname] = {
-                    "diff": diff.strip(" M"),
+                    "diff": UtilMgr.removeColor(diff).strip(" M"),
                     "cnt": rssProcStat["cnt"],
                     "min": rssProcStat["minRss"],
                     "avg": rssProcStat["avgRss"],
@@ -221365,7 +221560,7 @@ class TaskAnalyzer(object):
 
             _ansiRe = re.compile(r"\x1b\[[0-9;]*m")
 
-            def _parseDiffNum(rawVal):
+            def _parseDiffNum(rawVal, unitScale=False):
                 s = _ansiRe.sub("", str(rawVal)).strip()
                 if not s or s == "-":
                     return 0.0
@@ -221373,11 +221568,33 @@ class TaskAnalyzer(object):
                 parts = s.split("/")
                 best = 0.0
                 for p in parts:
-                    p = p.strip().replace(",", "").rstrip("%MKBGTmkbgt ")
+                    p = p.strip().replace(",", "")
+                    if not p:
+                        continue
+                    mult = 1.0
+                    if unitScale:
+                        pu = p.upper()
+                        if pu.endswith("TB"):
+                            mult = 1048576.0
+                        elif pu.endswith("GB"):
+                            mult = 1024.0
+                        elif pu.endswith("MB"):
+                            mult = 1.0
+                        elif pu.endswith("KB"):
+                            mult = 1.0 / 1024.0
+                        elif pu.endswith("B"):
+                            mult = 1.0 / 1048576.0
+                        elif pu.endswith("T"):
+                            mult = 1048576.0
+                        elif pu.endswith("G"):
+                            mult = 1024.0
+                        elif pu.endswith("K"):
+                            mult = 1.0 / 1024.0
+                    p = p.rstrip("%MKBGTmkbgt ")
                     if not p:
                         continue
                     try:
-                        v = float(p)
+                        v = float(p) * mult
                         if v > best:
                             best = v
                     except Exception:
@@ -221399,7 +221616,9 @@ class TaskAnalyzer(object):
                     for _fname, _fval in _fdict.items():
                         if not isinstance(_fval, dict) or "diff" not in _fval:
                             continue
-                        _dnum = _parseDiffNum(_fval["diff"])
+                        _dnum = _parseDiffNum(
+                            _fval["diff"], unitScale=(_secKey == "blk")
+                        )
                         if _dnum > _thr:
                             regressions.append(
                                 {
@@ -222635,7 +222854,8 @@ class TaskAnalyzer(object):
                             "score": score,
                             "oomAdj": adj,
                             "rssMb": round(rssMb, 2),
-                            "risk": risk,
+                            "risk": UtilMgr.removeColor(risk).strip(),
+                            "type": ptype,
                         }
                         for rank, (
                             score,
@@ -223151,8 +223371,11 @@ class TaskAnalyzer(object):
                     rssMb = 0
                     swapMb = 0
                     vssMb = 0
+                    statusName = None
                     for line in statusBuf.splitlines():
-                        if line.startswith("VmRSS:"):
+                        if line.startswith("Name:"):
+                            statusName = line[5:].strip()
+                        elif line.startswith("VmRSS:"):
                             parts = line.split()
                             if len(parts) >= 2:
                                 rssMb = long(parts[1]) / 1024.0
@@ -223178,10 +223401,9 @@ class TaskAnalyzer(object):
                             if cmdlineLen > 0:
                                 comm = comm[-cmdlineLen:]
                         except:
-                            comm = pid
+                            comm = statusName or pid
                     else:
-                        commBuf = readFile("%s/comm" % pdir, verb=False)
-                        comm = commBuf.strip() if commBuf else pid
+                        comm = statusName or pid
                     if SysMgr.filterGroup and not (
                         UtilMgr.isValidStr(comm)
                         or UtilMgr.isValidStr(str(pid))
@@ -223321,7 +223543,49 @@ class TaskAnalyzer(object):
                 if not SysMgr.waitUserInput(waitTime):
                     time.sleep(waitTime)
                 continue
-            if SysMgr.jsonEnable:
+            if "CSV" in SysMgr.environList:
+                if not SysMgr._csvHeaderPrinted:
+                    SysMgr.printPipe(
+                        "uptime,rank,pid,comm,growth_mb_per_min,"
+                        "total_growth_mb,confidence,vss_mb,rss_mb,swap_mb",
+                        trim=False,
+                        colorCtl=False,
+                    )
+                    SysMgr._csvHeaderPrinted = True
+                esc = SysMgr._csvEscape
+                for rank, (
+                    _,
+                    pid,
+                    comm,
+                    growthPerMin,
+                    totalGrowth,
+                    vssGpm,
+                    vssTg,
+                    confStr,
+                    confLevel,
+                    confLevelStr,
+                    rss,
+                    swap,
+                    vss,
+                ) in enumerate(dispList, 1):
+                    row = [
+                        round(SysMgr.uptime, 3),
+                        rank,
+                        pid,
+                        comm,
+                        round(growthPerMin, 3),
+                        round(totalGrowth, 3),
+                        confLevelStr,
+                        round(vss, 2),
+                        round(rss, 2),
+                        round(swap, 2),
+                    ]
+                    SysMgr.printPipe(
+                        ",".join(esc(x) for x in row),
+                        trim=False,
+                        colorCtl=False,
+                    )
+            elif SysMgr.jsonEnable:
                 jsonData = {
                     "time": SysMgr.uptime,
                     "interval": float(SysMgr.intervalEnable),
@@ -258517,8 +258781,13 @@ function isAutoNamedPlot(name) {{
                         continue
 
                 # check no task group #
-                if skipNoTask and "tasks" in subfiles:
-                    taskfile = os.path.join(dirpath, "tasks")
+                if skipNoTask and (
+                    "tasks" in subfiles or "cgroup.procs" in subfiles
+                ):
+                    taskName = (
+                        "tasks" if "tasks" in subfiles else "cgroup.procs"
+                    )
+                    taskfile = os.path.join(dirpath, taskName)
                     fd = SysMgr.getCachedFd(taskfile, "r")
                     fd.seek(0)
                     stat = fd.read()
@@ -260674,6 +260943,7 @@ function isAutoNamedPlot(name) {{
         except SystemExit:
             sys.exit(0)
         except:
+            oomFd = None
             try:
                 oomPath = "%s/%s" % (path, "oom_score")
                 oomFd = self.procData[tid]["oomFd"] = open(oomPath, "r")
@@ -260693,6 +260963,11 @@ function isAutoNamedPlot(name) {{
             except SystemExit:
                 sys.exit(0)
             except:
+                if oomFd is not None:
+                    try:
+                        oomFd.close()
+                    except Exception:
+                        pass
                 SysMgr.printOpenWarn(oomPath)
 
                 self.procData.pop(tid, None)
@@ -264549,7 +264824,12 @@ function isAutoNamedPlot(name) {{
         psiData = "%s [PSI > " % (" " * nrIndent)
 
         # add JSON stats #
-        if SysMgr.jsonEnable:
+        _needPsiJson = (
+            SysMgr.jsonEnable
+            or "CSV" in SysMgr.environList
+            or "PROMETHEUS" in SysMgr.environList
+        )
+        if _needPsiJson:
             SysMgr.jsonData.setdefault("psi", {})
 
         for res in ("cpu", "memory", "io"):
@@ -264560,7 +264840,7 @@ function isAutoNamedPlot(name) {{
 
             resstr = ""
 
-            if SysMgr.jsonEnable:
+            if _needPsiJson:
                 SysMgr.jsonData["psi"].setdefault(res, {})
 
             for attr, stat in data.items():
@@ -264581,7 +264861,7 @@ function isAutoNamedPlot(name) {{
                 except:
                     continue
 
-                if SysMgr.jsonEnable:
+                if _needPsiJson:
                     SysMgr.jsonData["psi"][res][attr] = diff
 
                 if diff >= 0.1:
@@ -265148,6 +265428,7 @@ function isAutoNamedPlot(name) {{
 
             if "PRESAVEMEM" in SysMgr.environList:
                 isRoot = SysMgr.isRoot()
+                _memSortMap = {}
                 for pid in list(self.procData):
                     val = self.procData.get(pid)
                     if not val or not val.get("stat"):
@@ -265165,30 +265446,29 @@ function isAutoNamedPlot(name) {{
                             if not maps:
                                 continue
                             _, rss, pss, uss = self.getMemDetails(pid, maps)
-                            val.update(
-                                {
-                                    "vss": long(val["stat"][self.vssIdx]),
-                                    "rss": long(rss) << 10,
-                                    "pss": long(pss) << 10,
-                                    "uss": long(uss) << 10,
-                                }
-                            )
+                            _memSortMap[pid] = {
+                                "vss": long(val["stat"][self.vssIdx]),
+                                "rss": long(rss) << 10,
+                                "pss": long(pss) << 10,
+                                "uss": long(uss) << 10,
+                            }
                         else:
-                            val.update(
-                                {
-                                    "vss": long(val["stat"][self.vssIdx]),
-                                    "rss": long(val["stat"][self.rssIdx])
-                                    * SysMgr.PAGESIZE,
-                                    "pss": 0,
-                                    "uss": 0,
-                                }
-                            )
+                            _memSortMap[pid] = {
+                                "vss": long(val["stat"][self.vssIdx]),
+                                "rss": long(val["stat"][self.rssIdx])
+                                * SysMgr.PAGESIZE,
+                                "pss": 0,
+                                "uss": 0,
+                            }
                     except SystemExit:
                         sys.exit(0)
                     except:
                         continue
 
                 def _getMemStat(e):
+                    _ms = _memSortMap.get(e[0])
+                    if _ms is not None:
+                        return long(_ms.get(memstr, 0))
                     return long(e[1].get(memstr, 0))
 
             elif SysMgr.hasEnvironVar(["SORTINCSWAP", "SWAPMEMSUM"]):
@@ -265602,6 +265882,8 @@ function isAutoNamedPlot(name) {{
                                 prevItem = prevData[system][group][name]
                                 if isinstance(prevItem, list):
                                     prevRd, prevWr = prevItem
+                                elif name == "io.stat":
+                                    prevRd, prevWr = _getIOStats2(prevItem)
                                 else:
                                     prevRd, prevWr = _getIOStats(prevItem)
                                 stats[group][name] = [
@@ -265807,14 +266089,18 @@ function isAutoNamedPlot(name) {{
 
         # set sort value #
         if SysMgr.sort == "m":
-            sortCond = "memory.usage_in_bytes"
+            sortCond = ("memory.usage_in_bytes", "memory.current")
         elif SysMgr.sort == "b":
-            sortTarget = "blkio.throttle.io_service_bytes_recursive"
             sortCond = "blkio.throttle.io_service_bytes_recursive_total"
             for item in list(stats):
-                if sortTarget not in stats[item]:
+                ioVal = stats[item].get(
+                    "blkio.throttle.io_service_bytes_recursive"
+                )
+                if ioVal is None:
+                    ioVal = stats[item].get("io.stat")
+                if ioVal is None:
                     continue
-                stats[item][sortCond] = sum(stats[item][sortTarget])
+                stats[item][sortCond] = sum(ioVal)
         elif SysMgr.sort == "u":
             sortCond = "cpu.uclamp.min"
         elif SysMgr.sort == "z":
@@ -265841,10 +266127,18 @@ function isAutoNamedPlot(name) {{
         convSize2Unit = UtilMgr.convSize2Unit
         convColor = UtilMgr.convColor
 
+        def _cgSortVal(e):
+            if isinstance(sortCond, tuple):
+                for _k in sortCond:
+                    if _k in e[1]:
+                        return e[1][_k]
+                return 0
+            return e[1][sortCond] if sortCond in e[1] else 0
+
         nrLine = 0
         for grp, value in sorted(
             stats.items(),
-            key=lambda e: e[1][sortCond] if sortCond in e[1] else 0,
+            key=_cgSortVal,
             reverse=True,
         ):
             # task #
@@ -266979,7 +267273,7 @@ function isAutoNamedPlot(name) {{
             sys.exit(0)
         except:
             SysMgr.printWarn("failed to sort tasks", True, True)
-            sortedProcData = list(self.procData)
+            sortedProcData = list(self.procData.items())
 
         # make parent list #
         plist = _getParentList()
@@ -267465,7 +267759,7 @@ function isAutoNamedPlot(name) {{
             memBuf = []
             if SysMgr.memEnable:
                 memBuf, nrss, pss, uss = self.getMemDetails(
-                    idx, value["maps"], vss=vss << 10
+                    idx, value["maps"], vss=vss << memFactorKB
                 )
 
                 if onlyVmflag or onlyVmflagTask:
@@ -267674,14 +267968,14 @@ function isAutoNamedPlot(name) {{
                 continue
 
             try:
+                _swapNum = 0 if swapSize == "-" else swapSize
                 totalStats["ttime"] += value["ttime"]
                 totalStats["utime"] += value["utime"]
                 totalStats["stime"] += value["stime"]
 
                 if value["mainID"] not in totalStatPids:
                     totalStats["mem"] += mems
-                    if swapSize != "-":
-                        totalStats["swap"] += swapSize
+                    totalStats["swap"] += _swapNum
 
                 totalStats["btime"] += value["btime"]
                 totalStats["majflt"] += value["majflt"]
@@ -267689,11 +267983,12 @@ function isAutoNamedPlot(name) {{
             except SystemExit:
                 sys.exit(0)
             except:
+                _swapNum = 0 if swapSize == "-" else swapSize
                 totalStats["ttime"] = value["ttime"]
                 totalStats["utime"] = value["utime"]
                 totalStats["stime"] = value["stime"]
                 totalStats["mem"] = mems
-                totalStats["swap"] = swapSize
+                totalStats["swap"] = _swapNum
                 totalStats["btime"] = value["btime"]
                 totalStats["majflt"] = value["majflt"]
                 totalStats["task"] = 1
@@ -268060,14 +268355,14 @@ function isAutoNamedPlot(name) {{
                     writesize = convColor(writesize, "RED", 4)
 
             # total MEM #
-            tmem = convSize(totalStats["mem"] << 20)
+            tmem = convSize(totalStats["mem"] << memFactorMB)
             tmem = convColor(tmem, "YELLOW", 7)
 
             # total SWAP #
             tswap = totalStats["swap"]
             try:
                 if tswap:
-                    tswap = convSize(totalStats["swap"] << 20, True)
+                    tswap = convSize(totalStats["swap"] << memFactorMB, True)
                     tswap = convColor(tswap, "YELLOW", 6)
             except SystemExit:
                 sys.exit(0)
