@@ -7544,14 +7544,17 @@ class UtilMgr(object):
                 SysMgr.printPipe("\n[%s/%s]" % (fd.name, f))
                 member = fd.getmember(f)
                 subfd = fd.extractfile(member)
-                return subfd.read().decode("latin-1")
+                if not subfd:
+                    return ""
+                with subfd:
+                    return subfd.read().decode("latin-1")
 
         elif ctype == "zip":
 
             def getter():
-                subfd = fd.open(f)
                 SysMgr.printPipe("[%s/%s]" % (fd.filename, f))
-                return subfd.read().decode("latin-1")
+                with fd.open(f) as subfd:
+                    return subfd.read().decode("latin-1")
 
         else:
             SysMgr.printErr(
@@ -12541,7 +12544,9 @@ function reset_help() {
                     }
                 )
 
-            task_data_json = json.dumps(task_list, indent=2)
+            task_data_json = json.dumps(task_list, indent=2).replace(
+                "</", "<\\/"
+            )
 
             # rewrite <g><title>...</title><rect ...> as <g><rect data-title="..." ...> #
             def replace_title(match):
@@ -27493,9 +27498,9 @@ class FileAnalyzer(object):
 
                     printMsg += "+%6s/-%6s|" % (diffNew, diffDel)
 
-            finalData = fileData[-1][fileName]
+            finalData = fileData[-1].get(fileName)
 
-            totalMemSize = finalData["pageCnt"] * pageSize
+            totalMemSize = (finalData["pageCnt"] * pageSize) if finalData else 0
 
             if fileSize != 0:
                 per = long((long(totalMemSize) / float(fileSize)) * 100)
@@ -27527,6 +27532,7 @@ class FileAnalyzer(object):
                 % SysMgr.getTaskStr(pid),
                 reason=True,
             )
+            return []
 
         if not isinstance(f, list):
             f = [f]
@@ -28145,35 +28151,35 @@ class FileAnalyzer(object):
                 "readaheadList": [],
             }
 
-            fileStr = "#".join(fileList)
-            fileStr = fileStr.encode()
+            try:
+                if not SysMgr.jsonEnable:
+                    fileStr = "#".join(fileList).encode()
 
-            # 4-byte length prefix, then the "#"-joined file list string #
-            raFd.write(struct.pack("I", len(fileStr)))
+                    # 4-byte length prefix, then the "#"-joined file list string #
+                    raFd.write(struct.pack("I", len(fileStr)))
+                    raFd.write(fileStr)
 
-            raFd.write(fileStr)
+                # each chunk: fid(H) + offset(Q) + size(I), unless JSON mode #
+                for chunk in readaheadList:
+                    if raMin > chunk[2]:
+                        continue
 
-            # each chunk: fid(H) + offset(Q) + size(I), unless JSON mode #
-            for chunk in readaheadList:
-                if raMin > chunk[2]:
-                    continue
+                    fid, offset, size = chunk
 
-                fid, offset, size = chunk
+                    if SysMgr.jsonEnable:
+                        raDict["readaheadList"].append(chunk)
+                    else:
+                        raFd.write(struct.pack("HQI", fid, offset, size))
+
+                    fname = fileList[fid]
+                    raSummary.setdefault(fname, dict({"count": 0, "size": 0}))
+                    raSummary[fname]["count"] += 1
+                    raSummary[fname]["size"] += size
 
                 if SysMgr.jsonEnable:
-                    raDict["readaheadList"].append(chunk)
-                else:
-                    raFd.write(struct.pack("HQI", fid, offset, size))
-
-                fname = fileList[fid]
-                raSummary.setdefault(fname, dict({"count": 0, "size": 0}))
-                raSummary[fname]["count"] += 1
-                raSummary[fname]["size"] += size
-
-            if SysMgr.jsonEnable:
-                raFd.write(UtilMgr.convDict2Str(raDict).encode())
-
-            raFd.close()
+                    raFd.write(UtilMgr.convDict2Str(raDict).encode())
+            finally:
+                raFd.close()
 
             fsize = UtilMgr.getFileSizeStr(raFd.name)
 
@@ -60995,25 +61001,32 @@ Commands:
         try:
             procPath = os.path.join(commonPath, "proc")
             for pid in os.listdir(procPath):
-                procUsageNode = os.path.join(procPath, pid, "gpumem_mapped")
-                procUsage = SysMgr.readFile(procUsageNode)
-                gpuStat[pid] = {
-                    "comm": SysMgr.getComm(pid),
-                    "size": long(procUsage) if procUsage else 0,
-                }
+                try:
+                    procUsageNode = os.path.join(
+                        procPath, pid, "gpumem_mapped"
+                    )
+                    procUsage = SysMgr.readFile(procUsageNode, verb=False)
+                    gpuStat[pid] = {
+                        "comm": SysMgr.getComm(pid),
+                        "size": long(procUsage) if procUsage else 0,
+                    }
 
-                if not incAll:
+                    if not incAll:
+                        continue
+
+                    for mtype in (
+                        "gpumem_mapped",
+                        "gpumem_unmapped",
+                        "imported_mem",
+                    ):
+                        procUsageNode = os.path.join(procPath, pid, mtype)
+                        valStr = SysMgr.readFile(procUsageNode, verb=False)
+                        procStat.setdefault(pid, {})
+                        procStat[pid][mtype] = long(valStr) if valStr else 0
+                except SystemExit:
+                    sys.exit(0)
+                except:
                     continue
-
-                for mtype in (
-                    "gpumem_mapped",
-                    "gpumem_unmapped",
-                    "imported_mem",
-                ):
-                    procUsageNode = os.path.join(procPath, pid, mtype)
-                    procUsage = long(SysMgr.readFile(procUsageNode))
-                    procStat.setdefault(pid, {})
-                    procStat[pid][mtype] = procUsage
         except SystemExit:
             sys.exit(0)
         except:
@@ -61858,7 +61871,7 @@ Commands:
             SysMgr.libCache = libDict
 
             if "SEARCHLIBDIR" not in SysMgr.environList:
-                raise Exception()
+                return True
 
             for path in (
                 "/usr/local/lib",
@@ -62171,14 +62184,25 @@ Commands:
                 target.append(ret)
 
         for item in target:
-            try:
-                res = cdll.LoadLibrary(item)
-                if res:
-                    return res
-            except SystemExit:
-                sys.exit(0)
-            except:
-                SysMgr.printWarn("failed to load '%s'" % item, reason=True)
+            for _attempt in range(3):
+                try:
+                    res = cdll.LoadLibrary(item)
+                    if res:
+                        return res
+                    break
+                except SystemExit:
+                    sys.exit(0)
+                except OSError as _oe:
+                    if (
+                        getattr(_oe, "errno", None) == errno.EINTR
+                        or "Interrupted system call" in str(_oe)
+                    ) and _attempt < 2:
+                        continue
+                    SysMgr.printWarn("failed to load '%s'" % item, reason=True)
+                    break
+                except:
+                    SysMgr.printWarn("failed to load '%s'" % item, reason=True)
+                    break
 
     @staticmethod
     def importNative():
@@ -64603,21 +64627,51 @@ Commands:
                 "power_now": 0,
             }
 
+            batCnt = 0
             for d in os.listdir(batPath):
                 subpath = os.path.join(batPath, d)
+                if not os.path.isdir(subpath):
+                    continue
+                psType = SysMgr.readFile(
+                    os.path.join(subpath, "type"), verb=False
+                )
+                if psType and psType.strip() != "Battery":
+                    continue
+                psScope = SysMgr.readFile(
+                    os.path.join(subpath, "scope"), verb=False
+                )
+                if psScope and psScope.strip() == "Device":
+                    continue
+
+                capAdded = False
                 for sub in os.listdir(subpath):
                     if sub not in stats:
                         continue
 
-                    data = SysMgr.readFile(os.path.join(subpath, sub))
+                    data = SysMgr.readFile(
+                        os.path.join(subpath, sub), verb=False
+                    )
+                    if not data:
+                        continue
                     if sub in ("capacity", "energy_now", "power_now"):
-                        stats[sub] += long(data)
+                        try:
+                            stats[sub] += long(data)
+                            if sub == "capacity":
+                                capAdded = True
+                        except ValueError:
+                            pass
                     elif sub == "status" and not data.upper().startswith(
                         "DIS"
                     ):
                         stats[sub] = "+"
+                if capAdded:
+                    batCnt += 1
 
-            capacity = stats["capacity"]
+            capacity = (
+                long(stats["capacity"] / batCnt)
+                if batCnt > 1
+                else stats["capacity"]
+            )
             energy = stats["energy_now"]
             power = stats["power_now"]
 
@@ -98760,13 +98814,21 @@ Key Value List:
                 )
                 return []
 
-            if not fd:
+            ownedFd = not fd
+            if ownedFd:
                 fd = SysMgr.getCompFd(path) or open(path, "r")
 
             if retFd:
                 return fd
 
-            buf = fd.read()
+            try:
+                buf = fd.read()
+            finally:
+                if ownedFd:
+                    try:
+                        fd.close()
+                    except Exception:
+                        pass
 
             buf = UtilMgr.safeDecode(buf)
         except SystemExit:
@@ -99923,15 +99985,16 @@ Key Value List:
             else:
                 SysMgr.cpuEnable = False
 
+        isRuntimeOpt = bool(option)
         if option:
             optionList = option.split()
-            SysMgr.parseOption(optionList)
+            iterOpts = SysMgr.parseOption(optionList, save=False)
         elif len(sys.argv) <= 2:
             return
         else:
-            optionList = None
+            iterOpts = SysMgr.optionList
 
-        for idx, item in enumerate(SysMgr.optionList):
+        for idx, item in enumerate(iterOpts):
             if not item:
                 continue
 
@@ -99944,7 +100007,7 @@ Key Value List:
                 if not value:
                     # a negative number is split into another option by
                     # parseOption() so "-i -1" arrives as "i" and "1" #
-                    nextOpt = SysMgr.optionList[idx + 1 :][:1]
+                    nextOpt = iterOpts[idx + 1 :][:1]
                     if nextOpt and UtilMgr.isFloat(nextOpt[0]):
                         SysMgr.printErr(
                             "wrong value '-%s' for interval, "
@@ -99996,7 +100059,9 @@ Key Value List:
                     sys.exit(-1)
 
             elif SysMgr.isCommonOption(option):
-                SysMgr.parseCommonOption(option, value)
+                SysMgr.parseCommonOption(
+                    option, value, runtimeOpt=isRuntimeOpt
+                )
 
             elif option == "I":
                 SysMgr.inputParam = value.strip()
@@ -100279,7 +100344,7 @@ Key Value List:
 
                 perCoreList = UtilMgr.cleanItem(value.split(","))
                 if not perCoreList:
-                    SysMgr.printErr("no input value for filter" % option)
+                    SysMgr.printErr("no input value for -%s filter" % option)
                     sys.exit(-1)
 
                 perCoreList = UtilMgr.convxrange(perCoreList)
@@ -100287,11 +100352,8 @@ Key Value List:
                 for item in perCoreList:
                     if not item.isdigit():
                         SysMgr.printErr(
-                            (
-                                "wrong value for core list, "
-                                "input number in integer format"
-                            )
-                            % option
+                            "wrong value for -%s core list, "
+                            "input number in integer format" % option
                         )
                         sys.exit(-1)
 
@@ -100348,11 +100410,8 @@ Key Value List:
                         SysMgr.nrTop = long(value)
                     except:
                         SysMgr.printErr(
-                            (
-                                "wrong value for the number of task, "
-                                "input number in integer format"
-                            )
-                            % option
+                            "wrong value for -%s the number of task, "
+                            "input number in integer format" % option
                         )
                         sys.exit(-1)
                 # this value will be used in various mode #
@@ -100395,11 +100454,8 @@ Key Value List:
                     sys.exit(0)
                 except:
                     SysMgr.printErr(
-                        (
-                            "wrong value for screen size, "
-                            "input number in COLS:ROWS format"
-                        )
-                        % option,
+                        "wrong value for -%s screen size, "
+                        "input number in COLS:ROWS format" % option,
                         reason=True,
                     )
                     sys.exit(-1)
@@ -100420,7 +100476,7 @@ Key Value List:
                                 "wrong value %s for buffer size, "
                                 "input number bigger than 0"
                             )
-                            % option
+                            % value
                         )
                         sys.exit(0)
                 except SystemExit:
@@ -100431,7 +100487,7 @@ Key Value List:
                             "wrong value %s for buffer size, "
                             "input number in integer format"
                         )
-                        % option
+                        % value
                     )
                     sys.exit(-1)
 
@@ -100487,7 +100543,7 @@ Key Value List:
         SysMgr.printWarn("the %s option does not require value" % option, True)
 
     @staticmethod
-    def parseCommonOption(option, value):
+    def parseCommonOption(option, value, runtimeOpt=False):
         if value:
             value = value.strip()
 
@@ -100573,7 +100629,16 @@ Key Value List:
         elif option == "q":
             SysMgr.checkOptVal(option, value)
 
-            # NOTE: variables are already parsed in SysMgr.initEnvironment() #
+            # Merge runtime -q options (e.g. ctop <init>.OPTION, RELOAD, interactive 'o -q') #
+            if runtimeOpt and value:
+                _newEnv = UtilMgr.convList2Dict(
+                    UtilMgr.splitString(value), cap=True
+                )
+                for _ek, _ev in _newEnv.items():
+                    SysMgr.environList[_ek] = _ev
+                _osEnv = SysMgr.getEnvList()
+                if _osEnv is not None:
+                    os.environ.update(_osEnv)
 
             SysMgr.applyEnvironVars()
 
@@ -104258,6 +104323,9 @@ Key Value List:
 [Option]   {VAL}
   exam) o -e bs -g task
 
+[Events]   show live threshold / correlation / governor status
+  exam) e
+
 [Run]      {COMMAND}
   exam) r utop a.out
   exam) r btrace a.out
@@ -104332,9 +104400,41 @@ Key Value List:
             )
         elif ucmd == "OPTION" or cmd == "o":
             if len(ulist) > 1:
-                SysMgr.parseAnalOption(uinput[1:].strip())
+                SysMgr.parseAnalOption(" ".join(ulist[1:]))
             else:
                 _printHelp()
+        elif ucmd in ("EVENTS", "EVENT", "E"):
+            _lines = ["\n[Threshold / Event Status]"]
+            _tgts = sorted(SysMgr.thrTarget) if SysMgr.thrTarget else []
+            _lines.append(
+                "  Active targets (%d): %s"
+                % (len(_tgts), ", ".join(_tgts) if _tgts else "(none)")
+            )
+            if SysMgr.thrEvtCntList:
+                _topEvts = sorted(
+                    SysMgr.thrEvtCntList.items(), key=lambda x: -x[1]
+                )[:10]
+                _lines.append(
+                    "  Fired events: %s"
+                    % ", ".join("%s=%d" % (k, v) for k, v in _topEvts)
+                )
+            else:
+                _lines.append("  Fired events: (none)")
+            if SysMgr.thrEvtCorrGroups:
+                _citems = []
+                for _gn, _gc in sorted(SysMgr.thrEvtCorrGroups.items()):
+                    _st = "on" if _gc.get("apply") == "true" else "off"
+                    _citems.append("%s(%s)" % (_gn, _st))
+                _lines.append("  Correlation groups: %s" % ", ".join(_citems))
+            if SysMgr.govStateMap:
+                _lines.append(
+                    "  Active governor overrides (%d): %s (use AUTORESTORE:<event> to revert)"
+                    % (
+                        len(SysMgr.govStateMap),
+                        ", ".join(sorted(SysMgr.govStateMap.keys())),
+                    )
+                )
+            SysMgr.printPipe("\n".join(_lines) + "\n")
         elif ucmd == "RUN" or cmd == "r":
             if len(ulist) > 1:
                 cmd = SysMgr.getExeCmd(SysMgr.pid)
@@ -116954,8 +117054,6 @@ Key Value List:
         if not pciList:
             return gpuNameList
 
-        pciList = "\n".join(pciList)
-
         try:
             gpuList = [
                 name
@@ -116972,29 +117070,32 @@ Key Value List:
                 vendor = device = "UNKNOWN"
                 commonPath = "/sys/class/drm/" + gpu + "/device/"
                 with open(commonPath + "vendor") as reader:
-                    vendor = reader.read().split("x")[1].strip()
+                    vendor = reader.read().split("x")[1].strip().lower()
                 with open(commonPath + "device") as reader:
-                    device = reader.read().split("x")[1].strip()
+                    device = reader.read().split("x")[1].strip().lower()
             except SystemExit:
                 sys.exit(0)
             except:
                 pass
 
-            vendorStr = "\n" + vendor + "  "
-            deviceStr = "\n\t" + device + "  "
-
-            if vendorStr in pciList:
-                rest = pciList.split(vendorStr, 1)[1]
-                vendorName = rest.split("\n", 1)[0].strip()
-            else:
-                rest = ""
-                vendorName = "UNKNOWN"
-
-            if deviceStr in rest and vendorName != "UNKNOWN":
-                rest = rest.split(deviceStr, 1)[1]
-                deviceName = rest.split("\n", 1)[0].strip()
-            else:
-                deviceName = "UNKNOWN"
+            vendorPrefix = vendor + "  "
+            devicePrefix = "\t" + device + "  "
+            vendorName = "UNKNOWN"
+            deviceName = "UNKNOWN"
+            inVendor = False
+            for pline in pciList:
+                if not pline or pline.startswith("#"):
+                    continue
+                if not inVendor:
+                    if pline.startswith(vendorPrefix):
+                        vendorName = pline[len(vendorPrefix) :].strip()
+                        inVendor = True
+                else:
+                    if not pline.startswith("\t"):
+                        break
+                    if pline.startswith(devicePrefix):
+                        deviceName = pline[len(devicePrefix) :].strip()
+                        break
 
             gpuNameList.append("%s - %s" % (vendorName, deviceName))
             gpuVendorList.append(vendor)
@@ -125313,34 +125414,47 @@ Key Value List:
             SysMgr.printOpenErr(orig)
             return False
 
+        ownedNd = not newFd
+        nd = None
         try:
-            if newFd:
-                nd = newFd
-            else:
-                if backup and os.path.exists(new):
-                    SysMgr.backupFile(new)
-
-                nd = open(new, wperm)
-                os.chmod(new, 0o777)
-        except:
-            SysMgr.printOpenErr(new)
-            return False
-
-        if not chunk:
-            chunk = SysMgr.PAGESIZE << 10
-
-        while 1:
             try:
-                buf = od.read(chunk)
-                if not buf:
-                    if remove:
-                        SysMgr.removeFiles(orig)
+                if newFd:
+                    nd = newFd
+                else:
+                    if backup and os.path.exists(new):
+                        SysMgr.backupFile(new)
 
-                    return True
-                nd.write(buf)
+                    nd = open(new, wperm)
+                    os.chmod(new, 0o777)
             except:
-                _printErr()
+                SysMgr.printOpenErr(new)
                 return False
+
+            if not chunk:
+                chunk = SysMgr.PAGESIZE << 10
+
+            while 1:
+                try:
+                    buf = od.read(chunk)
+                    if not buf:
+                        if remove:
+                            SysMgr.removeFiles(orig)
+
+                        return True
+                    nd.write(buf)
+                except:
+                    _printErr()
+                    return False
+        finally:
+            try:
+                od.close()
+            except Exception:
+                pass
+            if ownedNd and nd is not None:
+                try:
+                    nd.close()
+                except Exception:
+                    pass
 
     @staticmethod
     def copyPipeToFile(pipePath, filePath):
@@ -127646,7 +127760,7 @@ Key Value List:
             )
             SysMgr.infoBufferPrint(twoLine[:lineLen])
 
-            for item in os.listdir(dpath):
+            for item in targetList:
                 fpath = os.path.join(dpath, item)
                 if os.path.isdir(fpath):
                     continue
@@ -127683,7 +127797,9 @@ Key Value List:
 
         try:
             dpath = "/proc/sys/kernel"
-            targetList = os.listdir(dpath)
+            targetList = [
+                x for x in os.listdir(dpath) if x.startswith("sched_")
+            ]
 
             try:
                 maxLen = max(list(map(lambda x: len(x), targetList)))
@@ -127702,15 +127818,15 @@ Key Value List:
             )
             SysMgr.infoBufferPrint(twoLine[:lineLen])
 
-            for item in os.listdir(dpath):
-                if not item.startswith("sched_"):
-                    continue
-
+            for item in targetList:
                 fpath = os.path.join(dpath, item)
                 if os.path.isdir(fpath):
                     continue
 
-                value = UtilMgr.convNum(SysMgr.readFile(fpath))
+                rawVal = SysMgr.readFile(fpath, verb=False)
+                if rawVal is None:
+                    continue
+                value = UtilMgr.convNum(rawVal)
                 SysMgr.infoBufferPrint(
                     "{0:<{maxLen}} | {1:>18} |".format(
                         item, value, maxLen=maxLen
@@ -128285,11 +128401,16 @@ Key Value List:
                 if os.path.isdir(fpath):
                     continue
 
-                data = SysMgr.readFile(fpath)
+                data = SysMgr.readFile(fpath, verb=False)
+                if data is None:
+                    continue
                 value = convNum(data)
 
                 if item.startswith("pages_"):
-                    size = convSize(long(data) * SysMgr.PAGESIZE)
+                    try:
+                        size = convSize(long(data) * SysMgr.PAGESIZE)
+                    except ValueError:
+                        size = ""
                 else:
                     size = ""
 
@@ -128303,7 +128424,10 @@ Key Value List:
                     jsonData[item] = value
 
                 if item in ("pages_shared", "pages_sharing", "pages_unshared"):
-                    total += long(data)
+                    try:
+                        total += long(data)
+                    except ValueError:
+                        pass
 
             SysMgr.infoBufferPrint(
                 "{3:1}\n{0:<{maxLen}} | {1:>15} | {2:>8} |".format(
@@ -175208,105 +175332,160 @@ class BpfMgr(object):
                             ),
                         )
                         _show_n = max_rows or 20
-                        _ll = SysMgr.lineLength
-                        _pw = 26  # proc name column width
-                        # overhead = 2(gap) + 8(READ) + 1 + 8(WRITE) + 1 + 8(OPEN) + 2(gap) = 30
-                        _fw = max(10, _ll - _pw - 30)  # file path column width
-                        conv = UtilMgr.convNum
-                        twoLine = "=" * _ll
-                        oneLine = "-" * _ll
-                        # newline=2: two physical lines per addPrint → checkCutCond counts correctly
-                        SysMgr.addPrint(
-                            "[bpfsyscalltop/TOPFILE] %s %s\n%s\n"
-                            % (
-                                BpfMgr._bpfTopHdrTime(_actual),
-                                _sysStatStr,
-                                twoLine,
-                            ),
-                            newline=2,
-                        )
-                        # header: PROC left-aligned, READ/WRITE/OPEN right-aligned, FILE left-aligned
-                        _col = "%-*s  %8s %8s %8s  %-*s\n%s\n" % (
-                            _pw,
-                            "PROC",
-                            "READ",
-                            "WRITE",
-                            "OPEN",
-                            _fw,
-                            "FILE",
-                            oneLine,
-                        )
-                        SysMgr.addPrint(_col, newline=2)
-                        _shown = 0
-                        for _tgid, _pe in _sorted_procs:
-                            if _shown >= _show_n:
-                                break
-                            _open_files = []
-                            try:
-                                _fd_dir = "/proc/%d/fd" % _tgid
-                                for _fd in os.listdir(_fd_dir):
-                                    try:
-                                        _p = os.readlink(
-                                            "%s/%s" % (_fd_dir, _fd)
+                        if SysMgr.jsonEnable:
+                            _tf_json_procs = []
+                            for _tgid, _pe in _sorted_procs:
+                                if len(_tf_json_procs) >= _show_n:
+                                    break
+                                _open_files = []
+                                try:
+                                    _fd_dir = "/proc/%d/fd" % _tgid
+                                    for _fd in os.listdir(_fd_dir):
+                                        try:
+                                            _p = os.readlink(
+                                                "%s/%s" % (_fd_dir, _fd)
+                                            )
+                                            if _p.startswith("/"):
+                                                _open_files.append(_p)
+                                        except OSError:
+                                            pass
+                                except OSError:
+                                    pass
+                                if _tf_file_pat:
+                                    _open_files = [
+                                        _p
+                                        for _p in _open_files
+                                        if _fnmatch.fnmatch(
+                                            _p, "*%s*" % _tf_file_pat
                                         )
-                                        if _p.startswith("/"):
-                                            _open_files.append(_p)
-                                    except OSError:
-                                        pass
-                            except OSError:
-                                pass
-                            # apply FILEFILTER: keep only paths containing the pattern #
-                            if _tf_file_pat:
-                                _open_files = [
-                                    _p
-                                    for _p in _open_files
-                                    if _fnmatch.fnmatch(
-                                        _p, "*%s*" % _tf_file_pat
-                                    )
-                                ]
-                                if not _open_files:
-                                    continue
-                            _pname = "%s(%d)" % (_pe["comm"][:15], _tgid)
-                            # first row: PROC + read/write/open counts + first file
-                            _first_file = (
-                                _open_files[0]
-                                if _open_files
-                                else "(no open files)"
-                            )
-                            if len(_first_file) > _fw:
-                                _first_file = "..." + _first_file[-(_fw - 3) :]
-                            # numeric values are right-aligned (%8s), FILE is left-aligned (%-*s)
-                            SysMgr.addPrint(
-                                "%-*s  %8s %8s %8s  %-*s\n"
-                                % (
-                                    _pw,
-                                    _pname[:_pw],
-                                    str(conv(_pe["read"]))[-8:],
-                                    str(conv(_pe["write"]))[-8:],
-                                    str(conv(_pe["open"]))[-8:],
-                                    _fw,
-                                    _first_file,
+                                    ]
+                                    if not _open_files:
+                                        continue
+                                _tf_json_procs.append(
+                                    {
+                                        "pid": _tgid,
+                                        "comm": _pe["comm"],
+                                        "read": _pe["read"],
+                                        "write": _pe["write"],
+                                        "open": _pe["open"],
+                                        "latNs": _pe["lat_ns"],
+                                        "files": _open_files[:10],
+                                    }
                                 )
+                            SysMgr.printPipe(
+                                UtilMgr.convDict2Str(
+                                    {
+                                        "time": SysMgr.uptime,
+                                        "command": "bpfsyscalltop",
+                                        "mode": "topfile",
+                                        "procs": _tf_json_procs,
+                                    },
+                                    pretty=False,
+                                ),
+                                trim=False,
+                                colorCtl=False,
                             )
-                            # additional file rows (blank proc/counts columns)
-                            for _fp in _open_files[1:5]:
-                                if len(_fp) > _fw:
-                                    _fp = "..." + _fp[-(_fw - 3) :]
+                            _topfile_flushed = True
+                        else:
+                            _ll = SysMgr.lineLength
+                            _pw = 26  # proc name column width
+                            # overhead = 2(gap) + 8(READ) + 1 + 8(WRITE) + 1 + 8(OPEN) + 2(gap) = 30
+                            _fw = max(10, _ll - _pw - 30)  # file path column width
+                            conv = UtilMgr.convNum
+                            twoLine = "=" * _ll
+                            oneLine = "-" * _ll
+                            # newline=2: two physical lines per addPrint → checkCutCond counts correctly
+                            SysMgr.addPrint(
+                                "[bpfsyscalltop/TOPFILE] %s %s\n%s\n"
+                                % (
+                                    BpfMgr._bpfTopHdrTime(_actual),
+                                    _sysStatStr,
+                                    twoLine,
+                                ),
+                                newline=2,
+                            )
+                            # header: PROC left-aligned, READ/WRITE/OPEN right-aligned, FILE left-aligned
+                            _col = "%-*s  %8s %8s %8s  %-*s\n%s\n" % (
+                                _pw,
+                                "PROC",
+                                "READ",
+                                "WRITE",
+                                "OPEN",
+                                _fw,
+                                "FILE",
+                                oneLine,
+                            )
+                            SysMgr.addPrint(_col, newline=2)
+                            _shown = 0
+                            for _tgid, _pe in _sorted_procs:
+                                if _shown >= _show_n:
+                                    break
+                                _open_files = []
+                                try:
+                                    _fd_dir = "/proc/%d/fd" % _tgid
+                                    for _fd in os.listdir(_fd_dir):
+                                        try:
+                                            _p = os.readlink(
+                                                "%s/%s" % (_fd_dir, _fd)
+                                            )
+                                            if _p.startswith("/"):
+                                                _open_files.append(_p)
+                                        except OSError:
+                                            pass
+                                except OSError:
+                                    pass
+                                # apply FILEFILTER: keep only paths containing the pattern #
+                                if _tf_file_pat:
+                                    _open_files = [
+                                        _p
+                                        for _p in _open_files
+                                        if _fnmatch.fnmatch(
+                                            _p, "*%s*" % _tf_file_pat
+                                        )
+                                    ]
+                                    if not _open_files:
+                                        continue
+                                _pname = "%s(%d)" % (_pe["comm"][:15], _tgid)
+                                # first row: PROC + read/write/open counts + first file
+                                _first_file = (
+                                    _open_files[0]
+                                    if _open_files
+                                    else "(no open files)"
+                                )
+                                if len(_first_file) > _fw:
+                                    _first_file = "..." + _first_file[-(_fw - 3) :]
+                                # numeric values are right-aligned (%8s), FILE is left-aligned (%-*s)
                                 SysMgr.addPrint(
                                     "%-*s  %8s %8s %8s  %-*s\n"
                                     % (
                                         _pw,
-                                        "",
-                                        "",
-                                        "",
-                                        "",
+                                        _pname[:_pw],
+                                        str(conv(_pe["read"]))[-8:],
+                                        str(conv(_pe["write"]))[-8:],
+                                        str(conv(_pe["open"]))[-8:],
                                         _fw,
-                                        _fp,
+                                        _first_file,
                                     )
                                 )
-                            _shown += 1
-                        BpfMgr._flushBuf()
-                        _topfile_flushed = True
+                                # additional file rows (blank proc/counts columns)
+                                for _fp in _open_files[1:5]:
+                                    if len(_fp) > _fw:
+                                        _fp = "..." + _fp[-(_fw - 3) :]
+                                    SysMgr.addPrint(
+                                        "%-*s  %8s %8s %8s  %-*s\n"
+                                        % (
+                                            _pw,
+                                            "",
+                                            "",
+                                            "",
+                                            "",
+                                            _fw,
+                                            _fp,
+                                        )
+                                    )
+                                _shown += 1
+                            BpfMgr._flushBuf()
+                            _topfile_flushed = True
 
                 # avoid double clearScreen: only flush if TOPFILE didn't already do it
                 if not _topfile_flushed:
@@ -175329,7 +175508,7 @@ class BpfMgr(object):
             SysMgr.printErr("bpfsyscalltop failed", reason=True)
         finally:
             BpfMgr._waitBpfAI(timeout=30)
-            if SysMgr.outPath and not topfile_mode:
+            if SysMgr.outPath and not topfile_mode and not SysMgr.jsonEnable:
                 if "NOSUMMARY" not in SysMgr.environList and cumulative:
                     twoLine = "=" * SysMgr.lineLength
                     conv = UtilMgr.convNum
@@ -177059,12 +177238,23 @@ class BpfMgr(object):
         import collections
 
         socks = []
+        blf_output = False
+        blf_state = None
         try:
             iface = SysMgr.getMainArg() if SysMgr.hasMainArg() else ""
             interval = max(float(SysMgr.intervalEnable or 3.0), 0.5)
             envList = SysMgr.environList
 
-            bitrate = int((envList.get("BITRATE") or ["500000"])[0])
+            try:
+                bitrate = int((envList.get("BITRATE") or ["500000"])[0])
+                if bitrate <= 0:
+                    raise ValueError("bitrate must be > 0")
+            except Exception:
+                SysMgr.printWarn(
+                    "invalid BITRATE '%s'; using 500000"
+                    % (envList.get("BITRATE") or [""])[0]
+                )
+                bitrate = 500000
             dbc_path = (envList.get("DBCFILE") or [None])[0]
             sort_by_id = "SORTBYID" in envList
             sort_cycle = "SORTBYCYCLE" in envList
@@ -177075,11 +177265,16 @@ class BpfMgr(object):
             use_canfd = "CANFD" in envList
             eff_only = "EFF" in envList
             _minrate_v = (envList.get("MINRATE") or [None])[0]
-            min_rate_hz = float(_minrate_v) if _minrate_v else 0.0
+            try:
+                min_rate_hz = max(0.0, float(_minrate_v)) if _minrate_v else 0.0
+            except Exception:
+                SysMgr.printWarn(
+                    "invalid MINRATE '%s'; using 0.0" % _minrate_v
+                )
+                min_rate_hz = 0.0
 
             blf_input = SysMgr.inputParam
             blf_output = "BLFFORMAT" in envList and bool(SysMgr.outPath)
-            blf_state = None
             if blf_output:
                 blf_state = BpfMgr._canBlfOpenWrite(SysMgr.outPath)
                 SysMgr.printInfo("BLF output: %s" % SysMgr.outPath)
@@ -177671,6 +177866,8 @@ class BpfMgr(object):
         import time
 
         socks = []
+        blf_output = False
+        blf_state = None
         try:
             # disable pager — cansnoop is a streaming command #
             SysMgr.streamEnable = True
@@ -177689,7 +177886,6 @@ class BpfMgr(object):
 
             blf_input = SysMgr.inputParam
             blf_output = "BLFFORMAT" in envList and bool(SysMgr.outPath)
-            blf_state = None
             if blf_output:
                 blf_state = BpfMgr._canBlfOpenWrite(SysMgr.outPath)
                 SysMgr.printInfo("BLF output: %s" % SysMgr.outPath)
@@ -220386,6 +220582,8 @@ class TaskAnalyzer(object):
         header = None
         retList = []
         validFileList = []
+        _seenFdata = set()
+        _fdataChunks = []
         for fidx, fname in enumerate(flist):
             fname = os.path.realpath(fname)
             objPath = fname + ".obj"
@@ -220419,10 +220617,12 @@ class TaskAnalyzer(object):
             ret = TaskAnalyzer.getSummaryData(fname, incHdr, update=True)
             if ret:
                 nrTotal += 1
-                if nrTotal >= maxFileCnt:
+                if nrTotal > maxFileCnt:
                     if pid == 0:
                         os._exit(0)
                     break
+                if not parallel:
+                    validFileList.append(fname)
             elif pid == 0:
                 os._exit(0)
             else:
@@ -220465,19 +220665,23 @@ class TaskAnalyzer(object):
 
                 os._exit(0)
 
-            fdata_set = dict.fromkeys(fdata)
             newData = []
             for item in data:
-                if item not in fdata_set:
-                    fdata_set[item] = None
+                if item not in _seenFdata:
+                    _seenFdata.add(item)
                     newData.append(item)
 
-            fdata = newData + fdata
+            if newData:
+                _fdataChunks.append(newData)
 
             if pid == 0:
-                UtilMgr.saveObject2File(fdata, objPath)
+                UtilMgr.saveObject2File(newData, objPath)
 
                 os._exit(0)
+
+        if _fdataChunks:
+            for _chunk in reversed(_fdataChunks):
+                fdata.extend(_chunk)
 
         if parallel:
             SysMgr.waitChild()
@@ -220491,8 +220695,7 @@ class TaskAnalyzer(object):
                 validFileList.append(UtilMgr.rstrip(fpath, ".obj"))
 
                 if "CLASSIFYGROUP" not in SysMgr.environList:
-                    fdata += fobj
-                    fdata = list(dict.fromkeys(fdata))
+                    fdata.extend(fobj)
                     continue
 
                 for gname, glist in (
@@ -220510,6 +220713,9 @@ class TaskAnalyzer(object):
                                     glist[k][sk] = sv
                             else:
                                 glist[k][sk] += sv
+
+            if fdata and "CLASSIFYGROUP" not in SysMgr.environList:
+                fdata = list(dict.fromkeys(fdata))
 
             SysMgr.removeFiles(retList, False)
 
@@ -227547,7 +227753,7 @@ class TaskAnalyzer(object):
             for a in anomalies:
                 if not isinstance(a, dict):
                     continue
-                sev = a.get("severity") or "medium"
+                sev = str(a.get("severity") or "medium")
                 desc = UtilMgr.convHTMLChar(str(a.get("description") or ""))
                 color = (
                     "#e74c3c"
@@ -227558,7 +227764,11 @@ class TaskAnalyzer(object):
                     '<div style="padding:2px 0 2px 6px;border-left:3px solid {col};'
                     'margin:3px 0;color:{col};word-break:break-word;">'
                     "[{sev}] {desc}</div>"
-                ).format(col=color, sev=sev.upper(), desc=desc)
+                ).format(
+                    col=color,
+                    sev=UtilMgr.convHTMLChar(sev.upper()),
+                    desc=desc,
+                )
 
             rec_divs = ""
             for r in recommendations:
@@ -227716,7 +227926,7 @@ class TaskAnalyzer(object):
             for a in anomalies:
                 if not isinstance(a, dict):
                     continue
-                sev = a.get("severity") or "medium"
+                sev = str(a.get("severity") or "medium")
                 desc = UtilMgr.convHTMLChar(str(a.get("description") or ""))
                 t = a.get("time_index", a.get("time", "")) or ""
                 color = (
@@ -227724,14 +227934,23 @@ class TaskAnalyzer(object):
                     if sev == "high"
                     else "#f39c12" if sev == "medium" else "#3498db"
                 )
-                time_str = "t={0}: ".format(t) if t != "" else ""
+                time_str = (
+                    "t={0}: ".format(UtilMgr.convHTMLChar(str(t)))
+                    if t != ""
+                    else ""
+                )
                 anomaly_items += (
                     '<div style="padding:3px 8px;margin:2px 0;'
                     "border-left:3px solid {col};font-size:11px;"
                     'word-break:break-word;">'
                     '<span style="color:{col};font-weight:bold;">[{sev}]</span>'
                     " {t}{desc}</div>"
-                ).format(col=color, sev=sev.upper(), t=time_str, desc=desc)
+                ).format(
+                    col=color,
+                    sev=UtilMgr.convHTMLChar(sev.upper()),
+                    t=time_str,
+                    desc=desc,
+                )
 
             rec_items = "".join(
                 '<li style="margin:2px 0;font-size:11px;">{0}</li>'.format(
@@ -239237,8 +239456,12 @@ im.addEventListener('click',function(){im.classList.toggle('full');});});
                             pass
                     return super(NumpyEncoder, self).default(obj)
 
-            plot_data_json = json.dumps(plot_data, cls=NumpyEncoder)
-            axes_bounds_json = json.dumps(axes_bounds, cls=NumpyEncoder)
+            plot_data_json = json.dumps(plot_data, cls=NumpyEncoder).replace(
+                "</", "<\\/"
+            )
+            axes_bounds_json = json.dumps(
+                axes_bounds, cls=NumpyEncoder
+            ).replace("</", "<\\/")
 
             # Compute datetime offset for JS (avoids fragile SVG label parsing) #
             use_datetime = 1 if "DATETIME" in SysMgr.environList else 0
@@ -244825,6 +245048,9 @@ function isAutoNamedPlot(name) {{
                 outFd.write(html_str)
                 if hasattr(outFd, "close"):
                     outFd.close()
+            elif sys.version_info >= (3, 0):
+                with open(fname, "w", encoding="utf-8") as f:
+                    f.write(html_str)
             else:
                 with open(fname, "w") as f:
                     f.write(html_str)
@@ -274492,18 +274718,19 @@ function isAutoNamedPlot(name) {{
             if "load" not in SysMgr.thrTarget:
                 raise Exception()
 
-            intval = _getIntval("load")
-
             for attr in ("load1m", "load5m", "load15m"):
                 if attr not in SysMgr.thrItemList:
                     continue
 
+                loadVal = self.reportData["system"][attr]
+                self.addSysInterval("load", attr, loadVal, True)
+                intval = _getIntval(attr)
                 self.checkThreshold(
                     "load",
                     attr,
                     "LOAD",
                     None,
-                    self.reportData["system"][attr],
+                    loadVal,
                     intval=intval,
                 )
         except SystemExit:
