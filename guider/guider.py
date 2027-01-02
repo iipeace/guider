@@ -21754,11 +21754,18 @@ class FunctionAnalyzer(object):
                 else:
                     targetStack = []
 
-                # Find user stack allocated this page #
-                for val in targetStack:
-                    if id(val[subStackIndex]) != allocStackAddr:
-                        continue
+                _uStackMap = getattr(self, "_userStackById", None)
+                _kStackMap = getattr(self, "_kerStackById", None)
 
+                # Find user stack allocated this page (O(1) via index with fallback) #
+                val = _uStackMap.get(allocStackAddr) if _uStackMap else None
+                if val is None:
+                    for _v in targetStack:
+                        if id(_v[subStackIndex]) == allocStackAddr:
+                            val = _v
+                            break
+
+                if val is not None:
                     val[pageAllocIndex] -= 1
                     val[argIndex][subStackPageInfoIdx] -= 1
 
@@ -21766,12 +21773,18 @@ class FunctionAnalyzer(object):
                         subTargetStack = self.userSymData[sym]["symStack"]
                     elif self.sort == "pos":
                         subTargetStack = self.userSymData[sym]["stack"]
+                    else:
+                        subTargetStack = []
 
                     # Find user stack to free this page #
-                    for sval in subTargetStack:
-                        if id(sval[subStackIndex]) != stackAddr:
-                            continue
+                    sval = _uStackMap.get(stackAddr) if _uStackMap else None
+                    if sval is None:
+                        for _sv in subTargetStack:
+                            if id(_sv[subStackIndex]) == stackAddr:
+                                sval = _sv
+                                break
 
+                    if sval is not None:
                         if not self.userSymData[allocSym]["pagePair"]:
                             self.userSymData[allocSym]["pagePair"] = {}
 
@@ -21827,30 +21840,35 @@ class FunctionAnalyzer(object):
                         if not allocator["valueList"]:
                             allocator["valueList"] = {}
                         try:
-                            allocator["valueList"][pageType] += 1
+                            allocator["valueList"][pType] += 1
                         except:
-                            allocator["valueList"][pageType] = 1
-
-                        break
-                    break
+                            allocator["valueList"][pType] = 1
 
                 kernelTargetStack = self.kerSymData[allocKernelSym]["stack"]
 
                 # Find kernel stack allocated this page #
-                for val in kernelTargetStack:
-                    if id(val[subStackIndex]) != allocKernelStackAddr:
-                        continue
+                val = _kStackMap.get(allocKernelStackAddr) if _kStackMap else None
+                if val is None:
+                    for _v in kernelTargetStack:
+                        if id(_v[subStackIndex]) == allocKernelStackAddr:
+                            val = _v
+                            break
 
+                if val is not None:
                     val[pageAllocIndex] -= 1
                     val[argIndex][subStackPageInfoIdx] -= 1
 
                     subTargetStack = self.kerSymData[ksym]["stack"]
 
                     # Find kernel stack to free this page #
-                    for sval in subTargetStack:
-                        if id(sval[subStackIndex]) != kstackAddr:
-                            continue
+                    sval = _kStackMap.get(kstackAddr) if _kStackMap else None
+                    if sval is None:
+                        for _sv in subTargetStack:
+                            if id(_sv[subStackIndex]) == kstackAddr:
+                                sval = _sv
+                                break
 
+                    if sval is not None:
                         kernelData = self.kerSymData[allocKernelSym]
 
                         if not kernelData["pagePair"]:
@@ -21900,13 +21918,9 @@ class FunctionAnalyzer(object):
                         if not allocator["valueList"]:
                             allocator["valueList"] = {}
                         try:
-                            allocator["valueList"][pageType] += 1
+                            allocator["valueList"][pType] += 1
                         except:
-                            allocator["valueList"][pageType] = 1
-
-                        break
-
-                    break
+                            allocator["valueList"][pType] = 1
 
                 self.pageTable.pop(pfnv, None)
             except SystemExit:
@@ -22029,23 +22043,36 @@ class FunctionAnalyzer(object):
                     targetStack = self.userSymData[allocSym]["symStack"]
                 elif self.sort == "pos":
                     targetStack = self.userSymData[allocSym]["stack"]
+                else:
+                    targetStack = []
+
+                _uStackMap = getattr(self, "_userStackById", None)
+                _kStackMap = getattr(self, "_kerStackById", None)
 
                 # Find user stack of symbol allocated this page #
-                for val in targetStack:
-                    if id(val[subStackIndex]) == allocStackAddr:
-                        val[pageAllocIndex] -= 1
-                        val[argIndex][subStackPageInfoIdx] -= 1
-                        break
+                val = _uStackMap.get(allocStackAddr) if _uStackMap else None
+                if val is None:
+                    for _v in targetStack:
+                        if id(_v[subStackIndex]) == allocStackAddr:
+                            val = _v
+                            break
+                if val is not None:
+                    val[pageAllocIndex] -= 1
+                    val[argIndex][subStackPageInfoIdx] -= 1
 
                 kernelTargetStack = self.kerSymData[allocKernelSym]["stack"]
 
                 # Find kernel stack of symbol allocated this page #
-                for val in kernelTargetStack:
-                    if id(val[subStackIndex]) == allocKernelStackAddr:
-                        # Decrease allocated page count of substack #
-                        val[pageAllocIndex] -= 1
-                        val[argIndex][subStackPageInfoIdx] -= 1
-                        break
+                val = _kStackMap.get(allocKernelStackAddr) if _kStackMap else None
+                if val is None:
+                    for _v in kernelTargetStack:
+                        if id(_v[subStackIndex]) == allocKernelStackAddr:
+                            val = _v
+                            break
+                if val is not None:
+                    # Decrease allocated page count of substack #
+                    val[pageAllocIndex] -= 1
+                    val[argIndex][subStackPageInfoIdx] -= 1
             except SystemExit:
                 sys.exit(0)
             except:
@@ -22079,6 +22106,9 @@ class FunctionAnalyzer(object):
         # turns O(E * S * D) linear scan + set() rebuilds into O(E * D) #
         userStackIdx = {}
         kerStackIdx = {}
+        # O(1) id(stack) -> stackInfo lookup for handlePageFree/handlePageAlloc #
+        self._userStackById = {}
+        self._kerStackById = {}
 
         # Merge call data by symbol or address #
         for val in self.userCallData:
@@ -22213,6 +22243,7 @@ class FunctionAnalyzer(object):
                 userStackIdx[uListId] = {uKey: tempList}
 
                 stackAddr = id(stack)
+                self._userStackById[stackAddr] = tempList
             else:
                 uMap = userStackIdx.get(uListId)
                 if uMap is None:
@@ -22234,6 +22265,7 @@ class FunctionAnalyzer(object):
                     uMap[uKey] = tempList
 
                     stackAddr = id(stack)
+                    self._userStackById[stackAddr] = tempList
 
             kernelTargetStack = self.kerSymData[ksym]["stack"]
 
@@ -22249,6 +22281,7 @@ class FunctionAnalyzer(object):
                 kerStackIdx[kListId] = {kKey: tempList}
 
                 kstackAddr = id(kernelStack)
+                self._kerStackById[kstackAddr] = tempList
             else:
                 kMap = kerStackIdx.get(kListId)
                 if kMap is None:
@@ -22270,6 +22303,7 @@ class FunctionAnalyzer(object):
                     kMap[kKey] = tempList
 
                     kstackAddr = id(kernelStack)
+                    self._kerStackById[kstackAddr] = tempList
 
             # Recover PAGE_FREE count to merge with unknownPageFreeCnt #
             if event == "PAGE_FREE":
@@ -22390,6 +22424,7 @@ class FunctionAnalyzer(object):
     def getSymbols(self):
         binPath = ""
         offsetList = []
+        idxList = []
         curIdx = 0
         nrNoFile = 0
         lastIdx = len(self.posData)
@@ -22422,14 +22457,21 @@ class FunctionAnalyzer(object):
             # of the previous binary once it changes #
             if binPath != value["binary"]:
                 if binPath != "":
-                    if self.getFileSymbolInfo(binPath, offsetList) == -1:
+                    if (
+                        self.getFileSymbolInfo(
+                            binPath, offsetList, idxList=idxList
+                        )
+                        == -1
+                    ):
                         nrNoFile += 1
                     offsetList = []
+                    idxList = []
 
                 if value["offset"] == hex(0):
                     offsetList.append(idx)
                 else:
                     offsetList.append(value["offset"])
+                idxList.append(idx)
 
                 binPath = value["binary"]
 
@@ -22444,13 +22486,14 @@ class FunctionAnalyzer(object):
                 # relocatable binary #
                 else:
                     offsetList.append(value["offset"])
+                idxList.append(idx)
 
         if self.posData:
             UtilMgr.deleteProgress()
 
         # flush the offset list of the last binary group #
         if binPath != "":
-            if self.getFileSymbolInfo(binPath, offsetList) == -1:
+            if self.getFileSymbolInfo(binPath, offsetList, idxList=idxList) == -1:
                 nrNoFile += 1
 
         if nrNoFile > 0:
@@ -22460,18 +22503,33 @@ class FunctionAnalyzer(object):
                 True,
             )
 
-    def getFileSymbolInfo(self, binPath, offsetList, onlyFunc=True):
+    def getFileSymbolInfo(
+        self, binPath, offsetList, onlyFunc=True, idxList=None
+    ):
         relocated = ElfAnalyzer.isRelocFile(binPath)
 
-        # build O(1) offset -> posData key map once for this binary
-        # instead of O(N log N) full-table re-sort per symbol #
-        binOffsetMap = {}
-        if relocated:
+        def _normHex(val):
+            try:
+                return hex(long(str(val), 16)).rstrip("L")
+            except SystemExit:
+                sys.exit(0)
+            except:
+                return str(val)
+
+        # build O(1) normalized addr/offset -> [posData keys] map once for this binary
+        # handles both relocated and non-relocatable binaries, Py2 "L" suffix,
+        # and multiple ASLR mappings sharing the same (binPath, offset) #
+        binAddrMap = {}
+        if idxList is not None:
+            for idx in idxList:
+                value = self.posData[idx]
+                key = _normHex(value["offset"] if relocated else idx)
+                binAddrMap.setdefault(key, []).append(idx)
+        else:
             for idx, value in self.posData.items():
                 if value["binary"] == binPath:
-                    off = value["offset"]
-                    if off not in binOffsetMap:
-                        binOffsetMap[off] = idx
+                    key = _normHex(value["offset"] if relocated else idx)
+                    binAddrMap.setdefault(key, []).append(idx)
 
         def _updateSymbol(addr, symbol, src, relocated):
             if not addr:
@@ -22479,65 +22537,58 @@ class FunctionAnalyzer(object):
             elif symbol == "??":
                 symbol = addr
 
-            if not relocated:
-                try:
-                    savedSymbol = self.posData[addr]["symbol"]
-                except:
-                    return -1
+            targets = binAddrMap.get(_normHex(addr))
+            if not targets and addr in self.posData:
+                targets = [addr]
+            if not targets:
+                return -1
 
-                """
-                Check whether saved symbol found by
-                previous addr2line is right #
-                """
-                if (
-                    not savedSymbol
-                    or savedSymbol in ("", addr)
-                    or savedSymbol[0] == "$"
-                ):
-                    self.posData[addr]["symbol"] = symbol
+            shortSrc = src
+            if not SysMgr.showAll:
+                fileIdx = src.rfind("/")
+                if fileIdx >= 0:
+                    shortSrc = src[fileIdx + 1 :]
 
-                    if SysMgr.showAll:
-                        self.posData[addr]["src"] = src
-                    else:
-                        fileIdx = src.rfind("/")
-                        if fileIdx >= 0:
-                            self.posData[addr]["src"] = src[fileIdx + 1 :]
-
-                return
-
-            idx = binOffsetMap.get(addr)
-            if idx is not None:
+            for idx in targets:
                 savedSymbol = self.posData[idx]["symbol"]
-
                 if (
                     not savedSymbol
-                    or savedSymbol in ("", addr)
+                    or savedSymbol in ("", addr, idx)
                     or savedSymbol[0] == "$"
                 ):
                     self.posData[idx]["symbol"] = symbol
+                    self.posData[idx]["src"] = shortSrc
 
-                    if SysMgr.showAll:
-                        self.posData[idx]["src"] = src
-                    else:
-                        fileIdx = src.rfind("/")
-                        if fileIdx >= 0:
-                            self.posData[idx]["src"] = src[fileIdx + 1 :]
+            return 0
 
         if not os.path.isfile(binPath):
-            for addr in offsetList:
-                try:
-                    if not relocated:
-                        self.posData[addr]["symbol"] = "NoFile"
-                        self.posData[addr]["src"] = "NoFile"
-                    else:
-                        idx = binOffsetMap.get(hex(long(addr, 16)))
-                        if idx is not None:
-                            self.posData[idx]["symbol"] = "NoFile"
-                            self.posData[idx]["src"] = "NoFile"
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    SysMgr.printWarn("failed to find address %s" % addr)
+            missingTargets = (
+                idxList
+                if idxList is not None
+                else [
+                    idx
+                    for idx, val in self.posData.items()
+                    if val["binary"] == binPath
+                ]
+            )
+            if missingTargets:
+                for idx in missingTargets:
+                    self.posData[idx]["symbol"] = "NoFile"
+                    self.posData[idx]["src"] = "NoFile"
+            else:
+                for addr in offsetList:
+                    try:
+                        targets = binAddrMap.get(_normHex(addr))
+                        if not targets and addr in self.posData:
+                            targets = [addr]
+                        if targets:
+                            for idx in targets:
+                                self.posData[idx]["symbol"] = "NoFile"
+                                self.posData[idx]["src"] = "NoFile"
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        SysMgr.printWarn("failed to find address %s" % addr)
             return -1
 
         if not SysMgr.userEnable:
@@ -23030,7 +23081,7 @@ class FunctionAnalyzer(object):
                 )
 
                 if offset:
-                    if ElfAnalyzer.isRelocFile(path):
+                    if ElfAnalyzer.isRelocFile(self.posData[pos]["binary"]):
                         self.posData[pos]["offset"] = offset
 
             if not self.nowCtx["userStack"]:
@@ -24136,7 +24187,11 @@ class FunctionAnalyzer(object):
             m = FunctionAnalyzer._RE_STACK_PATH_OFF.match(string)
             if m:
                 d = m.groupdict()
-                return (d["pos"], d["path"], hex(long(d["offset"], 16)))
+                return (
+                    d["pos"],
+                    d["path"],
+                    hex(long(d["offset"], 16)).rstrip("L"),
+                )
 
             # exist only pos #
             pos = string.find("=>  <")
@@ -24185,12 +24240,13 @@ class FunctionAnalyzer(object):
             ):
                 continue
 
-            if ElfAnalyzer.isRelocFile(data["binName"]):
-                return SysMgr.rootPath + data["binName"], hex(
+            binPath = os.path.normpath(SysMgr.rootPath + data["binName"])
+            if ElfAnalyzer.isRelocFile(binPath):
+                return binPath, hex(
                     long(addr, 16) - long(data["startAddr"], 16)
-                )
+                ).rstrip("L")
             else:
-                return SysMgr.rootPath + data["binName"], hex(long(addr, 16))
+                return binPath, hex(long(addr, 16)).rstrip("L")
 
         SysMgr.printWarn(
             "failed to get the binary info of %s in mapping table" % addr
@@ -24395,7 +24451,7 @@ class FunctionAnalyzer(object):
             if (
                 breakCond < 1
                 and not SysMgr.showAll
-                and SysMgr.filterGroup == []
+                and not self.target
             ):
                 break
 
@@ -24704,7 +24760,10 @@ class FunctionAnalyzer(object):
         )
 
         for call in self.sysCallData:
-            event = ConfigMgr.sysList[call[0]][4:]
+            try:
+                event = ConfigMgr.sysList[call[0]][4:]
+            except (KeyError, IndexError, TypeError):
+                event = str(call[0])
             args, time, core, tid = call[1][:4]
 
             title = "{0:^32}| {1:>16}({2:>7})| {3:>6} | {4:>15} |".format(
@@ -24986,7 +25045,7 @@ class FunctionAnalyzer(object):
         )
 
         # sort by time #
-        for call in sorted(self.customCallData, key=lambda e: e[1][1]):
+        for call in sorted(self.customCallData, key=lambda e: float(e[1][1])):
             event = call[0]
             args = call[1][0]
             time = call[1][1]
@@ -25269,6 +25328,9 @@ class FunctionAnalyzer(object):
             ):
                 exceptList.setdefault(pos, {})
 
+        callList = {}
+        drawflame = "DRAWFLAME" in SysMgr.environList
+
         for idx, value in sorted(
             self.kerSymData.items(),
             key=lambda e: e[1]["tickCnt"],
@@ -25286,7 +25348,7 @@ class FunctionAnalyzer(object):
             SysMgr.printPipe("{0:7}% |{1:^134}".format(cpuPer, idx))
             """
 
-            value["stack"].sort(reverse=True)
+            value["stack"].sort(key=lambda x: x[cpuTickIndex], reverse=True)
 
             mergedSymbolChain = {}
 
@@ -25333,26 +25395,24 @@ class FunctionAnalyzer(object):
                 except:
                     mergedSymbolChain[symbolStack] = cpuCnt
 
-            callList = {}
-            drawflame = "DRAWFLAME" in SysMgr.environList
-
             for chain, tick in sorted(
                 mergedSymbolChain.items(), key=lambda e: e[1], reverse=True
             ):
                 cpuPer = (tick / float(value["tickCnt"])) * 100
 
                 if drawflame:
-                    callList[chain.lstrip("<- ")] = tick
+                    chainKey = chain.lstrip("<- ")
+                    callList[chainKey] = callList.get(chainKey, 0) + tick
 
                 SysMgr.printPipe("{0:7.1f}% |{1:32}".format(cpuPer, chain))
 
             SysMgr.printPipe(oneLine)
 
-            if self.periodicEventCnt == 0:
-                SysMgr.printPipe(UtilMgr.NONE_STR + "\n" + oneLine)
+        if self.periodicEventCnt == 0:
+            SysMgr.printPipe(UtilMgr.NONE_STR + "\n" + oneLine)
 
-            if drawflame and callList:
-                Debugger.drawFlameSample(callList, titleStr, ".cpu.kernel")
+        if drawflame and callList:
+            Debugger.drawFlameSample(callList, titleStr, ".cpu.kernel")
 
         SysMgr.printPipe("\n\n")
 
@@ -26046,7 +26106,7 @@ class FunctionAnalyzer(object):
 
         # sort by time #
         for segment in sorted(
-            self.heapTable.items(), key=lambda e: e[1]["time"]
+            self.heapTable.items(), key=lambda e: float(e[1]["time"])
         ):
             addr = segment[0]
 
@@ -26135,7 +26195,13 @@ class FunctionAnalyzer(object):
 
                 for subcall in stack:
                     try:
-                        nextCall = " <- %s" % (subcall)
+                        symName = (
+                            self.posData[subcall]["symbol"]
+                            if subcall in self.posData
+                            and self.posData[subcall].get("symbol")
+                            else subcall
+                        )
+                        nextCall = " <- %s" % (symName)
                         if SysMgr.lineLength > nowLen + len(nextCall):
                             kernelCall += nextCall
                             nowLen += len(nextCall)
@@ -26432,12 +26498,10 @@ class FunctionAnalyzer(object):
         elif self.sort == "pos":
             targetStack = value["stack"]
 
-        if index:
-            targetStack = sorted(
-                targetStack, key=lambda x: x[index], reverse=True
-            )
-        else:
-            targetStack.sort(reverse=True)
+        sortIdx = 0 if index is None else index
+        targetStack = sorted(
+            targetStack, key=lambda x: x[sortIdx], reverse=True
+        )
 
         return targetStack
 
@@ -29536,7 +29600,7 @@ class LogMgr(object):
                         "failed to get write permission for %s "
                         "so that use %s/guider.err"
                     )
-                    % (errorFile, SysMgr.cacheDirPath),
+                    % (errorFile, SysMgr.tmpPath),
                     True,
                 )
                 SysMgr.cacheDirPath = SysMgr.tmpPath
@@ -29778,18 +29842,17 @@ class LogMgr(object):
 
     @staticmethod
     def parseAtraceData(data):
-        try:
-            etc = data.get("etc").lstrip()
-            if etc[1] != "|":
-                return
-        except SystemExit:
-            sys.exit(0)
-        except:
-            pass
+        rawEtc = data.get("etc")
+        if not rawEtc:
+            return
+        etc = rawEtc.lstrip()
+        if len(etc) < 2 or etc[1] != "|":
+            return
 
         etc = etc.split("|", 2)
         if len(etc) < 2:
             return
+        payload = etc[2] if len(etc) > 2 else ""
 
         task = data.get("tgid" if SysMgr.processEnable else "thread")
         tid = data.get("thread")
@@ -29859,8 +29922,9 @@ class LogMgr(object):
                 SysMgr.printWarn("failed to update atrace stat", True, True)
 
         def _addStack(pid, stack, point, diff):
-            # skip sentinel entries for LOGFILTER-dropped 'B' events #
-            symStack = " <- ".join([s[1] for s in stack if s[1]])
+            # skip sentinel entries for LOGFILTER-dropped 'B' events;
+            # reverse stack so callchain is leaf <- parent <- ... <- root #
+            symStack = " <- ".join([s[1] for s in reversed(stack) if s[1]])
             if point:
                 if symStack:
                     symStack = point + " <- " + symStack
@@ -29889,7 +29953,7 @@ class LogMgr(object):
 
         logFilter = SysMgr.environList.get("LOGFILTER")
         if logFilter and event not in ("E",):
-            if not UtilMgr.isValidStr(etc[2], logFilter):
+            if not UtilMgr.isValidStr(payload, logFilter):
                 if event == "B":
                     """Still push a sentinel (name=None) so the stack depth stays correct; otherwise the matching 'E'
                     below would unconditionally pop an unrelated, unfiltered span and desync the per-thread stack from
@@ -29899,7 +29963,7 @@ class LogMgr(object):
 
         # Begin Trace #
         if event == "B":
-            taskInfo["stack"].append([tm, etc[2]])
+            taskInfo["stack"].append([tm, payload])
         # End Trace #
         elif event == "E":
             try:
@@ -29960,13 +30024,13 @@ class LogMgr(object):
             # TODO: handle interval #
 
             if "DRAWFLAME" in SysMgr.environList:
-                _addStack(tid, taskInfo["stack"], etc[2], 0)
+                _addStack(tid, taskInfo["stack"], payload, 0)
 
-            _updateStat(event, statInfo, tid, 0, tm, etc[2], data)
+            _updateStat(event, statInfo, tid, 0, tm, payload, data)
 
         # Async Begin Trace (S|pid|name|cookie) / Async Track Begin (G|pid|name|cookie) #
         elif event in ("S", "G"):
-            parts = etc[2].split("|", 1)
+            parts = payload.split("|", 1)
             name = parts[0]
             cookie = parts[1].strip() if len(parts) > 1 else "0"
             key = (name, cookie)
@@ -29979,7 +30043,7 @@ class LogMgr(object):
 
         # Async End Trace (F|pid|name|cookie) / Async Track End (H|pid|name|cookie) #
         elif event in ("F", "H"):
-            parts = etc[2].split("|", 1)
+            parts = payload.split("|", 1)
             name = parts[0]
             cookie = parts[1].strip() if len(parts) > 1 else "0"
             key = (name, cookie)
@@ -30048,7 +30112,7 @@ class LogMgr(object):
 
             if "SERVER" in SysMgr.environList:
                 task = d["dproc"]
-                opposite = data["tgid"]
+                opposite = data.get("tgid") or tid
             else:
                 opposite = d["dproc"]
 
@@ -30396,11 +30460,11 @@ class LogMgr(object):
                 )
             elif SysMgr.processEnable:
                 pid = values.get("pid")
-                pid = tid if pid.startswith(("<.", "-")) else pid
+                pid = tid if (not pid or pid.startswith(("<.", "-"))) else pid
                 return SysMgr.getComm(pid)
             else:
                 comm = values.get("comm")
-                if comm.startswith(("<.", "-")):
+                if not comm or comm.startswith(("<.", "-")):
                     comm = SysMgr.getComm(tid, default="?")
                 return comm
 
@@ -30648,7 +30712,16 @@ class LogMgr(object):
             printed = False
             for ckey, cvalue in sorted(
                 values.get("point", {}).items(),
-                key=lambda e: (e[1].get(sortRes, 0), e[1]["count"]),
+                key=lambda e: (
+                    (
+                        e[1]["usage"] / float(e[1]["count"])
+                        if e[1].get("count")
+                        else 0
+                    )
+                    if sortRes == "avg"
+                    else e[1].get(sortRes, 0),
+                    e[1]["count"],
+                ),
                 reverse=True,
             ):
                 if quitLoop or (not force and SysMgr.checkCutCond()):
@@ -30709,10 +30782,11 @@ class LogMgr(object):
                 continue
             try:
                 comm = LogMgr.atraceStat.get(pid, {}).get("comm", "?")
-                calls = " <- ".join([s[1] for s in stack])
-                SysMgr.printWarn(
-                    "Incomplete jobs of %s(%s): %s" % (comm, pid, calls)
-                )
+                calls = " <- ".join([s[1] for s in stack if s[1]])
+                if calls:
+                    SysMgr.printWarn(
+                        "Incomplete jobs of %s(%s): %s" % (comm, pid, calls)
+                    )
             except SystemExit:
                 sys.exit(0)
             except:
@@ -30766,7 +30840,7 @@ class LogMgr(object):
                     force=True,
                 )
 
-            if (pendingSync or pendingAsync) and flush:
+            if (pendingSync or pendingAsync) and flush and not SysMgr.jsonEnable:
                 SysMgr.printTopStats()
 
         LogMgr.atraceStat = {}
@@ -30878,11 +30952,11 @@ class LogMgr(object):
                 return SysMgr.getCmdline(tid, default="?")
             elif SysMgr.processEnable:
                 pid = values.get("pid")
-                pid = tid if pid.startswith("-") else pid
+                pid = tid if (not pid or pid.startswith("-")) else pid
                 return SysMgr.getComm(pid)
             else:
                 comm = values.get("comm")
-                if comm.startswith(("<.", "-")):
+                if not comm or comm.startswith(("<.", "-")):
                     comm = SysMgr.getComm(tid, default="?")
                 return comm
 
@@ -31183,7 +31257,7 @@ class LogMgr(object):
 
         if SysMgr.jsonEnable:
             SysMgr.printPipe(UtilMgr.convDict2Str(jsonStat, gpretty=True))
-        else:
+        elif flush:
             SysMgr.printTopStats()
 
         # warn about in-flight transactions at final termination #
@@ -31212,7 +31286,7 @@ class LogMgr(object):
                         force=True,
                     )
 
-            if flush:
+            if flush and not SysMgr.jsonEnable:
                 SysMgr.printTopStats()
 
         LogMgr.binderStat = {}
@@ -31628,7 +31702,7 @@ class LogMgr(object):
             except:
                 SysMgr.printWarn("failed to read CPU usage", reason=True)
 
-        parseItem = checkTime or SysMgr.jsonEnable or cb
+        parseItem = checkTime or SysMgr.jsonEnable or cb or parser
 
         incProcName = "INCPROCNAME" in SysMgr.environList
 
@@ -31650,9 +31724,37 @@ class LogMgr(object):
         except:
             pos = 0
 
+        traceMaxLines = LogMgr._getMaxLines()
+        traceEmitted = 0
+
         while 1:
             # read a line #
-            log = traceFd.readline()
+            raw = traceFd.readline()
+
+            if not raw:
+                if SysMgr.inputParam:
+                    try:
+                        cur = traceFd.tell()
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        cur = 0
+
+                    if pos == cur:
+                        break
+                    else:
+                        pos = cur
+                else:
+                    if console:
+                        break
+                    else:
+                        time.sleep(0.1)
+                continue
+
+            if compressed and isinstance(raw, bytes):
+                log = raw.decode("utf-8", "replace")
+            else:
+                log = raw
 
             m = None
             if showProc or showCmdline:
@@ -31680,31 +31782,12 @@ class LogMgr(object):
                         elif lenDiff < 0:
                             log = (" " * abs(lenDiff)) + log
 
-            if compressed:
-                log = log.decode()
             log = log.rstrip()
 
             if not initialized:
                 initialized = TaskAnalyzer.setTraceAttr(log)
 
             if not log:
-                if SysMgr.inputParam:
-                    try:
-                        cur = traceFd.tell()
-                    except SystemExit:
-                        sys.exit(0)
-                    except:
-                        cur = 0
-
-                    if pos == cur:
-                        break
-                    else:
-                        pos = cur
-                else:
-                    if console:
-                        break
-                    else:
-                        time.sleep(0.1)
                 continue
             elif log[0] == "#":
                 continue
@@ -31776,12 +31859,9 @@ class LogMgr(object):
                     print(log)
 
             SysMgr.checkLogCond(log, watchcond, refilter)
-            _traceMax = LogMgr._getMaxLines()
-            if _traceMax:
-                _traceEmitted = getattr(LogMgr, "_traceMaxCnt", 0) + 1
-                LogMgr._traceMaxCnt = _traceEmitted
-                if _traceEmitted >= _traceMax:
-                    LogMgr._traceMaxCnt = 0
+            if traceMaxLines:
+                traceEmitted += 1
+                if traceEmitted >= traceMaxLines:
                     break
 
         if traceFd:
@@ -31823,7 +31903,7 @@ class LogMgr(object):
         total = LogMgr.andIntMsg.get("cnt", 0)
         msgs = LogMgr.andIntMsg.get("comm", {})
 
-        if total == 0:
+        if total == 0 or SysMgr.jsonEnable:
             return
 
         SysMgr.printPipe(
@@ -31846,7 +31926,7 @@ class LogMgr(object):
                 continue
 
             commCnt = tags.get("cnt", 0)
-            commPer = (commCnt / total) * 100
+            commPer = (commCnt / float(total)) * 100
             commStr = "{0:>16} {1:>8}({2:5.1f}%)".format(
                 comm, convNum(commCnt), commPer
             )
@@ -31898,43 +31978,44 @@ class LogMgr(object):
 
         SysMgr.waitUserInput(wait=0.000001, msg="DEFAULT")
 
-        SysMgr.addPrint(
-            (
-                "[%s] [Time: %7.3f] [Interval: %.1f] [NrMsg: %s] "
-                "%s [%s: %s/%s]\n"
-            )
-            % (
-                "AndLog Info",
-                SysMgr.uptime,
-                SysMgr.uptimeDiff,
-                convNum(LogMgr.andData["cnt"]),
-                sysStatStr,
-                logcatInfo,
-                lcpuStr,
-                lrssStr,
-            ),
-            force=force,
-        )
-
-        levCntStr = ", ".join(
-            [
-                "%s: %s"
-                % (
-                    k,
-                    UtilMgr.convColor(
-                        convNum(v), LogMgr.ANDROID_LOG_COLOR.get(k)
-                    ),
+        if not SysMgr.jsonEnable:
+            SysMgr.addPrint(
+                (
+                    "[%s] [Time: %7.3f] [Interval: %.1f] [NrMsg: %s] "
+                    "%s [%s: %s/%s]\n"
                 )
-                for k, v in LogMgr.andLevData.items()
-            ]
-        )
-        SysMgr.addPrint(
-            "{3:1}\n{0:^32} | {1:^65} | {2:1} \n{3:1}\n".format(
-                "TASK", "TAG", levCntStr, twoLine
-            ),
-            newline=2,
-            force=force,
-        )
+                % (
+                    "AndLog Info",
+                    SysMgr.uptime,
+                    SysMgr.uptimeDiff,
+                    convNum(LogMgr.andData["cnt"]),
+                    sysStatStr,
+                    logcatInfo,
+                    lcpuStr,
+                    lrssStr,
+                ),
+                force=force,
+            )
+
+            levCntStr = ", ".join(
+                [
+                    "%s: %s"
+                    % (
+                        k,
+                        UtilMgr.convColor(
+                            convNum(v), LogMgr.ANDROID_LOG_COLOR.get(k)
+                        ),
+                    )
+                    for k, v in LogMgr.andLevData.items()
+                ]
+            )
+            SysMgr.addPrint(
+                "{3:1}\n{0:^32} | {1:^65} | {2:1} \n{3:1}\n".format(
+                    "TASK", "TAG", levCntStr, twoLine
+                ),
+                newline=2,
+                force=force,
+            )
 
         def _getLevCnt(levDict):
             if not levDict:
@@ -31963,7 +32044,9 @@ class LogMgr(object):
             if comm == "cnt":
                 continue
 
-            if quitLoop or (not force and SysMgr.checkCutCond()):
+            if not SysMgr.jsonEnable and (
+                quitLoop or (not force and SysMgr.checkCutCond())
+            ):
                 break
 
             commCnt = tags.get("cnt")
@@ -31971,13 +32054,14 @@ class LogMgr(object):
                 commCnt / totalCnt
             ) * 100
             commLevData = LogMgr.andSubLevData.get(comm, {})
-            commStr = "{0:>8}({1:5.1f}%) {2:<85} |-{3:1}\n".format(
-                convNum(commCnt),
-                commPer,
-                comm,
-                _getLevCnt(commLevData.get("LOGLEV")),
-            )
-            SysMgr.addPrint(commStr, force=force)
+            if not SysMgr.jsonEnable:
+                commStr = "{0:>8}({1:5.1f}%) {2:<85} |-{3:1}\n".format(
+                    convNum(commCnt),
+                    commPer,
+                    comm,
+                    _getLevCnt(commLevData.get("LOGLEV")),
+                )
+                SysMgr.addPrint(commStr, force=force)
             logCnt += 1
 
             for tag, items in sorted(
@@ -31988,7 +32072,9 @@ class LogMgr(object):
                 if tag in ("cnt", "per"):
                     continue
 
-                if quitLoop or (not force and SysMgr.checkCutCond()):
+                if not SysMgr.jsonEnable and (
+                    quitLoop or (not force and SysMgr.checkCutCond())
+                ):
                     quitLoop = True
                     break
 
@@ -31996,20 +32082,22 @@ class LogMgr(object):
                 LogMgr.andData["comm"][comm][tag]["per"] = tagPer = (
                     tagCnt / float(commCnt)
                 ) * 100
-                tagStr = "{0:1}{1:>83} {2:>8}({3:5.1f}%)    |-{4:1}\n".format(
-                    " ",
-                    tag,
-                    convNum(tagCnt),
-                    tagPer,
-                    _getLevCnt(commLevData.get(tag, {}).get("LOGLEV")),
-                )
-                SysMgr.addPrint(tagStr, force=force)
+                if not SysMgr.jsonEnable:
+                    tagStr = "{0:1}{1:>83} {2:>8}({3:5.1f}%)    |-{4:1}\n".format(
+                        " ",
+                        tag,
+                        convNum(tagCnt),
+                        tagPer,
+                        _getLevCnt(commLevData.get(tag, {}).get("LOGLEV")),
+                    )
+                    SysMgr.addPrint(tagStr, force=force)
 
-        if logCnt == 0:
-            SysMgr.addPrint(UtilMgr.NONE_STR + "\n", force=force)
+        if not SysMgr.jsonEnable:
+            if logCnt == 0:
+                SysMgr.addPrint(UtilMgr.NONE_STR + "\n", force=force)
 
-        if not quitLoop:
-            SysMgr.addPrint("%s\n" % oneLine, force=force)
+            if not quitLoop:
+                SysMgr.addPrint("%s\n" % oneLine, force=force)
 
         if SysMgr.jsonEnable:
             SysMgr.printPipe(UtilMgr.convDict2Str(LogMgr.andData))
@@ -32166,7 +32254,8 @@ class LogMgr(object):
 
         # parent branch (0 would be the forked child) #
         if pid > 0:
-            LogMgr.logcatPid = pid
+            childPid = pid
+            LogMgr.logcatPid = childPid
 
             if SysMgr.andTopEnable:
                 try:
@@ -32293,268 +32382,292 @@ class LogMgr(object):
 
                 SysMgr.checkLogCond(log, watchcond, refilter)
 
-            while 1:
-                log = rdPipe.readline()
+            try:
+                while 1:
+                    log = rdPipe.readline()
 
-                if not log:
-                    if not SysMgr.isAlive(pid):
-                        break
+                    if not log:
+                        if not SysMgr.isAlive(childPid):
+                            break
 
-                    if console or inputFd:
-                        if SysMgr.andTopEnable:
-                            signal.alarm(0)
-                            LogMgr.onAndAlarm(None, None)
+                        if console or inputFd:
+                            if SysMgr.andTopEnable:
+                                signal.alarm(0)
+                                LogMgr.onAndAlarm(None, None)
 
-                            if taskObj:
-                                SysMgr.drawTimeline(
-                                    inputData=taskObj.timelineData,
-                                    outputPath=timelineOutput,
-                                    start=startTime,
-                                )
+                                if taskObj:
+                                    SysMgr.drawTimeline(
+                                        inputData=taskObj.timelineData,
+                                        outputPath=timelineOutput,
+                                        start=startTime,
+                                    )
 
-                            sys.exit(0)
-                        time.sleep(0.01)
-                        continue
-                    else:
-                        time.sleep(0.1)
+                                sys.exit(0)
+                            time.sleep(0.01)
+                            continue
+                        else:
+                            time.sleep(0.1)
+                            continue
 
-                try:
-                    log = log.decode()
-                except SystemExit:
-                    sys.exit(0)
-                except:
                     try:
-                        log = repr(log)[2:-1]
+                        log = log.decode()
                     except SystemExit:
                         sys.exit(0)
                     except:
-                        log = repr(log)
+                        try:
+                            log = repr(log)[2:-1]
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            log = repr(log)
 
-                if not UtilMgr.isValidStr(log, inc=True):
-                    continue
+                    if not UtilMgr.isValidStr(log, inc=True):
+                        continue
 
-                if removeFilePrefix:
-                    startIndex = log.find(":")
-                    if startIndex >= 0:
-                        startIndex += 2
+                    if removeFilePrefix:
+                        startIndex = log.find(":")
+                        if startIndex >= 0:
+                            startIndex += 2
+                        else:
+                            startIndex = 0
+                        log = log[startIndex:]
+
+                    if onlyMsg:
+                        log = log.rstrip()
+
+                        _printLog()
+                        if andMaxLines:
+                            andEmitted += 1
+                            if andEmitted >= andMaxLines:
+                                break
+
+                        continue
+
+                    try:
+                        meta, msg = log.split(": ", 1)
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        continue
+
+                    items = meta.split()
+
+                    try:
+                        pid, tid, lev = items[procInfoIdx : procInfoIdx + 3]
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        SysMgr.printErr("failed to parse '%s'" % items, True)
+                        continue
+
+                    try:
+                        if levList and levList[lev] < levFilter:
+                            continue
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        SysMgr.printWarn(
+                            "failed to apply level filter", reason=True
+                        )
+
+                    if levSet and lev not in levSet:
+                        continue
+
+                    tag = items[-1]
+
+                    if tagFilter and not UtilMgr.isValidStr(tag, tagFilter):
+                        continue
+                    elif tagExFilter and UtilMgr.isValidStr(tag, tagExFilter):
+                        continue
+
+                    msg = msg.strip()
+
+                    # ERROR/FATAL levels always pass; otherwise require a match
+                    # against the critical-pattern regex #
+                    if onlyCritical and lev not in ("E", "F"):
+                        if not criticalRe.search(msg) and not criticalRe.search(
+                            tag
+                        ):
+                            continue
+
+                    pcomm = " "
+                    if not noComm and pid != "0":
+                        if useCmdline:
+                            pcomm = SysMgr.getCmdline(pid, cache=True, default=" ")
+                        else:
+                            pcomm = SysMgr.getComm(
+                                pid, cache=True, save=True, default=" "
+                            )
+
+                    if commFilter and not UtilMgr.isValidStr(pcomm, commFilter):
+                        continue
+                    elif commExFilter and UtilMgr.isValidStr(pcomm, commExFilter):
+                        continue
+
+                    if isMonotonic:
+                        ltime = items[0]
                     else:
-                        startIndex = 0
-                    log = log[startIndex:]
+                        ltime = items[0] + "T" + items[1]
+                    if printSummary:
+                        if isMonotonic:
+                            cur = long(float(ltime))
+                        else:
+                            cur = long(
+                                (
+                                    datetime.datetime.strptime(
+                                        "2024-" + ltime, "%Y-%m-%dT%H:%M:%S.%f"
+                                    )
+                                    - epochStart
+                                ).total_seconds()
+                            )
+                        if startDateTime == 0:
+                            startDateTime = cur
+                            endDateTime = cur
+                        else:
+                            endDateTime = cur
+                        SysMgr.uptimeDiff = endDateTime - startDateTime
+                        SysMgr.realUptimeDiff = SysMgr.uptimeDiff
 
-                if onlyMsg:
-                    log = log.rstrip()
+                    proc = "{0:>{commlen}}({1:>{pidlen}})".format(
+                        pcomm, pid, commlen=commlen, pidlen=pidlen
+                    )
+
+                    if mapData:
+                        msg = UtilMgr.replaceLineFromMap(
+                            msg, mapData, restr, ccolor
+                        )
+                        if not msg:
+                            continue
+
+                    if taskObj:
+                        if isMonotonic:
+                            start = float(items[0]) * 1000000
+                        else:
+                            start = (
+                                datetime.datetime.strptime(items[1], "%H:%M:%S.%f")
+                                - epochStart
+                            ).total_seconds() * 1000000
+                        if startTime == 0:
+                            startTime = start
+                        start -= startTime
+                        end = start + barLen
+                        taskObj.addTimelineData(pid, msg, proc, "LOG", start, end)
+
+                    # aggregate per-comm/tag counters for the summary view #
+                    if SysMgr.andTopEnable:
+                        LogMgr.andData["cnt"] += 1
+                        LogMgr.andLevData[lev] = LogMgr.andLevData.get(lev, 0) + 1
+
+                        try:
+                            target = pid if pcomm == " " else pcomm
+                            commData = LogMgr.andData["comm"].setdefault(
+                                target, {"cnt": 0}
+                            )
+                            commData["cnt"] += 1
+                            commData.setdefault(tag, {"cnt": 0})["cnt"] += 1
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            SysMgr.printWarn(
+                                "failed to save log info", reason=True
+                            )
+
+                        # add level count for each comm and tag #
+                        try:
+                            levData = LogMgr.andSubLevData.setdefault(
+                                target, {"LOGLEV": {}}
+                            )
+                            levData["LOGLEV"][lev] = (
+                                levData["LOGLEV"].get(lev, 0) + 1
+                            )
+                            subLevData = levData.setdefault(tag, {"LOGLEV": {}})
+                            subLevData["LOGLEV"][lev] = (
+                                subLevData["LOGLEV"].get(lev, 0) + 1
+                            )
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            SysMgr.printWarn(
+                                "failed to save level info", reason=True
+                            )
+
+                        continue
+
+                    thread = ""
+                    tcomm = " "
+                    if not SysMgr.processEnable:
+                        if tid != "0":
+                            if SysMgr.cmdlineEnable:
+                                tcomm = SysMgr.getCmdline(
+                                    tid, cache=True, default="?"
+                                )
+                            else:
+                                tcomm = SysMgr.getComm(
+                                    tid, cache=True, save=True, default=" "
+                                )
+
+                        if not SysMgr.jsonEnable:
+                            thread = "{0:>16}({1:>{pidlen}})".format(
+                                tcomm, tid, pidlen=pidlen
+                            )
+                            proc += "->" + thread
+
+                    if len(items) > 5:
+                        msg = items[5] + ": " + msg
+
+                    if SysMgr.jsonEnable:
+                        msgDict = {
+                            "pid": pid,
+                            "tid": tid,
+                            "level": lev,
+                            "pcomm": pcomm,
+                            "tcomm": tcomm,
+                            "tag": tag,
+                            "message": msg,
+                        }
+                        if not noTime:
+                            msgDict["time"] = ltime
+                        log = UtilMgr.convDict2Str(msgDict, pretty=not console)
+                    else:
+                        if noTime:
+                            ltime = ""
+
+                        # build log line #
+                        lcolor = colorList.get(lev)
+                        log = "%s %s %s %s" % (
+                            ltime,
+                            proc,
+                            UtilMgr.convColor(lev, lcolor),
+                            UtilMgr.convColor(msg, lcolor),
+                        )
+
+                    for word in highFilter:
+                        log = UtilMgr.highlightWord(log, word)
 
                     _printLog()
                     if andMaxLines:
                         andEmitted += 1
                         if andEmitted >= andMaxLines:
                             break
-
-                    continue
-
+            finally:
                 try:
-                    meta, msg = log.split(": ", 1)
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    continue
-
-                items = meta.split()
-
-                try:
-                    pid, tid, lev = items[procInfoIdx : procInfoIdx + 3]
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    SysMgr.printErr("failed to parse '%s'" % items, True)
-                    continue
-
-                try:
-                    if levList and levList[lev] < levFilter:
-                        continue
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    SysMgr.printWarn(
-                        "failed to apply level filter", reason=True
-                    )
-
-                if levSet and lev not in levSet:
-                    continue
-
-                tag = items[-1]
-
-                if tagFilter and not UtilMgr.isValidStr(tag, tagFilter):
-                    continue
-                elif tagExFilter and UtilMgr.isValidStr(tag, tagExFilter):
-                    continue
-
-                msg = msg.strip()
-
-                # ERROR/FATAL levels always pass; otherwise require a match
-                # against the critical-pattern regex #
-                if onlyCritical and lev not in ("E", "F"):
-                    if not criticalRe.search(msg) and not criticalRe.search(
-                        tag
-                    ):
-                        continue
-
-                pcomm = " "
-                if not noComm and pid != "0":
-                    if useCmdline:
-                        pcomm = SysMgr.getCmdline(pid, cache=True, default=" ")
-                    else:
-                        pcomm = SysMgr.getComm(
-                            pid, cache=True, save=True, default=" "
-                        )
-
-                if commFilter and not UtilMgr.isValidStr(pcomm, commFilter):
-                    continue
-                elif commExFilter and UtilMgr.isValidStr(pcomm, commExFilter):
-                    continue
-
-                if isMonotonic:
-                    ltime = items[0]
-                else:
-                    ltime = items[0] + "T" + items[1]
-                if printSummary:
-                    if isMonotonic:
-                        cur = long(float(ltime))
-                    else:
-                        cur = long(
-                            datetime.datetime.strptime(
-                                "2024-" + ltime, "%Y-%m-%dT%H:%M:%S.%f"
-                            ).timestamp()
-                        )
-                    if startDateTime == 0:
-                        startDateTime = cur
-                        endDateTime = cur
-                    else:
-                        endDateTime = cur
-                    SysMgr.uptimeDiff = endDateTime - startDateTime
-                    SysMgr.realUptimeDiff = SysMgr.uptimeDiff
-
-                proc = "{0:>{commlen}}({1:>{pidlen}})".format(
-                    pcomm, pid, commlen=commlen, pidlen=pidlen
-                )
-
-                if mapData:
-                    msg = UtilMgr.replaceLineFromMap(
-                        msg, mapData, restr, ccolor
-                    )
-                    if not msg:
-                        continue
-
-                if taskObj:
-                    if isMonotonic:
-                        start = float(items[0]) * 1000000
-                    else:
-                        start = (
-                            datetime.datetime.strptime(items[1], "%H:%M:%S.%f")
-                            - epochStart
-                        ).total_seconds() * 1000000
-                    if startTime == 0:
-                        startTime = start
-                    start -= startTime
-                    end = start + barLen
-                    taskObj.addTimelineData(pid, msg, proc, "LOG", start, end)
-
-                # aggregate per-comm/tag counters for the summary view #
-                if SysMgr.andTopEnable:
-                    LogMgr.andData["cnt"] += 1
-                    LogMgr.andLevData[lev] = LogMgr.andLevData.get(lev, 0) + 1
-
+                    rdPipe.close()
+                except Exception:
+                    pass
+                if inputFd:
                     try:
-                        target = pid if pcomm == " " else pcomm
-                        commData = LogMgr.andData["comm"].setdefault(
-                            target, {"cnt": 0}
-                        )
-                        commData["cnt"] += 1
-                        commData.setdefault(tag, {"cnt": 0})["cnt"] += 1
-                    except SystemExit:
-                        sys.exit(0)
-                    except:
-                        SysMgr.printWarn(
-                            "failed to save log info", reason=True
-                        )
-
-                    # add level count for each comm and tag #
-                    try:
-                        levData = LogMgr.andSubLevData.setdefault(
-                            target, {"LOGLEV": {}}
-                        )
-                        levData["LOGLEV"][lev] = (
-                            levData["LOGLEV"].get(lev, 0) + 1
-                        )
-                        subLevData = levData.setdefault(tag, {"LOGLEV": {}})
-                        subLevData["LOGLEV"][lev] = (
-                            subLevData["LOGLEV"].get(lev, 0) + 1
-                        )
-                    except SystemExit:
-                        sys.exit(0)
-                    except:
-                        SysMgr.printWarn(
-                            "failed to save level info", reason=True
-                        )
-
-                    continue
-
-                thread = ""
-                tcomm = " "
-                if not SysMgr.processEnable:
-                    if tid != "0":
-                        if SysMgr.cmdlineEnable:
-                            tcomm = SysMgr.getCmdline(
-                                tid, cache=True, default="?"
-                            )
-                        else:
-                            tcomm = SysMgr.getComm(
-                                tid, cache=True, save=True, default=" "
-                            )
-
-                    if not SysMgr.jsonEnable:
-                        thread = "{0:>16}({1:>{pidlen}})".format(
-                            tcomm, tid, pidlen=pidlen
-                        )
-                        proc += "->" + thread
-
-                if len(items) > 5:
-                    msg = items[5] + ": " + msg
-
-                if SysMgr.jsonEnable:
-                    msgDict = {
-                        "pid": pid,
-                        "tid": tid,
-                        "level": lev,
-                        "pcomm": pcomm,
-                        "tcomm": tcomm,
-                        "tag": tag,
-                        "message": msg,
-                    }
-                    if not noTime:
-                        msgDict["time"] = ltime
-                    log = UtilMgr.convDict2Str(msgDict, pretty=not console)
-                else:
-                    if noTime:
-                        ltime = ""
-
-                    # build log line #
-                    lcolor = colorList.get(lev)
-                    log = "%s %s %s %s" % (
-                        ltime,
-                        proc,
-                        UtilMgr.convColor(lev, lcolor),
-                        UtilMgr.convColor(msg, lcolor),
-                    )
-
-                for word in highFilter:
-                    log = UtilMgr.highlightWord(log, word)
-
-                _printLog()
-                if andMaxLines:
-                    andEmitted += 1
-                    if andEmitted >= andMaxLines:
-                        break
+                        inputFd.close()
+                    except Exception:
+                        pass
+                try:
+                    if SysMgr.isAlive(childPid):
+                        os.kill(childPid, signal.SIGTERM)
+                except Exception:
+                    pass
+                try:
+                    os.waitpid(childPid, os.WNOHANG)
+                except Exception:
+                    pass
 
             if taskObj:
                 SysMgr.drawTimeline(
@@ -32647,7 +32760,7 @@ class LogMgr(object):
                 wrPipe = os.fdopen(wr, "wb")
                 SysMgr.setPipeSize(wrPipe)
                 os.dup2(wr, 1)
-                os.close(wr)
+                wrPipe.close()
 
             # detect parent death via SIGPIPE and exit cleanly #
             SysMgr.setPipeHandler()
@@ -32656,9 +32769,9 @@ class LogMgr(object):
                 try:
                     for l in inputFd:
                         try:
-                            print(l.decode("latin-1"))
+                            sys.stdout.write(l.decode("latin-1"))
                         except SystemExit:
-                            sys.exit(0)
+                            os._exit(0)
                         except:
                             SysMgr.printWarn(
                                 "failed to load a line from '%s'"
@@ -32666,15 +32779,19 @@ class LogMgr(object):
                                 reason=True,
                             )
                 except SystemExit:
-                    sys.exit(0)
+                    os._exit(0)
                 except:
                     SysMgr.printErr(
                         "failed to load logs from '%s'" % inputFd.name, True
                     )
+                try:
+                    sys.stdout.flush()
+                except:
+                    pass
             else:
                 SysMgr.executeProcess(cmd=logcatCmd, closeFd=False)
 
-            sys.exit(0)
+            os._exit(0)
 
         # fork failure #
         else:
@@ -32794,6 +32911,7 @@ class LogMgr(object):
 
         # parent branch (0 would be the forked child) #
         if pid > 0:
+            childPid = pid
             os.close(wr)
             rdPipe = os.fdopen(rd, "rb")
             SysMgr.setPipeSize(rdPipe)
@@ -32818,7 +32936,7 @@ class LogMgr(object):
                             bufOff = 0
                         ret = rdPipe.read(LOGGER_ENTRY_MAX_LEN)
                         if not ret:
-                            if console:
+                            if console or not SysMgr.isAlive(childPid):
                                 eof = True
                                 if len(buf) - bufOff < LENSTRUCT:
                                     break
@@ -32861,7 +32979,7 @@ class LogMgr(object):
                             break
                         ret = rdPipe.read(LOGGER_ENTRY_MAX_LEN)
                         if not ret:
-                            if console:
+                            if console or not SysMgr.isAlive(childPid):
                                 eof = True
                                 break
                             else:
@@ -32885,6 +33003,8 @@ class LogMgr(object):
 
                     try:
                         priority = entryView[entryStart + hdrSize]
+                        if not isinstance(priority, int):
+                            priority = ord(priority)
                         payload = bytes(
                             entryView[
                                 entryStart + hdrSize + 1 : entryStart + last
@@ -32908,6 +33028,8 @@ class LogMgr(object):
                                 if entryStart + hdrSize < len(entryView)
                                 else 0
                             )
+                            if not isinstance(priority, int):
+                                priority = ord(priority)
                         except SystemExit:
                             sys.exit(0)
                         except:
@@ -33056,6 +33178,15 @@ class LogMgr(object):
                     rdPipe.close()
                 except Exception:
                     pass
+                try:
+                    if SysMgr.isAlive(childPid):
+                        os.kill(childPid, signal.SIGTERM)
+                except Exception:
+                    pass
+                try:
+                    os.waitpid(childPid, os.WNOHANG)
+                except Exception:
+                    pass
 
         # child branch (forked logcat -B process) #
         elif pid == 0:
@@ -33063,7 +33194,7 @@ class LogMgr(object):
             wrPipe = os.fdopen(wr, "wb")
             SysMgr.setPipeSize(wrPipe)
             os.dup2(wr, 1)
-            os.close(wr)
+            wrPipe.close()
 
             # detect parent death via SIGPIPE and exit cleanly #
             SysMgr.setPipeHandler()
@@ -33127,38 +33258,47 @@ class LogMgr(object):
 
         SysMgr.printInfo("start printing syslog... [ STOP(Ctrl+c) ]")
 
-        SysMgr.syslogFd.seek(0)
+        try:
+            SysMgr.syslogFd.seek(0)
 
-        if "WATCHLOG" in SysMgr.environList:
-            watchcond = SysMgr.environList["WATCHLOG"][0].split("+")
-            refilter = SysMgr.environList.get("REFILTER")
-        else:
-            refilter = watchcond = None
-
-        while 1:
-            log = SysMgr.syslogFd.readline()
-            if not log:
-                if stream:
-                    break
-                else:
-                    time.sleep(0.1)
-            elif not UtilMgr.isValidStr(log, inc=True):
-                continue
-
-            if SysMgr.jsonEnable:
-                if log:
-                    jsonResult = UtilMgr.convDict2Str(
-                        {"message": log.rstrip()}, gpretty=True
-                    )
-                    if jsonResult:
-                        SysMgr.printPipe(jsonResult)
+            if "WATCHLOG" in SysMgr.environList:
+                watchcond = SysMgr.environList["WATCHLOG"][0].split("+")
+                refilter = SysMgr.environList.get("REFILTER")
             else:
-                if SysMgr.outPath and console:
-                    print(log)
+                refilter = watchcond = None
 
-                SysMgr.printPipe(log, newline=False)
+            while 1:
+                log = SysMgr.syslogFd.readline()
+                if not log:
+                    if stream:
+                        break
+                    else:
+                        time.sleep(0.1)
+                        continue
+                elif not UtilMgr.isValidStr(log, inc=True):
+                    continue
 
-            SysMgr.checkLogCond(log, watchcond, refilter)
+                if SysMgr.jsonEnable:
+                    if log:
+                        jsonResult = UtilMgr.convDict2Str(
+                            {"message": log.rstrip()}, gpretty=True
+                        )
+                        if jsonResult:
+                            SysMgr.printPipe(jsonResult)
+                else:
+                    if SysMgr.outPath and console:
+                        print(log)
+
+                    SysMgr.printPipe(log, newline=False)
+
+                SysMgr.checkLogCond(log, watchcond, refilter)
+        finally:
+            if SysMgr.syslogFd:
+                try:
+                    SysMgr.syslogFd.close()
+                except:
+                    pass
+                SysMgr.syslogFd = None
 
     @staticmethod
     def printJournal(console=False):
@@ -33334,7 +33474,8 @@ class LogMgr(object):
         maxLines = LogMgr._getMaxLines()
         emittedLines = 0
 
-        SysMgr.printPipe("\n")
+        if not SysMgr.jsonEnable:
+            SysMgr.printPipe("\n")
 
         try:
             while 1:
@@ -33479,11 +33620,14 @@ class LogMgr(object):
                         sys.exit(0)
                     except:
                         if SysMgr.jsonEnable:
-                            output = jrlDict
+                            output = UtilMgr.convDict2Str(
+                                jrlDict, gpretty=True
+                            )
                         else:
                             output = jrlStr.decode("latin-1")
 
-                        SysMgr.printPipe(output, flush=True)
+                        if output:
+                            SysMgr.printPipe(output, flush=True)
 
         except SystemExit:
             if not table:
@@ -33565,14 +33709,17 @@ class LogMgr(object):
                     ltime = "%s.%s" % (ltime[:-6], ltime[-6:])
 
                 log = log[pos + 1 :]
+                if log.endswith("\n"):
+                    log = log[:-1]
                 npos = log.find(":")
-                name = log[:npos]
-                if log[-1] == "\n":
-                    log = log[npos + 1 : -1]
+                if npos < 0:
+                    retList.append("[%s] (%s) %s" % (ltime, level, log))
                 else:
-                    log = log[npos + 1 :]
-
-                retList.append("[%s] (%s) %s: %s" % (ltime, level, name, log))
+                    name = log[:npos]
+                    body = log[npos + 1 :]
+                    retList.append(
+                        "[%s] (%s) %s: %s" % (ltime, level, name, body)
+                    )
 
         # line is None -> all records; line > 0 is guaranteed past the guard
         # at the top, so [-line:] is a real "last N" here #
@@ -33677,10 +33824,17 @@ class LogMgr(object):
                         except:
                             pass
 
-                    if SysMgr.outPath and console:
-                        print(line)
+                    if SysMgr.jsonEnable:
+                        jsonLine = UtilMgr.convDict2Str(
+                            {"message": line}, gpretty=True
+                        )
+                        if jsonLine:
+                            SysMgr.printPipe(jsonLine)
+                    else:
+                        if SysMgr.outPath and console:
+                            print(line)
 
-                    SysMgr.printPipe(line)
+                        SysMgr.printPipe(line)
 
                     SysMgr.checkLogCond(line, watchcond, refilter)
 
@@ -33708,10 +33862,17 @@ class LogMgr(object):
                 if not UtilMgr.isValidStr(logBuf):
                     continue
 
-                if SysMgr.outPath and console:
-                    print(logBuf)
+                if SysMgr.jsonEnable:
+                    jsonLine = UtilMgr.convDict2Str(
+                        {"message": logBuf.rstrip()}, gpretty=True
+                    )
+                    if jsonLine:
+                        SysMgr.printPipe(jsonLine)
+                else:
+                    if SysMgr.outPath and console:
+                        print(logBuf)
 
-                SysMgr.printPipe(logBuf)
+                    SysMgr.printPipe(logBuf)
 
                 if kmsgMaxLines:
                     kmsgEmitted += 1
@@ -33724,94 +33885,102 @@ class LogMgr(object):
         td = len(str(SysMgr.getUptime()).split(".", 1)[0])
 
         # read from /dev/kmsg directly #
-        while 1:
-            jsonResult = {}
-            log = SysMgr.kmsgFd.readline()
-            if not log:
-                break
+        try:
+            while 1:
+                jsonResult = {}
+                log = SysMgr.kmsgFd.readline()
+                if not log:
+                    break
 
-            if not UtilMgr.isValidStr(log):
-                continue
+                if not UtilMgr.isValidStr(log):
+                    continue
 
-            # PRIORITY,SEQUENCE_NUM,TIMESTAMP,-;MESSAGE #
-            pos = log.find(";")
-            meta = log[:pos].split(",")
-            if pos >= 0 and len(meta) > 2:
-                nrLevel = long(meta[0]) & 0x7
-                try:
-                    level = ConfigMgr.LOG_LEVEL[nrLevel]
-                except:
-                    level = nrLevel
-
-                ltime = str(meta[2])
-                if len(ltime) < 7:
-                    ltime = "{0:>{td}}.{1:>06}".format(0, ltime, td=td)
-                else:
-                    ltime = "{0:>{td}}.{1:>06}".format(
-                        ltime[:-6], ltime[-6:], td=td
-                    )
-
-                if since or until:
+                # PRIORITY,SEQUENCE_NUM,TIMESTAMP,-;MESSAGE #
+                pos = log.find(";")
+                meta = log[:pos].split(",")
+                if pos >= 0 and len(meta) > 2:
+                    nrLevel = long(meta[0]) & 0x7
                     try:
-                        ltime = float(ltime)
-                        if since and ltime < since:
-                            continue
-                        elif until and ltime >= until:
-                            SysMgr.printWarn(
-                                "all previous kernel logs are printed", True
-                            )
-                            sys.exit(0)
-
-                    except SystemExit:
-                        sys.exit(0)
+                        level = ConfigMgr.LOG_LEVEL[nrLevel]
                     except:
-                        pass
+                        level = nrLevel
 
-                log = log[pos + 1 :]
+                    ltime = str(meta[2])
+                    if len(ltime) < 7:
+                        ltime = "{0:>{td}}.{1:>06}".format(0, ltime, td=td)
+                    else:
+                        ltime = "{0:>{td}}.{1:>06}".format(
+                            ltime[:-6], ltime[-6:], td=td
+                        )
 
-                npos = log.find(":")
-                if npos < 0:
-                    name = ""
-                else:
-                    name = log[:npos]
+                    if since or until:
+                        try:
+                            ltime = float(ltime)
+                            if since and ltime < since:
+                                continue
+                            elif until and ltime >= until:
+                                SysMgr.printWarn(
+                                    "all previous kernel logs are printed", True
+                                )
+                                sys.exit(0)
 
-                if log[-1] == "\n":
-                    log = log[npos + 1 : -1]
-                else:
-                    log = log[npos + 1 :]
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            pass
 
-                if name:
-                    log = "%s: %s" % (name, log)
+                    log = log[pos + 1 :]
+                    if log.endswith("\n"):
+                        log = log[:-1]
+
+                    npos = log.find(":")
+                    if npos < 0:
+                        name = ""
+                    else:
+                        name = log[:npos]
+                        log = log[npos + 1 :]
+
+                    if name:
+                        log = "%s: %s" % (name, log)
+
+                    if SysMgr.jsonEnable:
+                        jsonResult = dict(
+                            uptime=ltime, level=level, name=name, message=log
+                        )
+                    else:
+                        if not SysMgr.outPath:
+                            level = UtilMgr.convColor(level, "BOLD")
+                            name = UtilMgr.convColor(name, "SPECIAL")
+                            ltime = UtilMgr.convColor(ltime, "GREEN")
+                        log = "[%s] (%s) %s" % (ltime, level, log)
+                # entries without the priority/seq/timestamp prefix can't be
+                # time-filtered, so skip them while a time filter is active #
+                elif since or until:
+                    continue
 
                 if SysMgr.jsonEnable:
-                    jsonResult = dict(
-                        uptime=ltime, level=level, name=name, message=log
-                    )
+                    if jsonResult:
+                        jsonResult = UtilMgr.convDict2Str(
+                            jsonResult, gpretty=True
+                        )
+                        SysMgr.printPipe(jsonResult)
                 else:
-                    if not SysMgr.outPath:
-                        level = UtilMgr.convColor(level, "BOLD")
-                        name = UtilMgr.convColor(name, "SPECIAL")
-                        ltime = UtilMgr.convColor(ltime, "GREEN")
-                    log = "[%s] (%s) %s" % (ltime, level, log)
-            # entries without the priority/seq/timestamp prefix can't be
-            # time-filtered, so skip them while a time filter is active #
-            elif since or until:
-                continue
+                    if SysMgr.outPath and console:
+                        print(log.rstrip())
 
-            if SysMgr.jsonEnable:
-                if jsonResult:
-                    jsonResult = UtilMgr.convDict2Str(jsonResult, gpretty=True)
-                    SysMgr.printPipe(jsonResult)
-            else:
-                if SysMgr.outPath and console:
-                    print(log.rstrip())
+                    SysMgr.printPipe(log.rstrip())
 
-                SysMgr.printPipe(log.rstrip())
-
-            SysMgr.checkLogCond(log, watchcond, refilter)
-            kmsgEmitted += 1
-            if kmsgMaxLines and kmsgEmitted >= kmsgMaxLines:
-                break
+                SysMgr.checkLogCond(log, watchcond, refilter)
+                kmsgEmitted += 1
+                if kmsgMaxLines and kmsgEmitted >= kmsgMaxLines:
+                    break
+        finally:
+            if SysMgr.kmsgFd:
+                try:
+                    SysMgr.kmsgFd.close()
+                except:
+                    pass
+                SysMgr.kmsgFd = None
 
     @staticmethod
     def doLogTrace(msg=None, level=None):
@@ -33823,6 +33992,9 @@ class LogMgr(object):
                 SysMgr.depthLevel if SysMgr.depthLevel else 1,
             )
             sys.exit(0)
+
+        if not msg:
+            return -1
 
         SysMgr.enableEvents()
 
@@ -33855,8 +34027,8 @@ class LogMgr(object):
         try:
             msgList = msg.split("\n")
             for line in msgList:
-                SysMgr.traceFd.write(line)
-            SysMgr.traceFd.flush()
+                SysMgr.traceFd.write(line + "\n")
+                SysMgr.traceFd.flush()
         except SystemExit:
             sys.exit(0)
         except:
@@ -33878,6 +34050,9 @@ class LogMgr(object):
 
     @staticmethod
     def doLogKmsg(msg=None, level=None):
+        if not msg:
+            return -1
+
         try:
             if not SysMgr.kmsgFd:
                 SysMgr.kmsgFd = open(SysMgr.kmsgPath, "w")
