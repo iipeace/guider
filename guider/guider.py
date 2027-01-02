@@ -24919,6 +24919,7 @@ class FunctionAnalyzer(object):
                 "{0:_^9}|{1:_^144}\n{2:1}".format("Usage", "Binary", twoLine)
             )
 
+            printedFile = False
             for idx, value in sorted(
                 self.userFileData.items(),
                 key=lambda e: e[1]["customCnt"],
@@ -24927,13 +24928,14 @@ class FunctionAnalyzer(object):
                 if value["customCnt"] == 0:
                     break
 
+                printedFile = True
                 SysMgr.printPipe(
                     "{0:>8} | {1:<142}\n{2:1}".format(
                         convNum(value["customCnt"]), idx, oneLine
                     )
                 )
 
-            if self.customTotal == 0:
+            if not printedFile:
                 SysMgr.printPipe(UtilMgr.NONE_STR + "\n" + oneLine)
 
             SysMgr.printPipe("\n")
@@ -108933,7 +108935,7 @@ Key Value List:
 
                 brange = []
                 for idx in xrange(-1, 2):
-                    brange.append(start + idx / 10)
+                    brange.append(start + idx / 10.0)
                 ax.bar(
                     brange,
                     data,
@@ -108944,7 +108946,7 @@ Key Value List:
 
                 for idx, value in enumerate(data):
                     text(
-                        start + (idx - 1) / 10,
+                        start + (idx - 1) / 10.0,
                         value,
                         UtilMgr.convNum(value),
                         color="black",
@@ -109209,7 +109211,7 @@ Key Value List:
                 avail = "?"
 
             try:
-                governors = cpulist[core]["governors"]
+                governors = list(cpulist[core]["governors"])
                 idx = governors.index(status["governor"])
                 if idx >= 0:
                     governors[idx] = convColor("*%s" % governors[idx], "GREEN")
@@ -109389,13 +109391,13 @@ Key Value List:
                 and clock
                 and long(clock) > 0
                 and clock not in cpulist[core]["avail"]
-            ) or (gov and gov not in cpulist[core]["governors"]):
+            ) or (gov and gov not in cpulist[core].get("governors", [])):
                 try:
                     avail = " ".join(cpulist[core]["avail"])
                 except:
                     avail = "?"
 
-                governors = " ".join(cpulist[core]["governors"])
+                governors = " ".join(cpulist[core].get("governors", []))
 
                 SysMgr.printErr(
                     (
@@ -109521,7 +109523,7 @@ Key Value List:
                         [
                             core,
                             prevclockstr,
-                            cpulist[core]["governor"],
+                            cpulist[core].get("governor", "?"),
                             curfreqpath,
                             curgovpath,
                             affectstr,
@@ -110002,6 +110004,7 @@ Key Value List:
                 envs["COMM"] = comm
                 envs = UtilMgr.convDict2Str(envs, pretty=False)
                 SysMgr.printPipe(envs)
+                printCnt += 1
                 continue
 
             envs = SysMgr.getEnv(pid)
@@ -110054,7 +110057,8 @@ Key Value List:
             printCnt += 1
 
         if printCnt:
-            SysMgr.printPipe("\n")
+            if not SysMgr.jsonEnable:
+                SysMgr.printPipe("\n")
         else:
             SysMgr.printWarn("no accessible variable", True)
 
@@ -110142,20 +110146,23 @@ Key Value List:
         cmd, version = struct.unpack(str("=BBxx"), data[:4])
         data = data[4:]
 
-        while len(data) > 0:
+        while len(data) >= 4:
             length, typ = struct.unpack(str("=HH"), data[:4])
             length = length & 0x7FFF
+            if length < 4 or length > len(data):
+                break
 
-            if geAttrStruct[typ] == 0:
-                SysMgr.geAttr[typ] = data[4 : length - 1]
-            elif geAttrStruct[typ] == 9:
-                pass
-            elif typ > 5:
-                pass
-            else:
-                SysMgr.geAttr[typ] = struct.unpack(
-                    geAttrStruct[typ], data[4:length]
-                )[0]
+            if typ < len(geAttrStruct):
+                if geAttrStruct[typ] == 0:
+                    SysMgr.geAttr[typ] = data[4 : length - 1]
+                elif geAttrStruct[typ] == 9:
+                    pass
+                elif typ > 5:
+                    pass
+                else:
+                    SysMgr.geAttr[typ] = struct.unpack(
+                        geAttrStruct[typ], data[4:length]
+                    )[0]
 
             data = data[((((length + 3))) & ~0x3) :]
 
@@ -110266,6 +110273,9 @@ Key Value List:
         conv(cmd)
         conv(b"\0" * ((4 - (len(cmd) % 4)) & 0x3))
 
+        if CTRL_ATTR_FAMILY_ID not in geAttr:
+            return None
+
         pid = sockObj.socket.getsockname()[0]
         nlmsghdr = array.array(
             str("B"),
@@ -110285,7 +110295,7 @@ Key Value List:
         cnt = 0
         while 1:
             data = sockObj.recv()
-            if isinstance(data, bytes) and len(data) >= 328:
+            if isinstance(data, bytes) and len(data) >= 364:
                 break
 
             cnt += 1
@@ -110295,8 +110305,14 @@ Key Value List:
         size, ftype, flags, seq, pid = struct.unpack(str("=IHHII"), data[:16])
         data = data[16:size]
 
+        if len(data) < 4:
+            return None
+
         cmd, version = struct.unpack(str("=BBxx"), data[:4])
         data = data[4:]
+
+        if len(data) < 344:
+            return None
 
         attrs = dict(
             zip(TASKSTATS_FIELD, struct.unpack(TASKSTATS_STRUCT, data[16:344]))
@@ -110388,7 +110404,10 @@ Key Value List:
             if len(args) == 1:
                 attrList.append(args[0])
             else:
-                valList.append(args[1])
+                if args[0]:
+                    attrList.append(args[0])
+                if args[1]:
+                    valList.append(args[1])
 
         if busServiceList:
             SysMgr.printPipe(
@@ -110798,7 +110817,13 @@ Key Value List:
             [read, _, _] = selectObj.select(procFds, [], [])
 
             for robj in read:
-                data = robj.read().encode()
+                try:
+                    data = robj.read().encode()
+                finally:
+                    try:
+                        robj.close()
+                    except:
+                        pass
                 if not data or data.count(b"\n") < 2:
                     SysMgr.printErr(
                         "failed to get callstacks of %s"
@@ -111055,11 +111080,13 @@ Key Value List:
         fileTarget = "FILETARGET" in SysMgr.environList
 
         # Hashing is on by default to save memory; disabled automatically for
-        # content-display options (-a/PRINTDUPAREA), or explicitly via NOHASHING.
+        # content-display options (-a/PRINTDUPAREA/SHOWHIST/SHOWMEM), or explicitly via NOHASHING.
         hashing = (
             "NOHASHING" not in SysMgr.environList
             and not SysMgr.showAll
             and "PRINTDUPAREA" not in SysMgr.environList
+            and not showHist
+            and not showMem
         )
 
         if SysMgr.inputParam and not fileTarget:
@@ -111452,13 +111479,15 @@ Key Value List:
                     callList.sort(key=lambda e: e[0])
 
                 if pageAlign:
+                    alignedCalls = sorted(callList, key=lambda e: e[0])
                     chunk = None
-                    for call in callList:
+                    for call in alignedCalls:
                         addr, size = call[:2]
-                        addr = long(addr / PAGESIZE) * PAGESIZE
-                        size = (
-                            long((size + PAGESIZE - 1) / PAGESIZE) * PAGESIZE
-                        )
+                        end = (
+                            (addr + size + PAGESIZE - 1) // PAGESIZE
+                        ) * PAGESIZE
+                        addr = (addr // PAGESIZE) * PAGESIZE
+                        size = end - addr
 
                         if not chunk:
                             chunk = [addr, size]
@@ -111466,7 +111495,7 @@ Key Value List:
 
                         prev = chunk[0] + chunk[1]
                         if prev >= addr:
-                            chunk[1] += addr - prev + size
+                            chunk[1] = max(prev, end) - chunk[0]
                         else:
                             memsProc.setdefault(pid, [])
                             memsProc[pid].append(chunk)
@@ -111537,23 +111566,22 @@ Key Value List:
                     sys.exit(-1)
 
                 try:
-                    fd = open(fpath, "rb")
+                    with open(fpath, "rb") as fd:
+                        for page in _getPage(fd):
+                            if not page:
+                                break
+
+                            try:
+                                mergeTable[page] += 1
+                            except SystemExit:
+                                sys.exit(0)
+                            except:
+                                mergeTable[page] = 1
                 except SystemExit:
                     sys.exit(0)
                 except:
                     SysMgr.printErr("failed to open '%s'" % fpath, True)
                     sys.exit(-1)
-
-                for page in _getPage(fd):
-                    if not page:
-                        break
-
-                    try:
-                        mergeTable[page] += 1
-                    except SystemExit:
-                        sys.exit(0)
-                    except:
-                        mergeTable[page] = 1
         elif SysMgr.hasMainArg():
             targetList = SysMgr.getMainArgs(False)
         elif SysMgr.filterGroup:
@@ -111650,14 +111678,16 @@ Key Value List:
                 SysMgr.printErr("no PID " + pid)
                 continue
 
-            try:
-                dbgObj = Debugger(pid)
-                dbgObj.initValues()
-                dbgObj.updateProcMap(onlyExec=False, saveAll=True)
-            except SystemExit:
-                sys.exit(0)
-            except:
-                continue
+            dbgObj = None
+            if not onlyStat:
+                try:
+                    dbgObj = Debugger(pid)
+                    dbgObj.initValues()
+                    dbgObj.updateProcMap(onlyExec=False, saveAll=True)
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    continue
 
             mstat, totalRss, totalPss = _getMemUsage(pid, totalRss, totalPss)
 
@@ -111705,10 +111735,10 @@ Key Value List:
                     except:
                         SysMgr.printErr(
                             "failed to convert memory segment %s"
-                            % ", ".join(segment),
+                            % ", ".join(str(x) for x in segment),
                             True,
                         )
-                    continue
+                        continue
 
                 if skipFile:
                     mfname = dbgObj.getFileFromMap(start)
@@ -111917,7 +111947,7 @@ Key Value List:
             SysMgr.printPipe(
                 (
                     "\n[Process List] (NrProc: {0:1})\n{1:1}\n"
-                    "{2:>30} {3:>40} {4:1}\n{3:1}"
+                    "{2:>30} {3:>40} {4:1}\n{1:1}"
                 ).format(
                     convNum(len(procUsageList)),
                     twoLine,
@@ -112002,7 +112032,7 @@ Key Value List:
             nrTarget = len(flist)
             nmTarget = "nrFile"
         else:
-            nrTarget = len(commList) if isinstance(commList, list) else 1
+            nrTarget = len(pids)
             nmTarget = "nrProc"
         SysMgr.printPipe(
             "\n[Dup Info] <Dup: %s>%s (%s: %s) (%s: %s%%/%s)"
@@ -112058,7 +112088,7 @@ Key Value List:
                         convNum(dupCnt),
                         convNum(dupCnt * PAGESIZE),
                         convNum(num),
-                        long((num / len(counts)) * 100),
+                        long((num / float(len(counts))) * 100),
                         totalStr,
                         mgStr,
                     )
@@ -112555,7 +112585,7 @@ Key Value List:
             pathList = UtilMgr.getFileList([args[0]]) or []
 
             if "INCSUBDIRS" in SysMgr.environList:
-                for path in pathList:
+                for path in list(pathList):
                     pathList += UtilMgr.getFiles(
                         path, incFile=False, incDir=True
                     )
@@ -112695,7 +112725,7 @@ Key Value List:
                     if len(item) == 3:
                         path, events, fname = item
 
-                        if targetInfo:
+                        if path in targetInfo:
                             if targetInfo[path]["event"]:
                                 cond = set(targetInfo[path]["event"])
                                 new = set(events)
@@ -112717,55 +112747,56 @@ Key Value List:
                         if not _isValidFile(epath):
                             continue
 
+                        if top or SysMgr.outPath:
+                            watchList = SysMgr.fileWatchList
+                            for event in events:
+                                try:
+                                    watchList[epath]["TOTAL"] += 1
+                                except SystemExit:
+                                    sys.exit(0)
+                                except:
+                                    watchList.setdefault(epath, {})
+                                    watchList[epath]["TOTAL"] = 1
+
+                                try:
+                                    watchList[epath]["N/A"][event] += 1
+                                except SystemExit:
+                                    sys.exit(0)
+                                except:
+                                    watchList.setdefault(epath, {})
+                                    watchList[epath].setdefault("N/A", {})
+                                    watchList[epath]["N/A"][event] = 1
+
                         if SysMgr.jsonEnable:
-                            dictInfo = {
-                                "time": current,
-                                "event": events,
-                                "path": epath,
-                            }
-
-                            SysMgr.printPipe(
-                                UtilMgr.convDict2Str(
-                                    dictInfo, pretty=not streamEnable
-                                )
-                            )
-                        else:
-                            if top or SysMgr.outPath:
-                                watchList = SysMgr.fileWatchList
-                                for event in events:
-                                    try:
-                                        watchList[epath]["TOTAL"] += 1
-                                    except SystemExit:
-                                        sys.exit(0)
-                                    except:
-                                        watchList.setdefault(epath, {})
-                                        watchList[epath]["TOTAL"] = 1
-
-                                    try:
-                                        watchList[epath]["N/A"][event] += 1
-                                    except SystemExit:
-                                        sys.exit(0)
-                                    except:
-                                        watchList.setdefault(epath, {})
-                                        watchList[epath].setdefault("N/A", {})
-                                        watchList[epath]["N/A"][event] = 1
                             if not top:
-                                outStr = "[%.6f] %s@%s" % (
-                                    current,
-                                    conv("|".join(events), "WARNING"),
-                                    conv(epath, "GREEN"),
-                                )
+                                dictInfo = {
+                                    "time": current,
+                                    "event": events,
+                                    "path": epath,
+                                }
 
-                                SysMgr.checkLogCond(
-                                    outStr, watchcond, refilter
+                                SysMgr.printPipe(
+                                    UtilMgr.convDict2Str(
+                                        dictInfo, pretty=not streamEnable
+                                    )
                                 )
+                        elif not top:
+                            outStr = "[%.6f] %s@%s" % (
+                                current,
+                                conv("|".join(events), "WARNING"),
+                                conv(epath, "GREEN"),
+                            )
 
-                                if SysMgr.outPath:
-                                    SysMgr.addPrint(outStr + "\n")
-                                    if streamEnable:
-                                        sys.stdout.write(outStr + "\n")
-                                else:
-                                    SysMgr.printPipe(outStr)
+                            SysMgr.checkLogCond(
+                                outStr, watchcond, refilter
+                            )
+
+                            if SysMgr.outPath:
+                                SysMgr.addPrint(outStr + "\n")
+                                if streamEnable:
+                                    sys.stdout.write(outStr + "\n")
+                            else:
+                                SysMgr.printPipe(outStr)
                     elif len(item) in (4, 6):
                         epath, events, epid, ecomm = item[:4]
                         if not _isValidFile(epath):
@@ -112791,106 +112822,106 @@ Key Value List:
                             ):
                                 continue
 
-                        if SysMgr.jsonEnable:
-                            dictInfo = {
-                                "time": current,
-                                "event": events,
-                                "path": epath,
-                                "pid": epid,
-                                "comm": ecomm,
-                                "ppid": ppid,
-                                "pcomm": pcomm,
-                            }
-
-                            SysMgr.printPipe(
-                                UtilMgr.convDict2Str(
-                                    dictInfo, pretty=not streamEnable
-                                )
+                        procInfo = "%s(%s)" % (ecomm, epid)
+                        if ppid:
+                            procInfo = "%s(%s)->%s" % (
+                                pcomm,
+                                ppid,
+                                procInfo,
                             )
-                        else:
-                            procInfo = "%s(%s)" % (ecomm, epid)
-                            if ppid:
-                                procInfo = "%s(%s)->%s" % (
-                                    pcomm,
-                                    ppid,
-                                    procInfo,
-                                )
 
-                            if top or SysMgr.outPath:
-                                eventList = events.split("|")
+                        if top or SysMgr.outPath:
+                            eventList = events.split("|")
 
-                                fwatchList = SysMgr.fileWatchList
-                                for event in eventList:
+                            fwatchList = SysMgr.fileWatchList
+                            for event in eventList:
+                                try:
+                                    fwatchList[epath]["TOTAL"] += 1
+                                except SystemExit:
+                                    sys.exit(0)
+                                except:
+                                    fwatchList.setdefault(epath, {})
+                                    fwatchList[epath]["TOTAL"] = 1
+
+                                try:
+                                    fwatchList[epath][procInfo][event] += 1
+                                except SystemExit:
+                                    sys.exit(0)
+                                except:
                                     try:
-                                        fwatchList[epath]["TOTAL"] += 1
+                                        fwatchList[epath].setdefault(
+                                            procInfo, {}
+                                        )
+                                        fwatchList[epath][procInfo][
+                                            event
+                                        ] = 1
                                     except SystemExit:
                                         sys.exit(0)
                                     except:
-                                        fwatchList.setdefault(epath, {})
-                                        fwatchList[epath]["TOTAL"] = 1
+                                        pass
 
+                            pwatchList = SysMgr.procWatchList
+                            for event in eventList:
+                                try:
+                                    pwatchList[procInfo]["TOTAL"] += 1
+                                except SystemExit:
+                                    sys.exit(0)
+                                except:
+                                    pwatchList.setdefault(procInfo, {})
+                                    pwatchList[procInfo]["TOTAL"] = 1
+
+                                try:
+                                    pwatchList[procInfo][epath][event] += 1
+                                except SystemExit:
+                                    sys.exit(0)
+                                except:
                                     try:
-                                        fwatchList[epath][procInfo][event] += 1
+                                        pwatchList[procInfo].setdefault(
+                                            epath, {}
+                                        )
+                                        pwatchList[procInfo][epath][
+                                            event
+                                        ] = 1
                                     except SystemExit:
                                         sys.exit(0)
                                     except:
-                                        try:
-                                            fwatchList[epath].setdefault(
-                                                procInfo, {}
-                                            )
-                                            fwatchList[epath][procInfo][
-                                                event
-                                            ] = 1
-                                        except SystemExit:
-                                            sys.exit(0)
-                                        except:
-                                            pass
+                                        pass
 
-                                pwatchList = SysMgr.procWatchList
-                                for event in eventList:
-                                    try:
-                                        pwatchList[procInfo]["TOTAL"] += 1
-                                    except SystemExit:
-                                        sys.exit(0)
-                                    except:
-                                        pwatchList.setdefault(procInfo, {})
-                                        pwatchList[procInfo]["TOTAL"] = 1
-
-                                    try:
-                                        pwatchList[procInfo][epath][event] += 1
-                                    except SystemExit:
-                                        sys.exit(0)
-                                    except:
-                                        try:
-                                            pwatchList[procInfo].setdefault(
-                                                epath, {}
-                                            )
-                                            pwatchList[procInfo][epath][
-                                                event
-                                            ] = 1
-                                        except SystemExit:
-                                            sys.exit(0)
-                                        except:
-                                            pass
-
+                        if SysMgr.jsonEnable:
                             if not top:
-                                outStr = "[%.6f] %s@%s by %s" % (
-                                    current,
-                                    conv(events, "WARNING"),
-                                    conv(epath, "GREEN"),
-                                    conv(procInfo, "YELLOW"),
-                                )
+                                dictInfo = {
+                                    "time": current,
+                                    "event": events,
+                                    "path": epath,
+                                    "pid": epid,
+                                    "comm": ecomm,
+                                    "ppid": ppid,
+                                    "pcomm": pcomm,
+                                }
 
-                                SysMgr.checkLogCond(
-                                    outStr, watchcond, refilter
+                                SysMgr.printPipe(
+                                    UtilMgr.convDict2Str(
+                                        dictInfo, pretty=not streamEnable
+                                    )
                                 )
+                        elif not top:
+                            outStr = "[%.6f] %s@%s by %s" % (
+                                current,
+                                conv(events, "WARNING"),
+                                conv(epath, "GREEN"),
+                                conv(procInfo, "YELLOW"),
+                            )
 
-                                if SysMgr.outPath:
-                                    SysMgr.addPrint(outStr + "\n")
-                                    if streamEnable:
-                                        sys.stdout.write(outStr + "\n")
-                                else:
-                                    SysMgr.printPipe(outStr)
+                            SysMgr.checkLogCond(
+                                outStr, watchcond, refilter
+                            )
+
+                            if SysMgr.outPath:
+                                SysMgr.addPrint(outStr + "\n")
+                                if streamEnable:
+                                    sys.stdout.write(outStr + "\n")
+                            else:
+                                SysMgr.printPipe(outStr)
                     else:
                         continue
 
@@ -114076,46 +114107,48 @@ Key Value List:
         SysMgr.jsonEnable = True
 
         retList = []
+        try:
+            for idx, root in enumerate(rootList):
+                root = convAbs(root)
 
-        for idx, root in enumerate(rootList):
-            root = convAbs(root)
+                if os.path.isfile(root):
+                    SysMgr.printStat(r"start reading dirs from '%s'..." % root)
+                    data = SysMgr.readFile(root)
+                    if not data:
+                        SysMgr.printErr("'%s' has no data" % root)
+                        sys.exit(0)
 
-            if os.path.isfile(root):
-                SysMgr.printStat(r"start reading dirs from '%s'..." % root)
-                data = SysMgr.readFile(root)
-                if not data:
-                    SysMgr.printErr("'%s' has no data" % root)
-                    sys.exit(0)
+                    try:
+                        start = data.find("{")
+                        if start < 0:
+                            raise Exception("no JSON format")
 
-                try:
-                    start = data.find("{")
-                    if start < 0:
-                        raise Exception("no JSON format")
+                        ret = SysMgr.getPkg("json").loads(data[start:])
+                        root = list(ret.keys())[0]
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        SysMgr.printErr("'%s' has no dir data" % root, True)
+                        sys.exit(0)
+                elif not os.path.isdir(root):
+                    SysMgr.printErr(
+                        "'%s' is neither a file nor a directory" % root
+                    )
+                    return
+                else:
+                    SysMgr.printStat(
+                        r"start traversing dirs from '%s'..." % root
+                    )
+                    ret = SysMgr.printDirs(
+                        root, maxLevel, retVal=True, sizeUnit=False
+                    )
 
-                    ret = SysMgr.getPkg("json").loads(data[start:])
-                    root = list(ret.keys())[0]
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    SysMgr.printErr("'%s' has no dir data" % root, True)
-                    sys.exit(0)
-            elif not os.path.isdir(root):
-                SysMgr.printErr(
-                    "'%s' is neither a file nor a directory" % root
-                )
-                return
-            else:
-                SysMgr.printStat(r"start traversing dirs from '%s'..." % root)
-                ret = SysMgr.printDirs(
-                    root, maxLevel, retVal=True, sizeUnit=False
-                )
+                retList.append([root, ret])
 
-            retList.append([root, ret])
-
-            if idx >= len(rootList) - 1:
-                break
-
-        SysMgr.jsonEnable = origJsonEnable
+                if idx >= len(rootList) - 1:
+                    break
+        finally:
+            SysMgr.jsonEnable = origJsonEnable
 
         name1, dict1 = retList[0]
         name2, dict2 = retList[1]
@@ -114123,8 +114156,11 @@ Key Value List:
         diff2 = _getDiff(name2, dict2, name1, dict1)
 
         if SysMgr.jsonEnable:
-            for d in (diff1, diff2):
-                SysMgr.printPipe(UtilMgr.convDict2Str(d, gpretty=True))
+            SysMgr.printPipe(
+                UtilMgr.convDict2Str(
+                    {"before": diff1, "after": diff2}, gpretty=True
+                )
+            )
             return
 
         for idx, fpath in enumerate((name1, name2)):
@@ -114331,6 +114367,7 @@ Key Value List:
                         dirtimecondop,
                         dirtimecondval,
                         dirtimecondtype,
+                        st=st,
                     ):
                         continue
 
@@ -114342,15 +114379,15 @@ Key Value List:
                     if secStr:
                         info["security"] = secStr
 
-                    perm = _getPerm(fullPath)
+                    perm = _getPerm(fullPath, st=st)
                     if perm:
                         info["_perm_"] = perm
 
-                    times = _getTimes(fullPath)
+                    times = _getTimes(fullPath, st=st)
                     if times:
                         info["_times_"] = times
 
-                    user = _getUser(fullPath)
+                    user = _getUser(fullPath, st=st)
                     if user:
                         info["_user_"] = user
 
@@ -114402,7 +114439,7 @@ Key Value List:
                         continue
 
                     if not _isValidTime(
-                        fullPath, timecondop, timecondval, timecondtype
+                        fullPath, timecondop, timecondval, timecondtype, st=st
                     ):
                         continue
 
@@ -114417,19 +114454,19 @@ Key Value List:
                         "_security_"
                     ] = secStr
 
-                    perm = _getPerm(fullPath)
+                    perm = _getPerm(fullPath, st=st)
                     if perm:
                         result[parentAbsPath]["_subFiles_"][subAbsPath][
                             "_perm_"
                         ] = perm
 
-                    times = _getTimes(fullPath)
+                    times = _getTimes(fullPath, st=st)
                     if times:
                         result[parentAbsPath]["_subFiles_"][subAbsPath][
                             "_times_"
                         ] = times
 
-                    user = _getUser(fullPath)
+                    user = _getUser(fullPath, st=st)
                     if user:
                         result[parentAbsPath]["_subFiles_"][subAbsPath][
                             "_user_"
@@ -114441,25 +114478,46 @@ Key Value List:
 
             return (totalSize, totalDir, totalFile)
 
-        def _getUser(fullPath):
+        def _getUser(fullPath, st=None):
             if not printUser:
                 return ""
 
             try:
-                return SysMgr.sysInstance.getUserName(
-                    str(os.stat(fullPath).st_uid)
-                )
+                stats = st if st is not None else os.stat(fullPath)
+                return SysMgr.sysInstance.getUserName(str(stats.st_uid))
             except SystemExit:
                 sys.exit(0)
             except:
                 return ""
 
-        def _getPerm(fullPath):
+        def _getPerm(fullPath, st=None):
             if not printPerm:
                 return ""
             try:
-                mode = os.stat(fullPath).st_mode
-                sym = _stat.filemode(mode)
+                mode = (st if st is not None else os.stat(fullPath)).st_mode
+                if hasattr(_stat, "filemode"):
+                    sym = _stat.filemode(mode)
+                else:
+                    ftype = (
+                        "d"
+                        if _stat.S_ISDIR(mode)
+                        else ("l" if _stat.S_ISLNK(mode) else "-")
+                    )
+                    rwx = "".join(
+                        ch if (mode & bit) else "-"
+                        for bit, ch in (
+                            (0o400, "r"),
+                            (0o200, "w"),
+                            (0o100, "x"),
+                            (0o040, "r"),
+                            (0o020, "w"),
+                            (0o010, "x"),
+                            (0o004, "r"),
+                            (0o002, "w"),
+                            (0o001, "x"),
+                        )
+                    )
+                    sym = ftype + rwx
                 octal = "%o" % (mode & 0o777)
                 return "%s(%s)" % (sym, octal)
             except SystemExit:
@@ -114467,12 +114525,12 @@ Key Value List:
             except:
                 return ""
 
-        def _getTimes(fullPath):
+        def _getTimes(fullPath, st=None):
             times = []
             if not printTime:
                 return times
 
-            stats = os.stat(fullPath)
+            stats = st if st is not None else os.stat(fullPath)
             datetime = SysMgr.getPkg("datetime")
             for tname, tval in (
                 ("CTIME", "st_ctime"),
@@ -114574,7 +114632,7 @@ Key Value List:
             return (
                 op,
                 condtype,
-                datetime.datetime.strptime(tval, fmt).timestamp(),
+                time.mktime(datetime.datetime.strptime(tval, fmt).timetuple()),
             )
 
         def _isValidSize(condop, condval, size):
@@ -114582,11 +114640,12 @@ Key Value List:
                 return True
             return condval <= size if condop == "BT" else condval >= size
 
-        def _isValidTime(fullPath, condop, condval, condtype):
+        def _isValidTime(fullPath, condop, condval, condtype, st=None):
             if not condop:
                 return True
             try:
-                t = getattr(os.stat(fullPath), condtype)
+                stats = st if st is not None else os.stat(fullPath)
+                t = getattr(stats, condtype)
                 return t >= condval if condop == "BT" else t <= condval
             except:
                 return True
@@ -114723,17 +114782,18 @@ Key Value List:
                             dirtimecondop,
                             dirtimecondval,
                             dirtimecondtype,
+                            st=st,
                         ):
                             continue
 
-                        user = _getUser(fullPath)
+                        user = _getUser(fullPath, st=st)
 
                         if user:
                             userStr = " <%s>" % convColor(user, "YELLOW")
                         else:
                             userStr = ""
 
-                        times = _getTimes(fullPath)
+                        times = _getTimes(fullPath, st=st)
                         if times:
                             timeStr = " <%s>" % ", ".join(times)
                         else:
@@ -114817,7 +114877,11 @@ Key Value List:
                             continue
 
                         if not _isValidTime(
-                            fullPath, timecondop, timecondval, timecondtype
+                            fullPath,
+                            timecondop,
+                            timecondval,
+                            timecondtype,
+                            st=st,
                         ):
                             continue
 
@@ -114877,7 +114941,7 @@ Key Value List:
                         continue
 
                     if not _isValidTime(
-                        fullPath, timecondop, timecondval, timecondtype
+                        fullPath, timecondop, timecondval, timecondtype, st=st
                     ):
                         continue
 
@@ -114885,9 +114949,9 @@ Key Value List:
                         if "ONLYDIR" not in SysMgr.environList:
                             _executeCmd(fullPath)
 
-                    times = _getTimes(fullPath)
+                    times = _getTimes(fullPath, st=st)
 
-                    user = _getUser(fullPath)
+                    user = _getUser(fullPath, st=st)
 
                     try:
                         if noMeta:
@@ -115474,91 +115538,103 @@ Key Value List:
                     "IN_MOVE_SELF",
                 ]
 
-            while 1:
-                if tail:
-                    SysMgr.inotify(pathList, flags)
+            try:
+                while 1:
+                    if tail:
+                        SysMgr.inotify(pathList, flags)
+                        try:
+                            fd.close()
+                            fd = open(path, "r")
+                            newSize = os.stat(path).st_size
+
+                            if pos == 0 or size > newSize:
+                                pos = newSize - tail
+                                if pos < 0:
+                                    pos = 0
+
+                            size = newSize
+                            fd.seek(pos, 0)
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            pos = 0
+                            continue
+
                     try:
-                        fd.close()
-                        fd = open(path, "r")
-                        newSize = os.stat(path).st_size
-
-                        if pos == 0 or size > newSize:
-                            pos = newSize - tail
-                            if pos < 0:
-                                pos = 0
-
-                        size = newSize
-                        fd.seek(pos, 0)
+                        if reqSize:
+                            data = fd.read(reqSize)
+                        else:
+                            data = fd.read()
+                        if tail:
+                            try:
+                                pos = fd.tell()
+                            except:
+                                pass
                     except SystemExit:
                         sys.exit(0)
                     except:
-                        pos = 0
-                        continue
-
-                try:
-                    if reqSize:
-                        data = fd.read(reqSize)
-                    else:
-                        data = fd.read()
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    _printReadErr(fd)
-                    break
-
-                try:
-                    if decompressor:
-                        data = decompressor.decompress(data)
-                    data = data.decode()
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    pass
-
-                if andpkglist:
-                    lineList = ""
-                    for line in data.split("\n"):
-                        if not line:
-                            continue
-                        # TODO: parse binary format #
-                    data = "\n".join(lineList)
-
-                if tail:
-                    origPrevStr = prevStr
-                    prevStr = data
-                    if origPrevStr:
-                        common = UtilMgr.getCommonPart([origPrevStr, data])
-                        if common:
-                            data = data.replace(common, "")
-                            origPrevStr = common
-
-                if not data:
-                    if tail:
-                        continue
-                    else:
+                        _printReadErr(fd)
                         break
 
-                try:
-                    data = data.decode("latin-1")
-                except:
-                    pass
+                    try:
+                        if decompressor:
+                            data = decompressor.decompress(data)
+                        data = data.decode()
+                    except SystemExit:
+                        sys.exit(0)
+                    except:
+                        pass
 
-                for line in data.split("\n"):
-                    if SysMgr.filterGroup and not UtilMgr.isValidStr(line):
-                        continue
+                    if andpkglist:
+                        lineList = ""
+                        for line in data.split("\n"):
+                            if not line:
+                                continue
+                            # TODO: parse binary format #
+                        data = "\n".join(lineList)
 
-                    if line:
-                        SysMgr.printPipe(line)
+                    if tail:
+                        origPrevStr = prevStr
+                        prevStr = data
+                        if origPrevStr:
+                            common = UtilMgr.getCommonPart([origPrevStr, data])
+                            if common:
+                                data = data.replace(common, "")
+                                origPrevStr = common
+
+                    if not data:
+                        if tail:
+                            continue
+                        else:
+                            break
+
+                    try:
+                        data = data.decode("latin-1")
+                    except:
+                        pass
+
+                    for line in data.split("\n"):
+                        if SysMgr.filterGroup and not UtilMgr.isValidStr(line):
+                            continue
+
+                        if line:
+                            SysMgr.printPipe(line)
+                        else:
+                            SysMgr.printPipe("\n")
+
+                    if tail:
+                        SysMgr.printPipe(
+                            "--- END [%s] ---"
+                            % UtilMgr.getTime("UTCTIME" in SysMgr.environList)
+                        )
                     else:
-                        SysMgr.printPipe("\n")
-
-                if tail:
-                    SysMgr.printPipe(
-                        "--- END [%s] ---"
-                        % UtilMgr.getTime("UTCTIME" in SysMgr.environList)
-                    )
-                else:
-                    break
+                        break
+            finally:
+                if fd:
+                    try:
+                        fd.close()
+                    except:
+                        pass
 
     @staticmethod
     def doPrintExt():
@@ -116217,11 +116293,10 @@ Key Value List:
 
         pid = None
         comm = None
+        mute = "MUTE" in SysMgr.environList
         isMulti = False
         startTime = endTime = 0
         if inputCmd:
-            mute = "MUTE" in SysMgr.environList
-
             SysMgr.environList.setdefault("ENV", [])
 
             libPath = SysMgr.getOption("T")
@@ -116882,7 +116957,7 @@ Key Value List:
                             rtt = time.time() - t0
                             totalRtt += rtt
 
-                            if SysMgr.warnEnable:
+                            if SysMgr.warnEnable and not SysMgr.jsonEnable:
                                 sys.stdout.write(
                                     "[%s] (%s) sent TCP %s bytes to %s:%s"
                                     " RTT=%.3fms\n"
@@ -116924,7 +116999,7 @@ Key Value List:
                         totalBytes += len(payload)
                         totalRtt += rtt
 
-                        if SysMgr.warnEnable:
+                        if SysMgr.warnEnable and not SysMgr.jsonEnable:
                             sys.stdout.write(
                                 "[%s] (%s) send a %s packet to %s:%s\n"
                                 % (
@@ -117207,9 +117282,8 @@ Key Value List:
                         "flush filesystem caches for %s..." % path,
                         suffix=False,
                     )
-                    fd = open(path, "r")
-                    os.fsync(fd)
-                    fd.close()
+                    with open(path, "r") as fd:
+                        os.fsync(fd.fileno())
                     SysMgr.printInfo(
                         " [done]\n", prefix=False, suffix=False, title=False
                     )
@@ -117231,9 +117305,11 @@ Key Value List:
         if SysMgr.hasMainArg():
             cmd = SysMgr.getMainArg()
         elif SysMgr.filterGroup:
-            cmd = SysMgr.filterGroup
+            cmd = SysMgr.filterGroup[0]
         else:
             cmd = None
+
+        fadvDontNeed = getattr(os, "POSIX_FADV_DONTNEED", 4)
 
         if SysMgr.findOption("i"):
             interval = SysMgr.intervalEnable
@@ -117258,7 +117334,7 @@ Key Value List:
                         SysMgr.printInfo(
                             "flush caches for '%s'..." % f, suffix=False
                         )
-                        SysMgr.fadvise(path=f, advice=os.POSIX_FADV_DONTNEED)
+                        SysMgr.fadvise(path=f, advice=fadvDontNeed)
                     sys.stdout.write("\n")
                 else:
                     SysMgr.dropCaches("3", verb=True)
@@ -117267,7 +117343,7 @@ Key Value List:
             else:
                 SysMgr.doSync([os.path.realpath(cmd)])
 
-                SysMgr.fadvise(path=cmd, advice=os.POSIX_FADV_DONTNEED)
+                SysMgr.fadvise(path=cmd, advice=fadvDontNeed)
 
             if interval is None:
                 break
@@ -117946,7 +118022,6 @@ Key Value List:
             return {}
 
         nGpus = c_int()
-        name = b" " * 100
         cc_major = c_int()
         cc_minor = c_int()
         cores = c_int()
@@ -117983,11 +118058,12 @@ Key Value List:
 
             gpuInfo[i] = {}
 
+            nameBuf = create_string_buffer(100)
             if (
-                cuda.cuDeviceGetName(c_char_p(name), len(name), device)
+                cuda.cuDeviceGetName(nameBuf, len(nameBuf), device)
                 == CUDA_SUCCESS
             ):
-                gpuInfo[i]["name"] = name.split(b"\0", 1)[0].decode()
+                gpuInfo[i]["name"] = nameBuf.value.decode("utf-8", "replace")
 
             if (
                 cuda.cuDeviceComputeCapability(
@@ -118068,7 +118144,7 @@ Key Value List:
             size = string[secStart : secStart + end]
             rsize = UtilMgr.convUnit2Size(size)
 
-            data = bytes(rsize)
+            data = b"\x00" * rsize
 
             return data
 
@@ -118236,7 +118312,8 @@ Key Value List:
                                 path = fileInfo[1]
                                 addinfo = []
 
-                            fileInfo.append(open(path, "rb"))
+                            with open(path, "rb") as _rfd:
+                                fileInfo.append(_rfd.read())
 
                             fileArgs = tuple(addinfo + fileInfo[1:])
 
@@ -118701,7 +118778,9 @@ Key Value List:
                         % UtilMgr.convNum(SysMgr.repeatCnt)
                     )
                 except:
-                    SysMgr.printErr("failed to set repeat count to '%s'", True)
+                    SysMgr.printErr(
+                        "failed to set repeat count to '%s'" % uinput, True
+                    )
 
             hlist = []
             while 1:
@@ -119034,6 +119113,12 @@ Key Value List:
                                 "failed to apply " + applyStr, True
                             )
 
+                    for _, _nsFd in objList:
+                        try:
+                            _nsFd.close()
+                        except:
+                            pass
+
                     taskInfo = SysMgr.getTaskStr(pid)
 
                     os.setgid(gid)
@@ -119080,24 +119165,34 @@ Key Value List:
                 stderr=stderr,
             )
 
-            if indata:
-                procObj.stdin.write(indata)
-
-            for schedCmd in SysMgr.environList.get("EXECSCHED", []):
-                SysMgr.applyPriority("%s:%s" % (schedCmd, procObj.pid))
-
             try:
-                procObj.wait()
-            except SystemExit:
-                sys.exit(0)
-            except:
-                duration = time.time() - startTime
+                if indata:
+                    procObj.stdin.write(indata)
+                    procObj.stdin.flush()
+                    procObj.stdin.close()
 
-                SysMgr.printErr(
-                    "failed to wait termination for '%s'" % cmd, True
-                )
+                for schedCmd in SysMgr.environList.get("EXECSCHED", []):
+                    SysMgr.applyPriority("%s:%s" % (schedCmd, procObj.pid))
 
-                sys.exit(-1)
+                try:
+                    procObj.wait()
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    duration = time.time() - startTime
+
+                    SysMgr.printErr(
+                        "failed to wait termination for '%s'" % cmd, True
+                    )
+
+                    sys.exit(-1)
+            finally:
+                for _ioFd in (stdin, stdout, stderr):
+                    if _ioFd is not None and hasattr(_ioFd, "close"):
+                        try:
+                            _ioFd.close()
+                        except:
+                            pass
 
             SysMgr.killProcGroup(procObj.pid)
 
@@ -119463,7 +119558,7 @@ Key Value List:
                 buf2 = bytearray(buf)
                 return len(buf)
             else:
-                sorted([long(random.random()) for i in xrange(1 << 20)])
+                sorted([random.random() for _ in xrange(1 << 20)])
                 return 1 << 20
 
         def _cputask(idx, load):
@@ -119550,6 +119645,7 @@ Key Value List:
                 if modLoad > 0:
                     nrTask += 1
 
+                nrTask = max(nrTask, 1)
                 load = long(totalLoad / nrTask)
 
             nrTask = long(nrTask)
@@ -119601,7 +119697,7 @@ Key Value List:
                 elif pid < 0:
                     sys.exit(0)
                 else:
-                    limitInfo[pid] = load
+                    limitInfo[pid] = totalLoad
         except SystemExit:
             sys.exit(0)
         except:
@@ -119631,7 +119727,10 @@ Key Value List:
             pass
 
         SysMgr.doLimitCpu(
-            limitInfo, threshold=value if hasThreshold else 0, verb=False
+            limitInfo,
+            isProcess=not SysMgr.processEnable,
+            threshold=value if hasThreshold else 0,
+            verb=False,
         )
 
     @staticmethod
@@ -119827,6 +119926,8 @@ Key Value List:
                 zonestr += "[%9s] " % zone
 
                 for name in STAT_LIST:
+                    if name not in items:
+                        continue
                     val = items[name]
 
                     if name == "protection":
@@ -119843,7 +119944,7 @@ Key Value List:
                             conv(val * SysMgr.PAGESIZE),
                         )
 
-            return zonestr[:-2]
+            return zonestr.rstrip("\n")
 
         def _getLMKinfo():
             # OOM adj → short label mapping #
@@ -119998,8 +120099,8 @@ Key Value List:
             size = len(buf)
             if size == 0:
                 return 0.0
-            pageSize = 4096
-            nrPages = size // pageSize
+            pageSize = min(4096, size)
+            nrPages = max(size // pageSize, 1)
 
             start = time.time()
             if pattern == "rand":
@@ -120120,6 +120221,7 @@ Key Value List:
                 SysMgr.printErr("failed to get zone memory stat", True)
                 return
 
+            lmkstr = ""
             try:
                 lmkstr = _getLMKinfo()
             except SystemExit:
@@ -120139,13 +120241,14 @@ Key Value List:
                     mstat = TaskAnalyzer.getMemStr(
                         obj, pid, stats=["rss", "pss", "uss"]
                     )
-                    if not mstat and pid in prevProcs:
-                        mstat = conv(
-                            long(prevProcs[pid]["stat"][obj.rssIdx])
-                            * SysMgr.PAGESIZE
-                        )
-                    else:
-                        mstat = "??"
+                    if not mstat:
+                        try:
+                            mstat = conv(
+                                long(procs[pid]["stat"][obj.rssIdx])
+                                * SysMgr.PAGESIZE
+                            )
+                        except:
+                            mstat = "??"
                     newstr = "%s %s(%s)[%s], " % (newstr, comm, pid, mstat)
                 newstr = newstr[:-2]
             else:
@@ -219638,6 +219741,15 @@ Section header string table index: %d
                     sig = "Q"
                     sz = 8
                 opval = unpack(sig, vals[:sz])
+            elif opcode == "DW_OP_bregx":
+                try:
+                    reg, nsize = UtilMgr.decodeULEB128(vals)
+                    off, _ = UtilMgr.decodeSLEB128(vals[nsize:])
+                    opval = (reg, off)
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    pass
             elif opcode in (
                 "DW_OP_fbreg",
                 "DW_OP_consts",
@@ -219657,15 +219769,6 @@ Section header string table index: %d
             elif opcode == "DW_OP_implicit_value":
                 osize, nsize = UtilMgr.decodeULEB128(vals)
                 # TODO: read blob of osize #
-            elif opcode == "DW_OP_bregx":
-                try:
-                    reg, nsize = UtilMgr.decodeULEB128(vals)
-                    off, _ = UtilMgr.decodeSLEB128(vals[nsize:])
-                    opval = (reg, off)
-                except SystemExit:
-                    sys.exit(0)
-                except:
-                    pass
             else:
                 # TODO: implement more opcodes #
                 """
@@ -219694,7 +219797,7 @@ Section header string table index: %d
 
                 verbStr += " (%s%s)" % (
                     opcode,
-                    ": %s" % opval if opval else "",
+                    ": %s" % (opval,) if opval else "",
                 )
 
             return opcode, opval, verbStr
