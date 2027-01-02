@@ -6682,10 +6682,15 @@ class UtilMgr(object):
         else:
             _convColor = lambda x: x
 
+        def _fmtVal(val):
+            if isinstance(val, list):
+                val = ", ".join(str(x) for x in val)
+            return _convColor(val)
+
         new = re.sub(
             restr,
             lambda m: (
-                _convColor(mapList.get(m.group(0)))
+                _fmtVal(mapList.get(m.group(0)))
                 if m.group(0) in mapList
                 else m.group(0)
             ),
@@ -6834,7 +6839,8 @@ class UtilMgr(object):
 
         if "SHOWMAP" in SysMgr.environList:
             for n, v in mapData.items():
-                SysMgr.printWarn(n + " | " + v, True)
+                vStr = ", ".join(str(x) for x in v) if isinstance(v, list) else str(v)
+                SysMgr.printWarn("%s | %s" % (n, vStr), True)
 
         return mapData
 
@@ -6858,13 +6864,14 @@ class UtilMgr(object):
                 return default
 
     @staticmethod
-    def printCtypeArray(addr, size, length=-1, isInt=True):
+    def printCtypeArray(addr, size, length=None, isInt=True):
         SysMgr.importPkgItems("ctypes")
 
+        raw = string_at(addr, size)[:length]
         if isInt:
-            res = list(map(long, string_at(addr, size)[:length]))
+            res = [long(b if isinstance(b, int) else ord(b)) for b in raw]
         else:
-            res = string_at(addr, size)[:length]
+            res = raw
 
         print(res)
 
@@ -7006,7 +7013,7 @@ class UtilMgr(object):
         parts = []
         for byte in string:
             if isinstance(byte, str):
-                byte = long(repr(struct.unpack("B", byte)[0]))
+                byte = ord(byte)
             parts.append("%02x" % byte)
         return (" ".join(parts) + " ") if parts else ""
 
@@ -7053,15 +7060,18 @@ class UtilMgr(object):
 
     @staticmethod
     def removeItems(target, val):
-        while 1:
-            try:
-                if val not in target:
+        if isinstance(target, list):
+            target[:] = [x for x in target if x != val]
+            return target
+
+        if hasattr(target, "remove"):
+            while val in target:
+                try:
+                    target.remove(val)
+                except SystemExit:
+                    sys.exit(0)
+                except:
                     break
-                target.remove(val)
-            except SystemExit:
-                sys.exit(0)
-            except:
-                pass
 
         return target
 
@@ -7184,9 +7194,12 @@ class UtilMgr(object):
 
     @staticmethod
     def deepcopy(data):
-        json = SysMgr.getPkg("marshal", False) or SysMgr.getPkg("json", False)
-        if json:
-            return json.loads(json.dumps(data))
+        ser = SysMgr.getPkg("marshal", False) or SysMgr.getPkg("json", False)
+        if ser:
+            try:
+                return ser.loads(ser.dumps(data))
+            except (ValueError, TypeError):
+                return deepcopy(data)
         else:
             return deepcopy(data)
 
@@ -7601,7 +7614,11 @@ class UtilMgr(object):
                 with open(path, "rb") as f:
                     magic = f.read(4)
             elif fd:
-                magic = fd.read(4)
+                pos = fd.tell()
+                try:
+                    magic = fd.read(4)
+                finally:
+                    fd.seek(pos)
             else:
                 return False
             return struct.unpack("4B", magic) == (
@@ -7781,9 +7798,14 @@ class UtilMgr(object):
 
     @staticmethod
     def sort(l, val=None, reverse=False):
-        convert = lambda text: float(text) if text.isdigit() else text
+        def _convert(text):
+            try:
+                return (0, float(text))
+            except ValueError:
+                return (1, text)
+
         alphanum = lambda key: [
-            convert(c) for c in UtilMgr._RE_ALPHANUM.split(key)
+            _convert(c) for c in UtilMgr._RE_ALPHANUM.split(key)
         ]
 
         if isinstance(l, list):
@@ -8174,13 +8196,7 @@ class UtilMgr(object):
         def _getRangeIdx(value):
             if value <= 1:
                 return 0
-
-            digit = 0
-            while 1:
-                digit += 1
-                value = value >> 1
-                if value == 0:
-                    return digit
+            return int(value).bit_length()
 
         if not items:
             return None
@@ -8268,7 +8284,7 @@ class UtilMgr(object):
 
         option = option.split(" ")
         for string, value in stringList.items():
-            for idx, item in enumerate(deepcopy(option)):
+            for idx, item in enumerate(option):
                 if value in item:
                     option[idx] = item.replace(value, string)
 
@@ -8309,8 +8325,8 @@ class UtilMgr(object):
             n = len(data)
             if n == 0:
                 return 0
-            mean = sum(data) / n
-            v = n - ddof
+            mean = sum(data) / float(n)
+            v = float(n - ddof)
             diffs = [(x - mean) ** 2 for x in data]
             try:
                 sumfunc = (
@@ -8353,12 +8369,8 @@ class UtilMgr(object):
                 )
                 outputPath = os.path.join(outputPath, outputFileName)
             elif suffix:
-                dirName = os.path.dirname(inputPath)
-                fileName = "%s_%s.svg" % (
-                    os.path.splitext(os.path.basename(inputPath))[0],
-                    name,
-                )
-                outputPath = os.path.join(dirName, fileName)
+                base, ext = os.path.splitext(outputPath)
+                outputPath = "%s_%s%s" % (base, name, ext or ".svg")
         else:
             outputPath = UtilMgr.prepareForImageFile(inputPath, name)
 
@@ -8472,7 +8484,7 @@ class UtilMgr(object):
     def convWord2Str(word, size=None):
         try:
             size = size or ConfigMgr.wordSize
-            return struct.pack("L" if size == 8 else "I", word)
+            return struct.pack("Q" if size == 8 else "I", word)
         except SystemExit:
             sys.exit(0)
         except:
@@ -8510,7 +8522,7 @@ class UtilMgr(object):
             wordList = [wordList]
 
         for word in wordList:
-            if string.endswith(word):
+            if word and string.endswith(word):
                 return string[: -len(word)]
 
         return string
@@ -8592,7 +8604,12 @@ class UtilMgr(object):
             UtilMgr.printProgress()
 
             try:
-                entries = list(UtilMgr.scandirCompat(dirpath))
+                it = UtilMgr.scandirCompat(dirpath)
+                try:
+                    entries = list(it)
+                finally:
+                    if hasattr(it, "close"):
+                        it.close()
             except SystemExit:
                 sys.exit(0)
             except:
@@ -8760,32 +8777,36 @@ class UtilMgr(object):
 
     @staticmethod
     def getEpoch2Start(utc=False):
-        datetime = SysMgr.getPkg("datetime", False)
-        if not datetime:
-            return None
+        return time.time() - SysMgr.getUptime()
 
-        if utc:
-            epoch = datetime.datetime.now(datetime.timezone.utc).timestamp()
-        else:
-            epoch = datetime.datetime.now().timestamp()
-
-        return epoch - SysMgr.getUptime()
+    _clockTimespec = None
 
     @staticmethod
     def getClockTime(ctype="CLOCK_MONOTONIC", dlt=False):
+        clkId = ConfigMgr.CLOCK_TYPE[ctype]
+        if hasattr(time, "clock_gettime"):
+            try:
+                return time.clock_gettime(clkId)
+            except OSError:
+                SysMgr.printErr("failed to get clock %s time" % ctype, True)
+                return -1
+
         SysMgr.loadLibcObj(exit=True)
 
-        class timespec(Structure):
-            _fields_ = [("tv_sec", c_long), ("tv_nsec", c_long)]
+        if UtilMgr._clockTimespec is None:
+            class _Timespec(Structure):
+                _fields_ = [("tv_sec", c_long), ("tv_nsec", c_long)]
 
-        # define arg types for clock_gettime() #
-        SysMgr.libcObj.clock_gettime.argtypes = [c_int, POINTER(timespec)]
+            UtilMgr._clockTimespec = _Timespec
+            # define arg types for clock_gettime() once #
+            SysMgr.libcObj.clock_gettime.argtypes = [
+                c_int,
+                POINTER(_Timespec),
+            ]
 
-        t = timespec()
+        t = UtilMgr._clockTimespec()
 
-        ret = SysMgr.libcObj.clock_gettime(
-            ConfigMgr.CLOCK_TYPE[ctype], pointer(t)
-        )
+        ret = SysMgr.libcObj.clock_gettime(clkId, pointer(t))
         if ret != 0:
             SysMgr.printErr("failed to get clock %s time" % ctype, True)
             return -1
@@ -8799,9 +8820,12 @@ class UtilMgr(object):
             return None
 
         if utc:
-            timeobj = datetime.datetime.now(datetime.timezone.utc).replace(
-                tzinfo=None
-            )
+            if hasattr(datetime, "timezone"):
+                timeobj = datetime.datetime.now(datetime.timezone.utc).replace(
+                    tzinfo=None
+                )
+            else:
+                timeobj = datetime.datetime.utcnow()
         else:
             timeobj = datetime.datetime.now()
         return timeobj.strftime(timeformat)
@@ -8898,19 +8922,24 @@ class UtilMgr(object):
     @staticmethod
     def decodeArg(value):
         try:
-            text = repr(value.decode())
+            if isinstance(value, bytes):
+                text = repr(value.decode("utf-8", "replace"))
+            else:
+                text = repr(value.decode())
         except SystemExit:
             sys.exit(0)
         except:
-            text = value
+            text = repr(value)
 
-        # define start index by encoding type #
-        if isinstance(text, bytes):
-            start = 2
-        else:
-            start = 1
+        # strip outer repr quotes without mangling trailing quotes #
+        if len(text) >= 3 and text[0] in ("b", "u") and text[1] in ("'", '"') and text[-1] == text[1]:
+            return text[2:-1]
+        if len(text) >= 2 and text[0] in ("'", '"') and text[-1] == text[0]:
+            return text[1:-1]
 
-        return text[start:].rstrip("'")
+        return text
+
+    _RE_BIN_STR = re.compile("[^\x00-\x1f\x7f-\xff]{4,}")
 
     @staticmethod
     def convBin2Str(path, pos=False):
@@ -8924,11 +8953,11 @@ class UtilMgr(object):
 
             if pos:
                 dictList = {}
-                for m in re.finditer("[^\x00-\x1f\x7f-\xff]{4,}", content):
+                for m in UtilMgr._RE_BIN_STR.finditer(content):
                     dictList.setdefault(m.group(0), m.start())
                 return dictList
 
-            return list(re.findall("[^\x00-\x1f\x7f-\xff]{4,}", content))
+            return list(UtilMgr._RE_BIN_STR.findall(content))
         except SystemExit:
             sys.exit(0)
         except:
@@ -9260,7 +9289,10 @@ class UtilMgr(object):
 
         try:
             if not fd:
-                fd = open(fname, "r", encoding="utf-8")
+                if sys.version_info >= (3, 0):
+                    fd = open(fname, "r", encoding="utf-8", errors="replace")
+                else:
+                    fd = open(fname, "r")
         except SystemExit:
             sys.exit(0)
         except:
@@ -9270,42 +9302,43 @@ class UtilMgr(object):
             return fd
 
         try:
-            totalSize = os.stat(fname).st_size
-        except SystemExit:
-            sys.exit(0)
-        except:
-            totalSize = 0
-
-        try:
-            pos = fd.tell()
-        except SystemExit:
-            sys.exit(0)
-        except:
-            pos = 0
-
-        while 1:
             try:
-                data = fd.readline()
-                if not data:
-                    break
-
-                buf.append(data)
-                pos += len(data)
-
-                if verb:
-                    UtilMgr.printProgress(pos, totalSize)
+                totalSize = os.stat(fname).st_size
             except SystemExit:
                 sys.exit(0)
             except:
-                break
+                totalSize = 0
 
-        if verb:
-            UtilMgr.deleteProgress()
+            try:
+                pos = fd.tell()
+            except SystemExit:
+                sys.exit(0)
+            except:
+                pos = 0
 
-        try:
-            fd.close()
-        except:
-            pass
+            while 1:
+                try:
+                    data = fd.readline()
+                    if not data:
+                        break
+
+                    buf.append(data)
+                    pos += len(data)
+
+                    if verb:
+                        UtilMgr.printProgress(pos, totalSize)
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    break
+
+            if verb:
+                UtilMgr.deleteProgress()
+        finally:
+            try:
+                fd.close()
+            except:
+                pass
 
         return buf
 
@@ -9384,7 +9417,7 @@ class UtilMgr(object):
     def convStr2Word(bstring, size=None):
         try:
             size = size or ConfigMgr.wordSize
-            return struct.unpack("L" if size == 8 else "I", bstring)[0]
+            return struct.unpack("Q" if size == 8 else "I", bstring)[0]
         except SystemExit:
             sys.exit(0)
         except:
@@ -9642,11 +9675,12 @@ class UtilMgr(object):
             conv = UtilMgr.convNum
 
         try:
-            if sec >= 1:
+            absSec = abs(sec)
+            if absSec >= 1:
                 return "%ssec" % conv(sec)
-            elif sec * 1e3 >= 1:
+            elif absSec * 1e3 >= 1:
                 return "%sms" % conv(sec * 1e3)
-            elif sec * 1e6 >= 1:
+            elif absSec * 1e6 >= 1:
                 return "%sus" % conv(sec * 1e6)
             else:
                 return "%sns" % conv(sec * 1e9)
@@ -9833,21 +9867,24 @@ class UtilMgr(object):
         else:
             negative = False
 
-        if str(data).isdigit():
-            ret = unit(data)
-        elif isFloat and str(data).replace(".", "").isdigit():
-            ret = unit(data)
-        elif data.upper().endswith("S"):
-            ret = unit(data[:-1])
-        elif data.upper().endswith("M"):
-            ret = unit(data[:-1]) * 60
-        elif data.upper().endswith("H"):
-            ret = unit(data[:-1]) * 3600
-        elif data.upper().endswith("D"):
-            ret = unit(data[:-1]) * 86400
-        elif data.upper().endswith("W"):
-            ret = unit(data[:-1]) * 604800
-        else:
+        try:
+            if data.isdigit():
+                ret = unit(data)
+            elif isFloat and data.replace(".", "", 1).isdigit():
+                ret = unit(data)
+            elif data.upper().endswith("S"):
+                ret = unit(data[:-1])
+            elif data.upper().endswith("M"):
+                ret = unit(data[:-1]) * 60
+            elif data.upper().endswith("H"):
+                ret = unit(data[:-1]) * 3600
+            elif data.upper().endswith("D"):
+                ret = unit(data[:-1]) * 86400
+            elif data.upper().endswith("W"):
+                ret = unit(data[:-1]) * 604800
+            else:
+                raise ValueError("unknown unit")
+        except ValueError:
             ret = 0
             if verb:
                 SysMgr.printErr("failed to convert '%s' to seconds" % data)
@@ -11350,7 +11387,7 @@ function search(term) {
         var lastx = -1;
         var lastw = 0;
         var keys = Array();
-        for (k in matchesByTerm[t]) {
+        for (var k in matchesByTerm[t]) {
             if (matchesByTerm[t].hasOwnProperty(k))
                 keys.push(k);
         }
@@ -11420,7 +11457,7 @@ function create_search_legend(terms, matchesByTerm, maxwidth) {
     // Calculate max width needed
     for (var t = 0; t < terms.length; t++) {
         var keys = Array();
-        for (k in matchesByTerm[t]) {
+        for (var k in matchesByTerm[t]) {
             if (matchesByTerm[t].hasOwnProperty(k))
                 keys.push(k);
         }
@@ -11461,7 +11498,7 @@ function create_search_legend(terms, matchesByTerm, maxwidth) {
 
         // Calculate match count for this term
         var keys = Array();
-        for (k in matchesByTerm[t]) {
+        for (var k in matchesByTerm[t]) {
             if (matchesByTerm[t].hasOwnProperty(k))
                 keys.push(k);
         }
@@ -11729,7 +11766,7 @@ function info_print() {
     closeButton.appendChild(closeText);
 
     closeButton.onclick = function() {
-        svgElement.removeChild(popup);
+        reset_info();
     };
 
     // adding elements to popup
@@ -12428,6 +12465,17 @@ function reset_help() {
                 pretty = not SysMgr.streamEnable
 
             if not pretty:
+                if not SysMgr.encodeEnable:
+                    return (
+                        SysMgr.getPkg("json").dumps(
+                            dictObj,
+                            indent=None,
+                            separators=(",", ": "),
+                            ensure_ascii=False,
+                            default=(lambda o: "<N/A>") if ignore else None,
+                        )
+                        + "\n"
+                    )
                 indent = 0
 
             jsonStr = SysMgr.getPkg("json").dumps(
@@ -12513,8 +12561,12 @@ function reset_help() {
         json = SysMgr.getPkg("json")
 
         try:
-            with open(svg_path, "r", encoding="utf-8") as f:
-                svg_content = f.read()
+            if sys.version_info >= (3, 0):
+                with open(svg_path, "r", encoding="utf-8") as f:
+                    svg_content = f.read()
+            else:
+                with open(svg_path, "r") as f:
+                    svg_content = f.read()
 
             # extract task info from SVG titles before they're stripped below #
             tasks = defaultdict(
@@ -13671,39 +13723,50 @@ function getTimeFromX(clientX, svg, svgContainer) {{
                 if (!titleText) return;
 
                 // Parse title content
-                var parts = titleText.split('\\n');
+                var parts = titleText.split('\n');
                 var mainInfo = parts[0] || titleText;
 
                 // Extract task transition (task1->task2)
-                var transitionMatch = mainInfo.match(/^([^\\s]+)\\s+/);
+                var transitionMatch = mainInfo.match(/^([^\s]+)\s+/);
                 var transition = transitionMatch ? transitionMatch[1] : '';
 
                 // Extract duration and time
-                var durationMatch = mainInfo.match(/(\\d+(?:,\\d+)*)\\s*\\/\\s*~(\\d+(?:,\\d+)*)\\s*\\((\\w+)\\)/);
+                var durationMatch = mainInfo.match(/(\d+(?:,\d+)*)\s*\/\s*~(\d+(?:,\d+)*)\s*\((\w+)\)/);
 
-                var content = '<div class="tooltip-title">' + transition + '</div>';
+                tooltip.textContent = '';
+                var titleDiv = document.createElement('div');
+                titleDiv.className = 'tooltip-title';
+                titleDiv.textContent = transition;
+                tooltip.appendChild(titleDiv);
 
                 if (durationMatch) {{
                     var duration = durationMatch[1].replace(/,/g, '');
                     var timestamp = durationMatch[2].replace(/,/g, '');
                     var unit = durationMatch[3];
 
-                    content += '<div class="tooltip-info">Duration: ' +
-                        formatDuration(parseInt(duration)) + '</div>';
-                    content += '<div class="tooltip-info">Timestamp: ~' +
-                        formatNumber(parseInt(timestamp)) + ' ' + unit + '</div>';
+                    var durDiv = document.createElement('div');
+                    durDiv.className = 'tooltip-info';
+                    durDiv.textContent = 'Duration: ' + formatDuration(parseInt(duration));
+                    tooltip.appendChild(durDiv);
+
+                    var tsDiv = document.createElement('div');
+                    tsDiv.className = 'tooltip-info';
+                    tsDiv.textContent = 'Timestamp: ~' + formatNumber(parseInt(timestamp)) + ' ' + unit;
+                    tooltip.appendChild(tsDiv);
                 }}
 
                 // Add additional info if available
                 if (parts.length > 1) {{
                     for (var i = 1; i < parts.length; i++) {{
                         if (parts[i].trim()) {{
-                            content += '<div class="tooltip-info">' + parts[i].trim() + '</div>';
+                            var infoDiv = document.createElement('div');
+                            infoDiv.className = 'tooltip-info';
+                            infoDiv.textContent = parts[i].trim();
+                            tooltip.appendChild(infoDiv);
                         }}
                     }}
                 }}
 
-                tooltip.innerHTML = content;
                 tooltip.style.display = 'block';
                 updateTooltipPosition(e);
             }});
@@ -13893,7 +13956,7 @@ function getTimeFromX(clientX, svg, svgContainer) {{
             if (!isVisible) return;
 
             // Parse duration and timestamp
-            var durationMatch = dataTitle.match(/(\\d+(?:,\\d+)*)\\s*\\/\\s*~(\\d+(?:,\\d+)*)\\s*\\((\\w+)\\)/);
+            var durationMatch = dataTitle.match(/(\d+(?:,\d+)*)\s*\/\s*~(\d+(?:,\d+)*)\s*\((\w+)\)/);
             if (durationMatch) {{
                 var duration = parseInt(durationMatch[1].replace(/,/g, ''));
                 var timestamp = parseInt(durationMatch[2].replace(/,/g, ''));
@@ -14186,9 +14249,15 @@ function getTimeFromX(clientX, svg, svgContainer) {{
             )
 
             if html_path is None:
-                html_path = svg_path.replace(".svg", "_interactive.html")
-            with open(html_path, "w", encoding="utf-8") as f:
-                f.write(html_content)
+                html_path = (
+                    os.path.splitext(svg_path)[0] + "_interactive.html"
+                )
+            if sys.version_info >= (3, 0):
+                with open(html_path, "w", encoding="utf-8") as f:
+                    f.write(html_content)
+            else:
+                with open(html_path, "w") as f:
+                    f.write(html_content)
 
             fsize = UtilMgr.getFileSizeStr(html_path)
             SysMgr.printStat(
@@ -14554,7 +14623,7 @@ class NetworkMgr(object):
                 except SyntaxWarning:
                     # no bind #
                     pass
-                except OSError as e:
+                except (OSError, IOError) as e:
                     if not uds and e.errno == errno.EADDRINUSE:
                         self.port = 0
                         self.socket.bind((self.ip, self.port))
@@ -14793,14 +14862,14 @@ class NetworkMgr(object):
                     break
                 except SystemExit:
                     sys.exit(0)
+                except SysMgr.getPkg("socket").timeout:
+                    return
                 except IOError as err:
                     if err.errno == errno.EINTR:
                         continue
                     SysMgr.printWarn(
                         "failed to accept the connection request", reason=True
                     )
-                    return
-                except SysMgr.getPkg("socket").timeout:
                     return
                 except:
                     SysMgr.printWarn(
@@ -14933,7 +15002,7 @@ class NetworkMgr(object):
                 target = fname
 
             dirPos = target.rfind("/")
-            if dirPos >= 0:
+            if dirPos > 0:
                 SysMgr.mkdirs(target[:dirPos])
 
             target = SysMgr.convFullPath(target)
@@ -14950,40 +15019,41 @@ class NetworkMgr(object):
             fd = open(target, "wb")
             try:
                 # change permission #
-                os.chmod(target, 0o777)
+                os.chmod(target, 0o644)
 
                 sent = 0
                 timeoutCnt = 0
-                while 1:
-                    ready = selectObj.select([sock.socket], [], [], 3)
-                    if not ready[0]:
-                        timeoutCnt += 1
-                        if timeoutCnt >= 10:
-                            raise Exception("sender timeout")
-                        continue
-                    timeoutCnt = 0
+                if totalSize > 0:
+                    while 1:
+                        ready = selectObj.select([sock.socket], [], [], 3)
+                        if not ready[0]:
+                            timeoutCnt += 1
+                            if timeoutCnt >= 10:
+                                raise Exception("sender timeout")
+                            continue
+                        timeoutCnt = 0
 
-                    # receive a chunk #
-                    buf = sock.recv(sock.recvSize)
-                    if not buf:
-                        break
+                        # receive a chunk #
+                        buf = sock.recv(sock.recvSize)
+                        if not buf:
+                            break
 
-                    # update stat and write a chunk to file #
-                    curSize += len(buf)
-                    sent += len(buf)
-                    fd.write(buf)
+                        # update stat and write a chunk to file #
+                        curSize += len(buf)
+                        sent += len(buf)
+                        fd.write(buf)
 
-                    # check received size #
-                    if curSize >= totalSize:
-                        sock.send("ACK".encode())
-                        break
+                        # check received size #
+                        if curSize >= totalSize:
+                            sock.send("ACK".encode())
+                            break
 
-                    # send ACK for a complete chunk #
-                    if sent >= sock.recvSize:
-                        sock.send("ACK".encode())
-                        sent -= sock.recvSize
+                        # send ACK for a complete chunk #
+                        if sent >= sock.recvSize:
+                            sock.send("ACK".encode())
+                            sent -= sock.recvSize
 
-                    UtilMgr.printProgress(curSize, totalSize)
+                        UtilMgr.printProgress(curSize, totalSize)
             finally:
                 fd.close()
                 if curSize < totalSize:
@@ -15255,9 +15325,16 @@ class NetworkMgr(object):
                 return _onNotify(req)
 
             elif reqUpper.startswith("ERROR"):
-                err = req.split("|", 1)[1]
+                parts = req.split("|", 1)
+                err = parts[1] if len(parts) > 1 else req
                 errToken = err.find("':")
-                errMsg = "%s' from %s" % (err[:errToken], err[errToken + 2 :])
+                if errToken >= 0:
+                    errMsg = "%s' from %s" % (
+                        err[:errToken],
+                        err[errToken + 2 :],
+                    )
+                else:
+                    errMsg = err
                 SysMgr.printErr(errMsg)
 
             else:
@@ -15944,6 +16021,13 @@ class NetworkMgr(object):
         else:
             proto = "UDP"
 
+        oldObj = SysMgr.localServObj
+        if oldObj and oldObj is not networkObject:
+            try:
+                oldObj.close()
+            except:
+                pass
+
         localObj = SysMgr.localServObj = networkObject
 
         # print address info #
@@ -16119,35 +16203,34 @@ class NetworkMgr(object):
     @staticmethod
     def getGateways():
         gateways = {}
+        routePath = "%s/net/route" % SysMgr.procPath
+        try:
+            with open(routePath, "r") as fd:
+                routeLines = fd.readlines()
 
-        ips = NetworkMgr.getRoutedIps()
-
-        for item in ips:
-            try:
-                ip = item[1]
-                if ip in ("0.0.0.0", "127.0.0.1") or not ip.endswith(".1"):
+            for line in routeLines[1:]:
+                items = line.split()
+                if len(items) < 3:
                     continue
-
-                gw = "%s.1" % ip[: ip.rfind(".")]
+                gw = SysMgr.convCIDR(items[2])
+                if gw in ("*", "0.0.0.0", "127.0.0.1"):
+                    continue
                 gateways[gw] = None
-            except SystemExit:
-                sys.exit(0)
-            except:
-                pass
+        except SystemExit:
+            sys.exit(0)
+        except:
+            SysMgr.printOpenWarn(routePath)
 
         return list(gateways)
 
     @staticmethod
     def getMainIp():
         ipList = NetworkMgr.getUsingIps()
+        if not ipList:
+            return None
 
-        # remove IP for all IPv4 addresses #
-        try:
-            ipList.remove("0.0.0.0")
-        except SystemExit:
-            sys.exit(0)
-        except:
-            pass
+        # remove wildcard IPs for all IPv4 addresses #
+        ipList = [ip for ip in ipList if ip not in ("0.0.0.0", "*")]
 
         if not ipList:
             return None
@@ -16247,6 +16330,8 @@ class NetworkMgr(object):
 
 class Timeline(object):
     """SVG viewer for timeline segments"""
+
+    conv_table = {}
 
     class Segment(object):
         def __init__(self, group, time_start, time_end, extra):
@@ -16483,6 +16568,8 @@ class Timeline(object):
     def __init__(
         self, title, segments, time_unit, fontsize, config, tasks=None
     ):
+        if config is None:
+            config = Timeline.Config()
         if tasks is None:
             tasks = {}
         self.title = title
@@ -16501,7 +16588,7 @@ class Timeline(object):
         )
         self.segment_groups = list(map(str, self.segment_groups))
         self.groups = len(self.segment_groups)
-        self.scaled_height = self.config.HEIGHT / self.groups
+        self.scaled_height = float(self.config.HEIGHT) / self.groups
         self.group_list = list(self.segment_groups)
         self._group_idx = {
             g: i for i, g in enumerate(self.group_list)
@@ -16509,13 +16596,13 @@ class Timeline(object):
         self.group_stat = [
             {
                 "cnt": 0,
-                "du_min": 0,
-                "du_max": 0,
+                "du_min": None,
+                "du_max": None,
                 "du_list": [],
-                "inter_min": 0,
-                "inter_max": 0,
+                "inter_min": None,
+                "inter_max": None,
                 "inter_list": [],
-                "prev": 0,
+                "prev": None,
             }
             for _ in xrange(len(self.group_list))
         ]
@@ -16573,6 +16660,10 @@ class Timeline(object):
         if fontsize and self.config:
             self.config.FONT_SIZE = fontsize
 
+        self.stroke_text = None
+        self.stroke_interval = 0
+        self.stroke_duration = 0
+
     def _build_task_color_map(self):
         color_map = {}
         palette = self.config.PALETTE
@@ -16606,13 +16697,9 @@ class Timeline(object):
         else:
             fontsize = self.scaled_height / 4
 
-        idx = 0
         convNum = UtilMgr.convNum
-        for y_tick in xrange(self.config.HEIGHT):
+        for y_tick, stats in enumerate(self.group_stat):
             try:
-                stats = self.group_stat[idx]
-                idx += 1
-
                 # count #
                 count = stats["cnt"]
                 if count == 0:
@@ -16621,7 +16708,7 @@ class Timeline(object):
                 statstr = "Cnt: %s" % convNum(count)
 
                 # interval #
-                if count > 1:
+                if count > 1 and stats["inter_list"]:
                     try:
                         inter = stats["inter_list"]
                         inter_avg = long(sum(inter) / (len(inter)))
@@ -16642,7 +16729,7 @@ class Timeline(object):
                     )
 
                 # duration #
-                if stats["du_min"] > 0:
+                if stats["du_min"] is not None and stats["du_min"] > 0:
                     try:
                         du = stats["du_list"]
                         du_avg = long(sum(du) / (len(du)))
@@ -16691,15 +16778,7 @@ class Timeline(object):
         else:
             fontsize = self.scaled_height / 2
 
-        idx = 0
-        groupList = list(self.segment_groups)
-        for y_tick in xrange(self.config.HEIGHT):
-            try:
-                name = groupList[idx]
-                idx += 1
-            except:
-                continue
-
+        for y_tick, name in enumerate(self.segment_groups):
             y_tick *= self.scaled_height
 
             dwg.add(
@@ -16748,7 +16827,7 @@ class Timeline(object):
         y_time_tick = self.config.HEIGHT + self.config.TIME_AXIS_HEIGHT / 2
         ratio = 1 / self.ratio
 
-        start = float(start) / self.time_factor
+        start = float(start) * self.time_factor
 
         # create the drawing group #
         g = dwg.add(dwg.g())
@@ -16763,7 +16842,7 @@ class Timeline(object):
                     "%s %s" % (UtilMgr.convNum(tick_time), self.time_unit),
                     (x_tick_time, y_time_tick + self.config.FONT_SIZE * 5),
                     font_size=self.config.FONT_SIZE * 5,
-                    color="rgb(255,255,255)",
+                    fill="rgb(255,255,255)",
                 )
             )
 
@@ -16798,7 +16877,7 @@ class Timeline(object):
         )
 
     def _draw_segments(self, dwg, start=0):
-        start = float(start) / self.time_factor
+        start = float(start) * self.time_factor
 
         for idx, segment in enumerate(
             sorted(
@@ -16841,19 +16920,17 @@ class Timeline(object):
                 colorid = group_idx
 
             # get real color via ID #
-            try:
-                color = self.color_map[str(colorid)]
-            except SystemExit:
-                sys.exit(0)
-            except:
+            colorKey = str(colorid)
+            color = self.color_map.get(colorKey)
+            if color is None:
+                palette = self.config.PALETTE
                 try:
-                    cidx = long(colorid) % len(self.color_map)
-                    color = self.color_map[list(self.color_map)[cidx]]
-                    self.color_map[str(colorid)] = color
+                    color = palette[long(colorid) % len(palette)]
+                    self.color_map[colorKey] = color
                 except SystemExit:
                     sys.exit(0)
                 except:
-                    color = self.color_map[list(self.color_map)[0]]
+                    color = palette[0]
 
         # check stroke option #
         if self.stroke_text and UtilMgr.isValidStr(
@@ -16870,26 +16947,29 @@ class Timeline(object):
         stats["cnt"] += 1
 
         # update interval stats #
-        if stats["prev"] > 0:
+        interval = None
+        if stats["prev"] is not None:
             interval = segment.time_start - stats["prev"]
-        else:
-            interval = 0
+            if stats["inter_min"] is None or stats["inter_min"] > interval:
+                stats["inter_min"] = interval
+            if stats["inter_max"] is None or stats["inter_max"] < interval:
+                stats["inter_max"] = interval
+            stats["inter_list"].append(interval)
         stats["prev"] = segment.time_start
-        if stats["inter_min"] == 0 or stats["inter_min"] > interval:
-            stats["inter_min"] = interval
-        if stats["inter_max"] == 0 or stats["inter_max"] < interval:
-            stats["inter_max"] = interval
-        stats["inter_list"].append(interval)
 
         # apply stroke by interval #
-        if self.stroke_interval > 0 and self.stroke_interval <= interval:
+        if (
+            interval is not None
+            and self.stroke_interval > 0
+            and self.stroke_interval <= interval
+        ):
             stroke = "rgb(255,0,0)"
             stroke_width = 1
 
         # update duration stats #
-        if stats["du_min"] == 0 or stats["du_min"] > duration:
+        if stats["du_min"] is None or stats["du_min"] > duration:
             stats["du_min"] = duration
-        if stats["du_max"] == 0 or stats["du_max"] < duration:
+        if stats["du_max"] is None or stats["du_max"] < duration:
             stats["du_max"] = duration
         stats["du_list"].append(duration)
 
@@ -17142,6 +17222,8 @@ class Timeline(object):
         duration=0,
         durationMin=0,
     ):
+        if config is None:
+            config = Timeline.Config()
         if tasks is None:
             tasks = {}
 
@@ -17276,7 +17358,7 @@ class Timeline(object):
                 time_end = end
                 if time_start > end:
                     continue
-            if 0 < begin < time_start:
+            if begin > 0 and time_start < begin:
                 if time_end < begin:
                     continue
                 time_start = begin
