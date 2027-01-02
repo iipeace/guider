@@ -20542,7 +20542,7 @@ class PageAnalyzer(object):
 
                 _printPipe(
                     "\n[Mem Info] [Proc: %s(%s)] [AREA: %s] [HELP: %s]"
-                    % (comm, pid, vaddr, "kernel/Documentation/vm/pagemap.txt")
+                    % (comm, pid, vrange, "kernel/Documentation/vm/pagemap.txt")
                 )
 
                 if verb:
@@ -20598,8 +20598,9 @@ class PageAnalyzer(object):
                 length = addreNew - addrs
                 pagemap = PageAnalyzer.getPagemap(pid, addrs, length)
 
+                nPages = (length + PAGESIZE - 1) // PAGESIZE
                 if retList or (saveBitmapFlag and checkIdle):
-                    pageSubTable = [1] * long(length / PAGESIZE)
+                    pageSubTable = [1] * nPages
                 else:
                     pageSubTable = []
 
@@ -20614,40 +20615,41 @@ class PageAnalyzer(object):
                     finally:
                         idx += 8
 
-                    pfn = PageAnalyzer.getPfn(entry)
+                    isPresent = PageAnalyzer.isPresent(entry)
+                    pfn = PageAnalyzer.getPfn(entry) if isPresent else 0
 
                     # "-" means idle status unknown/not applicable #
                     isIdle = "-"
-                    if markIdle:
-                        if SysMgr.handleIdlePage(pfn, write=True):
-                            isIdle = True
-                            totalIdle += 1
-                            procIdle += 1
-                    elif checkIdle:
-                        isIdle = SysMgr.handleIdlePage(
-                            pfn, write=False, bitmap=bitmap
-                        )
-                        if isIdle is None:
-                            isIdle = "-"
-                        elif isIdle:
-                            totalIdle += 1
-                            procIdle += 1
+                    if isPresent and pfn:
+                        if markIdle:
+                            if SysMgr.handleIdlePage(pfn, write=True):
+                                isIdle = True
+                                totalIdle += 1
+                                procIdle += 1
+                        elif checkIdle:
+                            isIdle = SysMgr.handleIdlePage(
+                                pfn, write=False, bitmap=bitmap
+                            )
+                            if isIdle is None:
+                                isIdle = "-"
+                            elif isIdle:
+                                totalIdle += 1
+                                procIdle += 1
 
-                            # clear bit in the idle bitmap being built #
-                            if retList or saveBitmapFlag:
-                                try:
-                                    pageSubTable[long(idx / 8) - 1] = 0
-                                except:
-                                    SysMgr.printWarn(
-                                        "failed to save an idle page status",
-                                        always=True,
-                                        reason=True,
-                                    )
+                                # clear bit in the idle bitmap being built #
+                                if retList or saveBitmapFlag:
+                                    try:
+                                        pageSubTable[(idx // 8) - 1] = 0
+                                    except:
+                                        SysMgr.printWarn(
+                                            "failed to save an idle page status",
+                                            always=True,
+                                            reason=True,
+                                        )
 
                     if not verb:
                         continue
 
-                    isPresent = PageAnalyzer.isPresent(entry)
                     if isPresent:
                         totalPresent += 1
                         procPresent += 1
@@ -20672,7 +20674,11 @@ class PageAnalyzer(object):
                         totalFile += 1
                         procFile += 1
 
-                    refCnt = PageAnalyzer.getPageCount(pfn)
+                    refCnt = (
+                        PageAnalyzer.getPageCount(pfn)
+                        if (isPresent and pfn)
+                        else 0
+                    )
                     if refCnt > 1:
                         refCnt = 1
                         totalRef += 1
@@ -20680,12 +20686,12 @@ class PageAnalyzer(object):
                     else:
                         refCnt = 0
 
-                    if showAttr:
+                    if showAttr and isPresent and pfn:
                         kflags = PageAnalyzer.getPageFlags(pfn)
                         totalFlags |= kflags
                         if kflags:
                             bflags = hex(kflags).rstrip("L")
-                            sflags = PageAnalyzer.getFlagTypes(bflags)
+                            sflags = PageAnalyzer.getFlagTypes(kflags)
                             bflags = "(%s)" % bflags
                         else:
                             sflags = bflags = ""
@@ -21013,11 +21019,9 @@ class PageAnalyzer(object):
             if startHex == endHex == allHex:
                 switch = False
             elif "-" in line:
-                if soffset <= start < eoffset:
-                    switch = True
-                elif not switch:
+                if eoffset <= start:
                     continue
-                elif end < eoffset:
+                if soffset > end or (end > start and soffset >= end):
                     break
 
             try:
@@ -21036,12 +21040,10 @@ class PageAnalyzer(object):
 
                 size = eoffset - soffset
 
-                if btCond:
-                    if btCond > size:
-                        continue
-                elif ltCond:
-                    if ltCond < size:
-                        continue
+                if btCond and btCond > size:
+                    continue
+                if ltCond and ltCond < size:
+                    continue
 
                 size = convSize(size, True)
 
@@ -21060,12 +21062,10 @@ class PageAnalyzer(object):
                         UtilMgr.convNum(rsize), "BLUE"
                     )
 
-                if anonBtCond:
-                    if anonBtCond > rsize:
-                        continue
-                elif anonLtCond:
-                    if anonLtCond < rsize:
-                        continue
+                if anonBtCond and anonBtCond > rsize:
+                    continue
+                if anonLtCond and anonLtCond < rsize:
+                    continue
 
                 SysMgr.printPipe(
                     "%18s %18s %4s %8s %6s %12s %5s %s"
@@ -21096,9 +21096,16 @@ class PageAnalyzer(object):
         if lastLine:
             SysMgr.printPipe(oneLine)
 
+    _flagStrCache = {}
+
     @staticmethod
     def getFlagTypes(flags):
-        nrFlags = long(flags, 16)
+        nrFlags = (
+            flags if isinstance(flags, (int, long)) else long(flags, 16)
+        )
+        cached = PageAnalyzer._flagStrCache.get(nrFlags)
+        if cached is not None:
+            return cached
         maxBit = nrFlags.bit_length()
         flagList = PageAnalyzer.flagList
         nFlags = len(flagList)
@@ -21109,7 +21116,9 @@ class PageAnalyzer(object):
                     sflags.append(flagList[idx][4:])
                 else:
                     sflags.append("BIT%d" % idx)
-        return "|".join(sflags)
+        res = "|".join(sflags)
+        PageAnalyzer._flagStrCache[nrFlags] = res
+        return res
 
     @staticmethod
     def readEntry(path, offset, size=8):
@@ -21118,7 +21127,7 @@ class PageAnalyzer(object):
             f.seek(offset, 0)
 
             data = f.read(size)
-            if not data:
+            if not data or len(data) < size:
                 return 0
 
             return struct.unpack("Q" if size == 8 else "I", data)[0]
@@ -21142,18 +21151,20 @@ class PageAnalyzer(object):
     @staticmethod
     def getPagemap(pid, addr, size):
         path = PageAnalyzer.getPagemapPath(pid)
-        offset = long(addr / SysMgr.PAGESIZE) * 8
-        size = long(size / SysMgr.PAGESIZE) * 8
+        psize = SysMgr.PAGESIZE
+        offset = (addr // psize) * 8
+        readSize = ((size + psize - 1) // psize) * 8
 
         try:
             f = SysMgr.getCachedFd(path)
             f.seek(offset, 0)
-            return f.read(size)
+            return f.read(readSize)
         except SystemExit:
             sys.exit(0)
         except:
             SysMgr.printErr(
-                "failed to read %s byte from %s of %s" % (size, offset, path),
+                "failed to read %s byte from %s of %s"
+                % (readSize, offset, path),
                 reason=True,
             )
             sys.exit(-1)
@@ -21161,7 +21172,7 @@ class PageAnalyzer(object):
     @staticmethod
     def getPagemapEntry(pid, addr):
         path = PageAnalyzer.getPagemapPath(pid)
-        offset = long(addr / SysMgr.PAGESIZE) * 8
+        offset = (addr // SysMgr.PAGESIZE) * 8
         return PageAnalyzer.readEntry(path, offset)
 
     @staticmethod
@@ -58120,7 +58131,7 @@ class RetraceMgr(object):
                     and oEnd is not None
                     and oEnd > oStart
                 ):
-                    return oStart + (obfLineNumber - obfStart)
+                    return min(oEnd, oStart + max(0, obfLineNumber - obfStart))
                 return oStart
 
             if len(chain) > 1:
@@ -98935,7 +98946,11 @@ Key Value List:
         if SysMgr.stdlog:
             SysMgr.stdlog.write(log)
 
-        print(log)
+        if SysMgr.jsonEnable:
+            sys.__stderr__.write(log + "\n")
+            sys.__stderr__.flush()
+        else:
+            print(log)
 
     @staticmethod
     def isValidRequest(request):
@@ -133802,8 +133817,10 @@ class FuncPerfMgr(object):
     DEFAULT_DURATION = 10
     DEFAULT_N_PAGES = 256  # ring buffer pages (must be power of 2)
     MAX_CALLCHAIN = 64
-    DWARF_STACK_SIZE = 65536  # user stack bytes (64 KB, simpleperf default)
+    # kernel enforces sample_stack_user < USHRT_MAX (65535) and 8-byte aligned #
+    DWARF_STACK_SIZE = 65528  # user stack bytes (~64 KB max accepted by kernel)
     MAX_BIN_SIZE = 256 * 1024 * 1024  # skip DWARF parse for binaries > 256 MB
+    _bin_size_ok_cache = {}
     # arch-specific perf user register capture; initialized by _setupArch() at first use
     _ARCH_READY = False
     _PERF_REGS_MASK = 0xFF0FFF  # x86-64 default (bits 0-11 + 16-23)
@@ -134117,7 +134134,11 @@ class FuncPerfMgr(object):
         watch_pid = None
         if exe and not pids:
             subprocess = SysMgr.getPkg("subprocess")
-            exe_args = " ".join(exe).split()
+            if len(exe) == 1 and " " in exe[0]:
+                shlex = SysMgr.getPkg("shlex", False)
+                exe_args = shlex.split(exe[0]) if shlex else exe[0].split()
+            else:
+                exe_args = list(exe)
             try:
                 child_proc = subprocess.Popen(exe_args)
             except Exception as e:
@@ -134218,7 +134239,9 @@ class FuncPerfMgr(object):
         ss = SysMgr.environList.get("STACKSIZE")
         if ss:
             try:
-                FuncPerfMgr.DWARF_STACK_SIZE = max(4096, int(ss[0]))
+                FuncPerfMgr.DWARF_STACK_SIZE = min(
+                    65528, max(4096, int(ss[0]) & ~7)
+                )
             except Exception:
                 SysMgr.printWarn("invalid STACKSIZE '%s', using default" % ss)
 
@@ -134297,6 +134320,15 @@ class FuncPerfMgr(object):
         kver = os.uname().release if hasattr(os, "uname") else ""
         candidates = []
 
+        # prioritize running kernel version first #
+        if kver:
+            for p in (
+                "/usr/lib/linux-tools/%s/perf" % kver,
+                "/usr/lib/linux-tools-%s/perf" % kver,
+            ):
+                if p not in candidates:
+                    candidates.append(p)
+
         # kernel-specific paths (e.g. /usr/lib/linux-tools/5.15.0-57-generic/perf)
         for base in (
             "/usr/lib/linux-tools",
@@ -134304,7 +134336,8 @@ class FuncPerfMgr(object):
             "/usr/lib/linux-hwe-*",
         ):
             for d in glob.glob(base + "*/perf") + glob.glob(base + "/*/perf"):
-                candidates.append(d)
+                if d not in candidates:
+                    candidates.append(d)
 
         # PATH-based perf (may be a wrapper script that fails)
         path_perf = UtilMgr.which("perf")
@@ -134985,136 +135018,150 @@ class FuncPerfMgr(object):
         fds = []
         bufs = []
 
-        SysMgr.libcObj.mmap.restype = c_uint64
+        c_void_p = ctypes.c_void_p
+        c_size_t = ctypes.c_size_t
+        c_int = ctypes.c_int
+        c_long = ctypes.c_long
+        MAP_FAILED = (1 << (ctypes.sizeof(c_void_p) * 8)) - 1
+
+        SysMgr.libcObj.mmap.restype = c_void_p
         SysMgr.libcObj.mmap.argtypes = [
-            c_uint64,
-            c_uint64,
-            c_int32,
-            c_int32,
-            c_int32,
-            c_uint64,
+            c_void_p,
+            c_size_t,
+            c_int,
+            c_int,
+            c_int,
+            c_long,
         ]
-        SysMgr.libcObj.munmap.restype = c_int32
-        SysMgr.libcObj.munmap.argtypes = [c_uint64, c_uint64]
+        SysMgr.libcObj.munmap.restype = c_int
+        SysMgr.libcObj.munmap.argtypes = [c_void_p, c_size_t]
 
-        for ev_pid, cpu in pid_cpu_pairs:
-            fd = FuncPerfMgr._openSamplingEvent(
-                pid=ev_pid, cpu=cpu, freq=freq, event=event
-            )
-            label = (
-                "pid %s" % UtilMgr.convNum(ev_pid)
-                if ev_pid >= 0
-                else "cpu %s" % UtilMgr.convNum(cpu)
-            )
-            if fd is None or fd <= 0:
-                SysMgr.printErr("failed to open perf event for %s" % label)
-                continue
-
-            # try mmap with progressively smaller buffer sizes on ENOMEM
-            buf_addr = None
-            actual_size = total_size
-            actual_pages = n_pages
-            for try_pages in (n_pages, 128, 64, 16):
-                if try_pages > n_pages:
-                    continue
-                try_size = (1 + try_pages) * page_size
-                try:
-                    addr = SysMgr.libcObj.mmap(
-                        0, try_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0
-                    )
-                except Exception:
-                    SysMgr.printErr(
-                        "mmap exception for %s" % label, reason=True
-                    )
-                    addr = None
-                    break
-                if addr and addr not in (0, 0xFFFFFFFFFFFFFFFF):
-                    buf_addr = addr
-                    actual_size = try_size
-                    actual_pages = try_pages
-                    if try_pages < n_pages:
-                        SysMgr.printWarn(
-                            "ring buffer reduced to %d pages for %s"
-                            " (mlock limit?)" % (try_pages, label),
-                            always=True,
-                        )
-                    break
-                reason = SysMgr.getErrReason()
-                SysMgr.printWarn(
-                    "mmap(%d pages) failed for %s: %s"
-                    % (try_pages, label, reason),
-                    always=True,
-                )
-
-            if not buf_addr:
-                SysMgr.printErr(
-                    "mmap failed for %s — try: echo %d > "
-                    "/proc/sys/kernel/perf_event_mlock_kb"
-                    % (label, (actual_pages + 1) * page_size // 1024)
-                )
-                os.close(fd)
-                continue
-            fds.append(fd)
-            bufs.append((buf_addr, actual_size, ev_pid))
-
-        if not fds:
-            SysMgr.printErr("failed to open perf sampling event")
-            return False
-
-        # reset comm cache and JIT/symbol caches for this recording session
-        FuncPerfMgr._comm_cache.clear()
-        FuncPerfMgr._jit_sym_elfs.clear()
-        FuncPerfMgr._ip_sym_cache.clear()
-        FuncPerfMgr._maps_cache.clear()
-        FuncPerfMgr._dso_range_cache.clear()
-        FuncPerfMgr._zygote_pid = None
-
-        # load Android JIT symbols before recording starts
-        if SysMgr.isAndroid:
-            for pid in pids:
-                if pid and pid > 0:
-                    FuncPerfMgr._loadJITSymbols(pid)
-
-        # self-pipe trick: SIGINT handler writes to wake_w so select() wakes immediately
-        stop_flag = [False]
+        wake_r = wake_w = None
         old_sigint = None
-        wake_r, wake_w = os.pipe()
+        samples = []
+        try:
+            for ev_pid, cpu in pid_cpu_pairs:
+                fd = FuncPerfMgr._openSamplingEvent(
+                    pid=ev_pid, cpu=cpu, freq=freq, event=event
+                )
+                label = (
+                    "pid %s" % UtilMgr.convNum(ev_pid)
+                    if ev_pid >= 0
+                    else "cpu %s" % UtilMgr.convNum(cpu)
+                )
+                if fd is None or fd <= 0:
+                    SysMgr.printErr("failed to open perf event for %s" % label)
+                    continue
 
-        def _sigint(sig, frame):
-            stop_flag[0] = True
+                # try mmap with progressively smaller buffer sizes on ENOMEM
+                buf_addr = None
+                actual_size = total_size
+                actual_pages = n_pages
+                for try_pages in (n_pages, 128, 64, 16):
+                    if try_pages > n_pages:
+                        continue
+                    try_size = (1 + try_pages) * page_size
+                    try:
+                        addr = SysMgr.libcObj.mmap(
+                            0,
+                            try_size,
+                            PROT_READ | PROT_WRITE,
+                            MAP_SHARED,
+                            fd,
+                            0,
+                        )
+                    except Exception:
+                        SysMgr.printErr(
+                            "mmap exception for %s" % label, reason=True
+                        )
+                        addr = None
+                        break
+                    if addr and addr not in (0, MAP_FAILED):
+                        buf_addr = addr
+                        actual_size = try_size
+                        actual_pages = try_pages
+                        if try_pages < n_pages:
+                            SysMgr.printWarn(
+                                "ring buffer reduced to %d pages for %s"
+                                " (mlock limit?)" % (try_pages, label),
+                                always=True,
+                            )
+                        break
+                    reason = SysMgr.getErrReason()
+                    SysMgr.printWarn(
+                        "mmap(%d pages) failed for %s: %s"
+                        % (try_pages, label, reason),
+                        always=True,
+                    )
+
+                if not buf_addr:
+                    SysMgr.printErr(
+                        "mmap failed for %s — try: echo %d > "
+                        "/proc/sys/kernel/perf_event_mlock_kb"
+                        % (label, (actual_pages + 1) * page_size // 1024)
+                    )
+                    os.close(fd)
+                    continue
+                fds.append(fd)
+                bufs.append((buf_addr, actual_size, ev_pid))
+
+            if not fds:
+                SysMgr.printErr("failed to open perf sampling event")
+                return False
+
+            # reset comm cache and JIT/symbol caches for this recording session
+            FuncPerfMgr._comm_cache.clear()
+            FuncPerfMgr._jit_sym_elfs.clear()
+            FuncPerfMgr._ip_sym_cache.clear()
+            FuncPerfMgr._maps_cache.clear()
+            FuncPerfMgr._dso_range_cache.clear()
+            FuncPerfMgr._bin_size_ok_cache.clear()
+            FuncPerfMgr._zygote_pid = None
+
+            # load Android JIT symbols before recording starts
+            if SysMgr.isAndroid:
+                for pid in pids:
+                    if pid and pid > 0:
+                        FuncPerfMgr._loadJITSymbols(pid)
+
+            # self-pipe trick: SIGINT handler writes to wake_w so select() wakes immediately
+            stop_flag = [False]
+            wake_r, wake_w = os.pipe()
+
+            def _sigint(sig, frame):
+                stop_flag[0] = True
+                try:
+                    os.write(wake_w, b"\x00")
+                except Exception:
+                    pass
+
             try:
-                os.write(wake_w, b"\x00")
+                old_sigint = signal.signal(signal.SIGINT, _sigint)
             except Exception:
                 pass
 
-        try:
-            old_sigint = signal.signal(signal.SIGINT, _sigint)
-        except Exception:
-            pass
-
-        nrTarget = UtilMgr.convNum(len(fds))
-        if pids == [-1]:
-            target_str = "%s cpu(s)" % nrTarget
-        else:
-            target_str = "%s process(es)" % nrTarget
-        if duration:
-            SysMgr.printInfo(
-                "recording %s seconds at %s Hz on %s..."
-                % (
-                    UtilMgr.convNum(duration),
-                    UtilMgr.convNum(freq),
-                    target_str,
+            nrTarget = UtilMgr.convNum(len(fds))
+            if pids == [-1]:
+                target_str = "%s cpu(s)" % nrTarget
+            else:
+                target_str = "%s process(es)" % nrTarget
+            if duration:
+                SysMgr.printInfo(
+                    "recording %s seconds at %s Hz on %s..."
+                    % (
+                        UtilMgr.convNum(duration),
+                        UtilMgr.convNum(freq),
+                        target_str,
+                    )
                 )
-            )
-        else:
-            SysMgr.printInfo(
-                "recording at %s Hz on %s..."
-                % (UtilMgr.convNum(freq), target_str)
-            )
+            else:
+                SysMgr.printInfo(
+                    "recording at %s Hz on %s..."
+                    % (UtilMgr.convNum(freq), target_str)
+                )
 
-        samples = []
-        start = time.time()
-        try:
+            ev_label = event or "cpu-clock"
+            start = time.time()
             while not stop_flag[0]:
                 if duration and time.time() - start >= duration:
                     break
@@ -135129,14 +135176,22 @@ class FuncPerfMgr(object):
                 for buf_addr, buf_size, ev_pid in bufs:
                     buf_data_size = buf_size - page_size
                     new = FuncPerfMgr._drainRingBuffer(
-                        buf_addr, page_size, buf_data_size, ev_pid
+                        buf_addr,
+                        page_size,
+                        buf_data_size,
+                        ev_pid,
+                        event=ev_label,
                     )
                     samples.extend(new)
             # final drain: capture any samples written after the last select() wakeup
             for buf_addr, buf_size, ev_pid in bufs:
                 buf_data_size = buf_size - page_size
                 new = FuncPerfMgr._drainRingBuffer(
-                    buf_addr, page_size, buf_data_size, ev_pid
+                    buf_addr,
+                    page_size,
+                    buf_data_size,
+                    ev_pid,
+                    event=ev_label,
                 )
                 samples.extend(new)
         finally:
@@ -135145,14 +135200,16 @@ class FuncPerfMgr(object):
                     signal.signal(signal.SIGINT, old_sigint)
                 except Exception:
                     pass
-            try:
-                os.close(wake_r)
-            except Exception:
-                pass
-            try:
-                os.close(wake_w)
-            except Exception:
-                pass
+            if wake_r is not None:
+                try:
+                    os.close(wake_r)
+                except Exception:
+                    pass
+            if wake_w is not None:
+                try:
+                    os.close(wake_w)
+                except Exception:
+                    pass
             for fd, (buf_addr, buf_size, _ev_pid) in zip(fds, bufs):
                 try:
                     SysMgr.libcObj.munmap(buf_addr, buf_size)
@@ -135378,14 +135435,14 @@ class FuncPerfMgr(object):
         return fd
 
     @staticmethod
-    def _drainRingBuffer(buf_addr, page_size, data_size, pid):
+    def _drainRingBuffer(buf_addr, page_size, data_size, pid, event="cpu-clock"):
         """Read all pending PERF_RECORD_SAMPLE records from the mmap ring buffer"""
         ctypes = SysMgr.getPkg("ctypes")
-        c_uint64, c_uint8, cast, POINTER = (
+        c_uint64, cast, POINTER, string_at = (
             ctypes.c_uint64,
-            ctypes.c_uint8,
             ctypes.cast,
             ctypes.POINTER,
+            ctypes.string_at,
         )
 
         samples = []
@@ -135402,16 +135459,11 @@ class FuncPerfMgr(object):
         def _rb_read(off, size):
             pos = off % data_size
             if pos + size <= data_size:
-                return bytes((c_uint8 * size).from_address(data_start + pos))
+                return string_at(data_start + pos, size)
             first = data_size - pos
-            buf = bytearray(size)
-            buf[:first] = bytes(
-                (c_uint8 * first).from_address(data_start + pos)
+            return string_at(data_start + pos, first) + string_at(
+                data_start, size - first
             )
-            buf[first:] = bytes(
-                (c_uint8 * (size - first)).from_address(data_start)
-            )
-            return bytes(buf)
 
         while tail + 8 <= head:
             try:
@@ -135419,12 +135471,12 @@ class FuncPerfMgr(object):
                 rec_type, _misc, rec_size = struct.unpack("<IHH", hdr)
             except Exception:
                 break
-            if rec_size < 8 or tail + rec_size > head:
+            if rec_size < 8 or rec_size > data_size or tail + rec_size > head:
                 break
             if rec_type == FuncPerfMgr.PERF_RECORD_SAMPLE:
                 try:
                     body = _rb_read(tail + 8, rec_size - 8)
-                    s = FuncPerfMgr._parseSampleRecord(body, pid)
+                    s = FuncPerfMgr._parseSampleRecord(body, pid, event=event)
                     if s:
                         samples.append(s)
                 except Exception:
@@ -135466,7 +135518,7 @@ class FuncPerfMgr(object):
         return samples
 
     @staticmethod
-    def _parseSampleRecord(data, pid):
+    def _parseSampleRecord(data, pid, event="cpu-clock"):
         """Parse PERF_RECORD_SAMPLE with CALLCHAIN+REGS_USER+STACK_USER.
 
         Record layout (sample_type = IP|TID|TIME|PERIOD|CALLCHAIN[|REGS_USER|STACK_USER]):
@@ -135559,7 +135611,7 @@ class FuncPerfMgr(object):
                 "tid": str(s_tid),
                 "comm": comm,
                 "time": "%.6f" % (time_ns / 1e9),
-                "event": "cpu-clock",
+                "event": event or "cpu-clock",
                 "count": str(period),
                 "_kern": kern_chain,
                 "_kern_user": kern_user_chain,
@@ -135645,8 +135697,10 @@ class FuncPerfMgr(object):
                     user_ips = kern_user_chain or [fallback_ip]
                 else:
                     user_ips = kern_user_chain
-                # kernel frames first (innermost), then user frames
-                s["_ips"] = kern_chain + user_ips
+                # kernel frames first (innermost), then user frames (preserve is_kernel bit for 32-bit arches)
+                s["_ips"] = [(a, True) for a in kern_chain] + [
+                    (a, False) for a in user_ips
+                ]
         finally:
             SysMgr.dwarfEnable = _prev_dwarf
 
@@ -135659,10 +135713,18 @@ class FuncPerfMgr(object):
             callchain = []
             pid = int(s.get("pid", "0"))
             leaf = True  # the first user IP is the sampled PC, not a return address
-            for addr in ips:
+            for item in ips:
+                if isinstance(item, tuple):
+                    addr, is_kernel = item
+                else:
+                    addr = item
+                    is_kernel = addr >= (
+                        0xC0000000
+                        if FuncPerfMgr._PERF_PTR_SIZE == 4
+                        else 0x8000000000000000
+                    )
                 if not addr or addr < 0x1000:
                     continue
-                is_kernel = addr >= 0x8000000000000000
                 try:
                     sym, dso = FuncPerfMgr._resolveIP(
                         addr, pid, is_kernel, exact=leaf and not is_kernel
@@ -135703,7 +135765,11 @@ class FuncPerfMgr(object):
     def _resolveIP(ip, pid, is_kernel=None, exact=False):
         """Resolve an instruction pointer to (symbol, dso) tuple"""
         if is_kernel is None:
-            is_kernel = ip >= 0x8000000000000000
+            is_kernel = ip >= (
+                0xC0000000
+                if FuncPerfMgr._PERF_PTR_SIZE == 4
+                else 0x8000000000000000
+            )
         if is_kernel:
             return FuncPerfMgr._lookupKsym(ip), "kernel"
         return FuncPerfMgr._lookupUserSym(ip, pid, exact=exact)
@@ -135970,7 +136036,7 @@ class FuncPerfMgr(object):
         is_riscv_fp = RIP_DWARF == 1 and RFP_DWARF == 8
         first_lr = 0
         pcIsSlot = (
-            RIP_DWARF in (1, 30)
+            RIP_DWARF in (1, 14, 30)
             and len(perf_regs) > RIP_DWARF
             and _PERF_TO_DWARF[FuncPerfMgr._PERF_IP_IDX] == RIP_DWARF
         )
@@ -135979,265 +136045,279 @@ class FuncPerfMgr(object):
             if first_lr < 0x1000:
                 first_lr = 0
 
-        for _ in range(max_frames):
-            ip = dwarf_regs[RIP_DWARF]
-            if not ip or ip < 0x1000:
-                break
-            frames.append(ip)
+        try:
+            for _ in range(max_frames):
+                ip = dwarf_regs[RIP_DWARF]
+                if not ip or ip < 0x1000:
+                    break
+                frames.append(ip)
 
-            # find DSO containing this IP
-            fname = None
-            foffset = 0
-            _m = FuncPerfMgr._findMap(pid, ip)
-            if _m is not None:
-                lo, _hi, seg_off, path = _m
-                fname = path
-                foffset = (ip - lo) + seg_off
-            if fname and os.path.isfile(fname):
-                # regular mapped file – size-gate then ElfAnalyzer cache lookup
-                try:
-                    if os.path.getsize(fname) > FuncPerfMgr.MAX_BIN_SIZE:
+                # find DSO containing this IP
+                fname = None
+                foffset = 0
+                _m = FuncPerfMgr._findMap(pid, ip)
+                if _m is not None:
+                    lo, _hi, seg_off, path = _m
+                    fname = path
+                    foffset = (ip - lo) + seg_off
+                _size_ok = False
+                if fname:
+                    _size_ok = FuncPerfMgr._bin_size_ok_cache.get(fname)
+                    if _size_ok is None:
+                        try:
+                            _size_ok = (
+                                os.path.isfile(fname)
+                                and os.path.getsize(fname)
+                                <= FuncPerfMgr.MAX_BIN_SIZE
+                            )
+                        except Exception:
+                            _size_ok = False
+                        FuncPerfMgr._bin_size_ok_cache[fname] = _size_ok
+                if fname and _size_ok:
+                    fobj = ElfAnalyzer.getObject(fname)
+                    if not fobj:
                         break
-                except Exception:
-                    break
 
-                fobj = ElfAnalyzer.getObject(fname)
-                if not fobj:
-                    break
-
-                dwarf = fobj.attr.get("dwarf", {})
-                indexes = dwarf.get("CFAIndex")
-                if indexes is None or len(indexes) == 0:
-                    break
-
-                # CFAIndex stores absolute VAs for ET_EXEC (non-PIE), file-relative
-                # offsets for ET_DYN (PIE).  Use the right key so bisect matches.
-                e_type = fobj.attr.get("elfHeader", {}).get("type", "")
-                lookup_key = ip if e_type == "Executable" else foffset
-            else:
-                """anonymous / pseudo mapping (e.g. [memfd:jit-cache], [anon:dalvik-jit-code-cache]). FP is the primary
-                unwinder for JIT (ART preserves FP). JIT DWARF CFI is used only when fully available (debug builds).
-                """
-                fobj = None
-                jit_master = FuncPerfMgr._getJITMaster(pid, fname)
-                if jit_master:
-                    jidx = jit_master.attr.get("dwarf", {}).get("CFAIndex")
-                    if jidx is not None and len(jidx) > 0 and ip >= jidx[0]:
-                        fobj = jit_master
-
-                if fobj is None:
-                    # FP fallback – the only reliable method in release builds
-                    fp = (
-                        dwarf_regs[RFP_DWARF]
-                        if RFP_DWARF < len(dwarf_regs)
-                        else 0
-                    )
-                    if fp and fp > 0x1000:
-                        if is_riscv_fp:
-                            saved_fp = read_stack(fp - 2 * PTR_SIZE)
-                            ret_ip = read_stack(fp - PTR_SIZE)
-                            caller_sp = fp
-                        else:
-                            saved_fp = read_stack(fp)
-                            ret_ip = read_stack(fp + PTR_SIZE)
-                            caller_sp = fp + 2 * PTR_SIZE
-                        if (
-                            ret_ip
-                            and ret_ip > 0x1000
-                            and (not saved_fp or saved_fp > fp)
-                        ):
-                            dwarf_regs[RIP_DWARF] = ret_ip
-                            dwarf_regs[RSP_DWARF] = caller_sp
-                            # a null saved FP ends the chain: keeping the old FP would read the same record again #
-                            dwarf_regs[RFP_DWARF] = saved_fp if saved_fp else 0
-                            continue
-                    break
-
-                # JIT DWARF available: fall through to shared DWARF lookup below.
-                # JIT mini-ELF symbols and CFI use absolute VAs.
-                dwarf = fobj.attr.get("dwarf", {})
-                indexes = dwarf.get("CFAIndex")
-                if indexes is None or len(indexes) == 0:
-                    break
-                lookup_key = ip
-
-            # binary-search for CFA rules covering this address
-            """ the first frame is the sampled PC itself: when it is exactly a function start, the FDE starting there
-            applies (the plain search would pick the previous function's FDE) """
-            if len(frames) == 1:
-                idx = UtilMgr.bisect_right(indexes, lookup_key) - 1
-            else:
-                idx = UtilMgr.bisect_left(indexes, lookup_key) - 1
-
-            """ PLT stubs have no FDE (idx can be -1 or point at the preceding function) and never touch LR or SP, so
-            the live LR is the return address of a first frame inside one. """
-            if first_lr and len(frames) == 1:
-                _shdr = fobj.attr.get("sectionHeader", {})
-                _inPlt = False
-                for _sn in (".plt", ".plt.got", ".plt.sec", ".iplt"):
-                    _sh = _shdr.get(_sn)
-                    if _sh and _sh["addr"] <= lookup_key < (
-                        _sh["addr"] + _sh["size"]
-                    ):
-                        _inPlt = True
+                    dwarf = fobj.attr.get("dwarf", {})
+                    indexes = dwarf.get("CFAIndex")
+                    if indexes is None or len(indexes) == 0:
                         break
-                if _inPlt:
-                    dwarf_regs[RIP_DWARF] = first_lr
-                    continue
 
-            if idx < 0:
-                break
-            faddr = indexes[idx]
+                    # CFAIndex stores absolute VAs for ET_EXEC (non-PIE), file-relative
+                    # offsets for ET_DYN (PIE).  Use the right key so bisect matches.
+                    e_type = fobj.attr.get("elfHeader", {}).get("type", "")
+                    lookup_key = ip if e_type == "Executable" else foffset
+                else:
+                    """anonymous / pseudo mapping (e.g. [memfd:jit-cache], [anon:dalvik-jit-code-cache]). FP is the primary
+                    unwinder for JIT (ART preserves FP). JIT DWARF CFI is used only when fully available (debug builds).
+                    """
+                    fobj = None
+                    jit_master = FuncPerfMgr._getJITMaster(pid, fname)
+                    if jit_master:
+                        jidx = jit_master.attr.get("dwarf", {}).get("CFAIndex")
+                        if jidx is not None and len(jidx) > 0 and ip >= jidx[0]:
+                            fobj = jit_master
 
-            rules = dwarf["CFATable"].get(faddr)
-            if not rules:
-                break
-            if not isinstance(rules, list):
-                dwarf["CFATable"][faddr] = rules = UtilMgr.decompObj(rules)
-            if not rules:
-                break
-
-            # find the effective CFA rule at this address
-            rule = {}
-            for line in rules:
-                if lookup_key < line["pc"]:
-                    break
-                rule = line
-            if not rule.get("cfa"):
-                break
-
-            cfa_info = rule["cfa"]
-            if cfa_info[exprIdx] is not None:
-                cfa, ok = FuncPerfMgr._evalDWOP(
-                    cfa_info[exprIdx], 0, dwarf_regs, PTR_SIZE, read_stack
-                )
-                if not ok:
-                    break
-            else:
-                cfa_reg = cfa_info[regIdx]
-                if cfa_reg >= len(dwarf_regs):
-                    break
-                cfa = dwarf_regs[cfa_reg] + cfa_info[offsetIdx]
-
-            if not cfa or cfa == prev_cfa:
-                break
-            prev_cfa = cfa
-
-            # recover callee-saved registers and return address from stack
-            expType = ElfAnalyzer.RegisterRule.EXPRESSION
-            valExpType = ElfAnalyzer.RegisterRule.VAL_EXPRESSION
-            valOffType = ElfAnalyzer.RegisterRule.VAL_OFFSET
-            regType = ElfAnalyzer.RegisterRule.REGISTER
-            new_regs = list(dwarf_regs)
-            recovered = set()
-            for reg_num, reg_rule in rule.items():
-                if not isinstance(reg_num, int):
-                    continue
-                try:
-                    if reg_rule[0] == offType and reg_rule[argIdx] is not None:
-                        val = read_stack(cfa + reg_rule[argIdx])
-                        if val is not None and reg_num < len(new_regs):
-                            new_regs[reg_num] = val
-                            recovered.add(reg_num)
-                    elif (
-                        reg_rule[0] == valOffType
-                        and reg_rule[argIdx] is not None
-                    ):
-                        # the value itself is CFA + offset; do not dereference
-                        if reg_num < len(new_regs):
-                            new_regs[reg_num] = cfa + reg_rule[argIdx]
-                            recovered.add(reg_num)
-                    elif (
-                        reg_rule[0] == regType and reg_rule[argIdx] is not None
-                    ):
-                        src = reg_rule[argIdx]
-                        if reg_num < len(new_regs) and src < len(dwarf_regs):
-                            new_regs[reg_num] = dwarf_regs[src]
-                            recovered.add(reg_num)
-                    elif reg_rule[0] in (expType, valExpType):
-                        val, ok = FuncPerfMgr._evalDWOP(
-                            reg_rule[argIdx],
-                            cfa,
-                            dwarf_regs,
-                            PTR_SIZE,
-                            read_stack,
+                    if fobj is None:
+                        # FP fallback – the only reliable method in release builds
+                        fp = (
+                            dwarf_regs[RFP_DWARF]
+                            if RFP_DWARF < len(dwarf_regs)
+                            else 0
                         )
-                        if ok:
-                            if reg_rule[0] == expType:
-                                val = read_stack(val)
+                        if fp and fp > 0x1000:
+                            if is_riscv_fp:
+                                saved_fp = read_stack(fp - 2 * PTR_SIZE)
+                                ret_ip = read_stack(fp - PTR_SIZE)
+                                caller_sp = fp
+                            else:
+                                saved_fp = read_stack(fp)
+                                ret_ip = read_stack(fp + PTR_SIZE)
+                                caller_sp = fp + 2 * PTR_SIZE
+                            if (
+                                ret_ip
+                                and ret_ip > 0x1000
+                                and (not saved_fp or saved_fp > fp)
+                            ):
+                                dwarf_regs[RIP_DWARF] = ret_ip
+                                dwarf_regs[RSP_DWARF] = caller_sp
+                                # a null saved FP ends the chain: keeping the old FP would read the same record again #
+                                dwarf_regs[RFP_DWARF] = (
+                                    saved_fp if saved_fp else 0
+                                )
+                                continue
+                        break
+
+                    # JIT DWARF available: fall through to shared DWARF lookup below.
+                    # JIT mini-ELF symbols and CFI use absolute VAs.
+                    dwarf = fobj.attr.get("dwarf", {})
+                    indexes = dwarf.get("CFAIndex")
+                    if indexes is None or len(indexes) == 0:
+                        break
+                    lookup_key = ip
+
+                # binary-search for CFA rules covering this address
+                """ the first frame is the sampled PC itself: when it is exactly a function start, the FDE starting there
+                applies (the plain search would pick the previous function's FDE) """
+                if len(frames) == 1:
+                    idx = UtilMgr.bisect_right(indexes, lookup_key) - 1
+                else:
+                    idx = UtilMgr.bisect_left(indexes, lookup_key) - 1
+
+                """ PLT stubs have no FDE (idx can be -1 or point at the preceding function) and never touch LR or SP, so
+                the live LR is the return address of a first frame inside one. """
+                if first_lr and len(frames) == 1:
+                    _shdr = fobj.attr.get("sectionHeader", {})
+                    _inPlt = False
+                    for _sn in (".plt", ".plt.got", ".plt.sec", ".iplt"):
+                        _sh = _shdr.get(_sn)
+                        if _sh and _sh["addr"] <= lookup_key < (
+                            _sh["addr"] + _sh["size"]
+                        ):
+                            _inPlt = True
+                            break
+                    if _inPlt:
+                        dwarf_regs[RIP_DWARF] = first_lr
+                        continue
+
+                if idx < 0:
+                    break
+                faddr = indexes[idx]
+
+                rules = dwarf["CFATable"].get(faddr)
+                if not rules:
+                    break
+                if not isinstance(rules, list):
+                    dwarf["CFATable"][faddr] = rules = UtilMgr.decompObj(rules)
+                if not rules:
+                    break
+
+                # find the effective CFA rule at this address
+                rule = {}
+                for line in rules:
+                    if lookup_key < line["pc"]:
+                        break
+                    rule = line
+                if not rule.get("cfa"):
+                    break
+
+                cfa_info = rule["cfa"]
+                if cfa_info[exprIdx] is not None:
+                    cfa, ok = FuncPerfMgr._evalDWOP(
+                        cfa_info[exprIdx], 0, dwarf_regs, PTR_SIZE, read_stack
+                    )
+                    if not ok:
+                        break
+                else:
+                    cfa_reg = cfa_info[regIdx]
+                    if cfa_reg >= len(dwarf_regs):
+                        break
+                    cfa = dwarf_regs[cfa_reg] + cfa_info[offsetIdx]
+
+                if not cfa or cfa == prev_cfa:
+                    break
+                prev_cfa = cfa
+
+                # recover callee-saved registers and return address from stack
+                expType = ElfAnalyzer.RegisterRule.EXPRESSION
+                valExpType = ElfAnalyzer.RegisterRule.VAL_EXPRESSION
+                valOffType = ElfAnalyzer.RegisterRule.VAL_OFFSET
+                regType = ElfAnalyzer.RegisterRule.REGISTER
+                new_regs = list(dwarf_regs)
+                recovered = set()
+                for reg_num, reg_rule in rule.items():
+                    if not isinstance(reg_num, int):
+                        continue
+                    try:
+                        if reg_rule[0] == offType and reg_rule[argIdx] is not None:
+                            val = read_stack(cfa + reg_rule[argIdx])
                             if val is not None and reg_num < len(new_regs):
                                 new_regs[reg_num] = val
                                 recovered.add(reg_num)
-                except Exception:
-                    pass
+                        elif (
+                            reg_rule[0] == valOffType
+                            and reg_rule[argIdx] is not None
+                        ):
+                            # the value itself is CFA + offset; do not dereference
+                            if reg_num < len(new_regs):
+                                new_regs[reg_num] = cfa + reg_rule[argIdx]
+                                recovered.add(reg_num)
+                        elif (
+                            reg_rule[0] == regType
+                            and reg_rule[argIdx] is not None
+                        ):
+                            src = reg_rule[argIdx]
+                            if reg_num < len(new_regs) and src < len(dwarf_regs):
+                                new_regs[reg_num] = dwarf_regs[src]
+                                recovered.add(reg_num)
+                        elif reg_rule[0] in (expType, valExpType):
+                            val, ok = FuncPerfMgr._evalDWOP(
+                                reg_rule[argIdx],
+                                cfa,
+                                dwarf_regs,
+                                PTR_SIZE,
+                                read_stack,
+                            )
+                            if ok:
+                                if reg_rule[0] == expType:
+                                    val = read_stack(val)
+                                if val is not None and reg_num < len(new_regs):
+                                    new_regs[reg_num] = val
+                                    recovered.add(reg_num)
+                    except Exception:
+                        pass
 
-            # get return address from the recovered RA register value; the
-            # loop above already applied the rule type (OFFSET dereferences
-            # CFA + arg, VAL_OFFSET is CFA + arg itself, EXPRESSION and
-            # VAL_EXPRESSION evaluate, REGISTER copies another register)
-            rip_rule = rule.get(RIP_DWARF)
-            sameValType = ElfAnalyzer.RegisterRule.SAME_VALUE
-            if rip_rule and rip_rule[0] != sameValType:
-                try:
-                    if RIP_DWARF in recovered:
-                        ret_ip = new_regs[RIP_DWARF]
-                        # AArch64 PAC: strip top 16-bit signature when RA_SIGN_STATE=1
-                        if RIP_DWARF == 30 and ret_ip and (ret_ip >> 48):
-                            if rule.get("ra_sign_state", 0):
-                                ret_ip &= 0x0000FFFFFFFFFFFF
-                        if ret_ip and ret_ip > 0x1000:
-                            new_regs[RIP_DWARF] = ret_ip
-                            new_regs[RSP_DWARF] = cfa
-                            dwarf_regs = new_regs
-                            continue
-                except Exception:
-                    pass
-            elif first_lr and len(frames) == 1:
-                """No rule (or SAME_VALUE) for the return address in the first frame means LR/RA still holds it
-                (frameless leaf, before prologue saved it, or after epilogue restored it); the FP chain would skip
-                the caller."""
-                ret_ip = first_lr
-                # AArch64 PAC: strip top 16-bit signature when RA_SIGN_STATE=1
-                if (
-                    RIP_DWARF == 30
-                    and (ret_ip >> 48)
-                    and rule.get("ra_sign_state", 0)
-                ):
-                    ret_ip &= 0x0000FFFFFFFFFFFF
-                new_regs[RIP_DWARF] = ret_ip
-                new_regs[RSP_DWARF] = cfa
-                dwarf_regs = new_regs
-                continue
-
-            # DWARF return-address read failed (CFA out of range or bad rule).
-            # Try FP chain as a last resort before giving up this frame.
-            fp = dwarf_regs[RFP_DWARF] if RFP_DWARF < len(dwarf_regs) else 0
-            if fp and fp > 0x1000:
-                if is_riscv_fp:
-                    saved_fp = read_stack(fp - 2 * PTR_SIZE)
-                    ret_ip_fp = read_stack(fp - PTR_SIZE)
-                    caller_sp = fp
-                else:
-                    saved_fp = read_stack(fp)
-                    ret_ip_fp = read_stack(fp + PTR_SIZE)
-                    caller_sp = fp + 2 * PTR_SIZE
-                if (
-                    ret_ip_fp
-                    and ret_ip_fp > 0x1000
-                    and (not saved_fp or saved_fp > fp)
-                ):
-                    dwarf_regs[RIP_DWARF] = ret_ip_fp
-                    dwarf_regs[RSP_DWARF] = caller_sp
-                    # a null saved FP ends the chain: keeping the old FP would read the same record again #
-                    dwarf_regs[RFP_DWARF] = saved_fp if saved_fp else 0
+                # get return address from the recovered RA register value; the
+                # loop above already applied the rule type (OFFSET dereferences
+                # CFA + arg, VAL_OFFSET is CFA + arg itself, EXPRESSION and
+                # VAL_EXPRESSION evaluate, REGISTER copies another register)
+                rip_rule = rule.get(RIP_DWARF)
+                sameValType = ElfAnalyzer.RegisterRule.SAME_VALUE
+                if rip_rule and rip_rule[0] != sameValType:
+                    try:
+                        if RIP_DWARF in recovered:
+                            ret_ip = new_regs[RIP_DWARF]
+                            # AArch64 PAC: strip top 16-bit signature when RA_SIGN_STATE=1
+                            if RIP_DWARF == 30 and ret_ip and (ret_ip >> 48):
+                                if rule.get("ra_sign_state", 0):
+                                    ret_ip &= 0x0000FFFFFFFFFFFF
+                            if ret_ip and ret_ip > 0x1000:
+                                new_regs[RIP_DWARF] = ret_ip
+                                new_regs[RSP_DWARF] = cfa
+                                dwarf_regs = new_regs
+                                continue
+                    except Exception:
+                        pass
+                elif first_lr and len(frames) == 1:
+                    """No rule (or SAME_VALUE) for the return address in the first frame means LR/RA still holds it
+                    (frameless leaf, before prologue saved it, or after epilogue restored it); the FP chain would skip
+                    the caller."""
+                    ret_ip = first_lr
+                    # AArch64 PAC: strip top 16-bit signature when RA_SIGN_STATE=1
+                    if (
+                        RIP_DWARF == 30
+                        and (ret_ip >> 48)
+                        and rule.get("ra_sign_state", 0)
+                    ):
+                        ret_ip &= 0x0000FFFFFFFFFFFF
+                    new_regs[RIP_DWARF] = ret_ip
+                    new_regs[RSP_DWARF] = cfa
+                    dwarf_regs = new_regs
                     continue
-            break
 
-        if _mem_fd[0] >= 0:
-            try:
-                os.close(_mem_fd[0])
-            except Exception:
-                pass
+                # DWARF return-address read failed (CFA out of range or bad rule).
+                # Try FP chain as a last resort before giving up this frame.
+                fp = (
+                    dwarf_regs[RFP_DWARF]
+                    if RFP_DWARF < len(dwarf_regs)
+                    else 0
+                )
+                if fp and fp > 0x1000:
+                    if is_riscv_fp:
+                        saved_fp = read_stack(fp - 2 * PTR_SIZE)
+                        ret_ip_fp = read_stack(fp - PTR_SIZE)
+                        caller_sp = fp
+                    else:
+                        saved_fp = read_stack(fp)
+                        ret_ip_fp = read_stack(fp + PTR_SIZE)
+                        caller_sp = fp + 2 * PTR_SIZE
+                    if (
+                        ret_ip_fp
+                        and ret_ip_fp > 0x1000
+                        and (not saved_fp or saved_fp > fp)
+                    ):
+                        dwarf_regs[RIP_DWARF] = ret_ip_fp
+                        dwarf_regs[RSP_DWARF] = caller_sp
+                        # a null saved FP ends the chain: keeping the old FP would read the same record again #
+                        dwarf_regs[RFP_DWARF] = saved_fp if saved_fp else 0
+                        continue
+                break
+        finally:
+            if _mem_fd[0] >= 0:
+                try:
+                    os.close(_mem_fd[0])
+                except Exception:
+                    pass
 
         return frames
 
@@ -136303,10 +136383,11 @@ class FuncPerfMgr(object):
 
     @staticmethod
     def _loadMaps(pid):
-        """Cache /proc/PID/maps for user-space symbol resolution"""
+        """Cache /proc/PID/maps for user-space symbol resolution and full DSO ranges"""
         if pid in FuncPerfMgr._maps_cache:
             return
         maps = []
+        dso_ranges = {}
         try:
             with open("/proc/%d/maps" % pid, "r") as f:
                 for line in f:
@@ -136320,12 +136401,23 @@ class FuncPerfMgr(object):
                         path = parts[5] if len(parts) > 5 else "[anon]"
                         if "x" in perm:
                             maps.append((lo, hi, off, path))
+                        if len(parts) >= 6 and not path.startswith("["):
+                            prev = dso_ranges.get(path)
+                            if prev is None:
+                                dso_ranges[path] = (lo, hi)
+                            else:
+                                dso_ranges[path] = (
+                                    lo if lo < prev[0] else prev[0],
+                                    hi if hi > prev[1] else prev[1],
+                                )
                     except Exception:
                         pass
         except Exception:
             pass
         maps.sort()
         FuncPerfMgr._maps_cache[pid] = maps
+        for _p, _rng in dso_ranges.items():
+            FuncPerfMgr._dso_range_cache[(pid, _p)] = _rng
 
     @staticmethod
     def _findMap(pid, ip):
@@ -136550,12 +136642,13 @@ class FuncPerfMgr(object):
                     if codep in visited:
                         break
                     visited.add(codep)
-                    entry_size = wordSize * 3 + 8
+                    entry_fmt = (decChar * 3) + "Q"
+                    entry_size = struct.calcsize(entry_fmt)
                     code = read_mem(codep, entry_size)
                     if not code:
                         break
                     next_, _prev, sfaddr, sfsize = struct.unpack(
-                        (decChar * 3) + "Q", code
+                        entry_fmt, code
                     )
                     if isAARCH64:
                         next_ &= 0xFFFFFFFFFFFF
@@ -136750,9 +136843,7 @@ class FuncPerfMgr(object):
             )
             FuncPerfMgr._noop_find_dbg_cb = _FIND_DBG_T(lambda *a: -1)
         find_dbg_ptr = cast(FuncPerfMgr._noop_find_dbg_cb, c_void_p).value or 0
-        buf = create_string_buffer(32)
-        struct.pack_into("QQQQ", buf, 0, find_elf_ptr, find_dbg_ptr, 0, 0)
-        return buf
+        return (c_void_p * 4)(find_elf_ptr, find_dbg_ptr, 0, 0)
 
     @staticmethod
     def _lookupUserSymDwfl(ip, pid):
@@ -136805,6 +136896,7 @@ class FuncPerfMgr(object):
 
         cache_key = (path, lo, hi)
         if cache_key not in FuncPerfMgr._dwfl_handles:
+            dwfl = None
             try:
                 cb_buf = FuncPerfMgr._buildDwflCallbacks(libdw)
                 dwfl = libdw.dwfl_begin(cb_buf)
@@ -136818,6 +136910,11 @@ class FuncPerfMgr(object):
                 libdw.dwfl_report_end(dwfl, None, None)
                 FuncPerfMgr._dwfl_handles[cache_key] = (dwfl, cb_buf)
             except Exception:
+                if dwfl:
+                    try:
+                        libdw.dwfl_end(dwfl)
+                    except Exception:
+                        pass
                 FuncPerfMgr._dwfl_handles[cache_key] = None
                 return None
         handle = FuncPerfMgr._dwfl_handles[cache_key]
@@ -136953,6 +137050,22 @@ class FuncPerfMgr(object):
 
         if not callList:
             SysMgr.printWarn("no samples found in '%s'" % datFile)
+            if SysMgr.jsonEnable:
+                _jsonMod = SysMgr.getPkg("json")
+                SysMgr.printPipe(
+                    _jsonMod.dumps(
+                        {
+                            "type": "fperf",
+                            "file": datFile,
+                            "totalSamples": 0,
+                            "symbolCount": 0,
+                            "minPct": 0.0,
+                            "symbols": [],
+                        }
+                    ),
+                    trim=False,
+                    colorCtl=False,
+                )
             return
 
         total = sum(callList.values())
@@ -137058,8 +137171,11 @@ class FuncPerfMgr(object):
                 frames.reverse()
                 _foldedLines.append("%s %d\n" % (";".join(frames), cnt))
             if _fpath.lower() == "stdout":
-                for _fl in _foldedLines:
-                    SysMgr.printPipe(_fl.rstrip("\n"), trim=False, colorCtl=False)
+                if not SysMgr.jsonEnable:
+                    for _fl in _foldedLines:
+                        SysMgr.printPipe(
+                            _fl.rstrip("\n"), trim=False, colorCtl=False
+                        )
             else:
                 if not _fpath or _fpath == "SET":
                     if datFile.endswith(".perf.dat"):
@@ -137097,7 +137213,7 @@ class FuncPerfMgr(object):
                     ):
                         _jCallers.append(
                             {
-                                "backtrace": bt.strip(),
+                                "backtrace": " ".join(bt.split()),
                                 "count": btcnt,
                                 "percent": round(100.0 * btcnt / cnt, 2),
                             }
@@ -137218,7 +137334,7 @@ class FuncPerfMgr(object):
                 if cur["cur_time"] is not None:
                     try:
                         t = float(cur["cur_time"])
-                        if timeRange[0] is None:
+                        if timeRange[0] is None or t < timeRange[0]:
                             timeRange[0] = t
                         if timeRange[1] is None or t > timeRange[1]:
                             timeRange[1] = t
@@ -183055,7 +183171,10 @@ class DbusMgr(object):
     def getErrP():
         if DbusMgr.dbusErrObj:
             dbusErrP = byref(DbusMgr.dbusErrObj)
-            SysMgr.libdbusObj.dbus_error_init(dbusErrP)
+            if hasattr(SysMgr.libdbusObj, "dbus_error_free"):
+                SysMgr.libdbusObj.dbus_error_free(dbusErrP)
+            else:
+                SysMgr.libdbusObj.dbus_error_init(dbusErrP)
             return dbusErrP
 
         class DBusError(Structure):
@@ -183115,10 +183234,12 @@ class DbusMgr(object):
             euidOrig = _setEuid()
 
         ret = None
+        isPrivate = False
+        conn = None
         try:
             conn = dbusObj.dbus_bus_get_private(busType, DbusMgr.getErrP())
             if conn:
-                conn = dbusObj.dbus_connection_ref(conn)
+                isPrivate = True
             else:
                 if ADDRENV in os.environ:
                     addr = os.environ[ADDRENV]
@@ -183141,11 +183262,6 @@ class DbusMgr(object):
                             break
 
                 if conn:
-                    conn = dbusObj.dbus_connection_ref(conn)
-                    dbusObj.dbus_bus_set_unique_name(
-                        c_void_p(conn), c_char_p(name)
-                    )
-                    dbusObj.dbus_bus_get_unique_name(c_void_p(conn))
                     regRet = dbusObj.dbus_bus_register(
                         c_void_p(conn), DbusMgr.getErrP()
                     )
@@ -183154,6 +183270,8 @@ class DbusMgr(object):
                             "failed to register D-Bus %s bus for %s because %s"
                             % (bus, procInfo, DbusMgr.getErrInfo())
                         )
+                        dbusObj.dbus_connection_unref(conn)
+                        conn = None
                         return None
                 else:
                     SysMgr.printWarn(
@@ -183183,6 +183301,13 @@ class DbusMgr(object):
                             True,
                         )
                     ret = None
+                else:
+                    dbusObj.dbus_message_unref(msg)
+                    dbusObj.dbus_message_unref(reply)
+            if not ret and conn:
+                if isPrivate:
+                    dbusObj.dbus_connection_close(conn)
+                dbusObj.dbus_connection_unref(conn)
         finally:
             try:
                 os.seteuid(euidOrig)
@@ -183235,19 +183360,14 @@ class DbusMgr(object):
 
         d = DbusMgr.getTypeList()
         zero = c_uint32(0)
-        char = c_char("s".encode())
 
         msgIterP = byref(DbusMgr.getMessageIterObj())
         arrayIterP = byref(DbusMgr.getMessageIterObj())
 
-        ret = dbusObj.dbus_message_iter_init_append(msg, msgIterP)
-        if not ret:
-            SysMgr.printWarn("failed to initialize D-Bus message iteration")
-            dbusObj.dbus_message_unref(msg)
-            return
+        dbusObj.dbus_message_iter_init_append(msg, msgIterP)
 
         ret = dbusObj.dbus_message_iter_open_container(
-            msgIterP, d["DBUS_TYPE_ARRAY"], byref(char), arrayIterP
+            msgIterP, d["DBUS_TYPE_ARRAY"], b"s", arrayIterP
         )
         if not ret:
             SysMgr.printWarn("failed to initialize D-Bus message container")
@@ -183257,7 +183377,7 @@ class DbusMgr(object):
         """
         # append filter #
         ret = dbusObj.dbus_message_iter_append_basic(
-            arrayIterP, d["DBUS_TYPE_STRING"], byref(char))
+            arrayIterP, d["DBUS_TYPE_STRING"], byref(c_char_p(b"")))
         if not ret:
             SysMgr.printWarn("failed to initialize D-Bus message iteration")
             dbusObj.dbus_message_unref(msg)
@@ -183282,16 +183402,18 @@ class DbusMgr(object):
         reply = dbusObj.dbus_connection_send_with_reply_and_block(
             conn, msg, timeout, DbusMgr.getErrP()
         )
+        dbusObj.dbus_message_unref(msg)
         if not reply:
-            dbusObj.dbus_message_unref(msg)
             SysMgr.printWarn(
                 "failed to call a D-Bus remote method because %s at %s"
                 % (DbusMgr.getErrInfo(), SysMgr.getLine())
             )
             return
+        dbusObj.dbus_message_unref(reply)
 
         while 1:
-            reply = dbusObj.dbus_connection_read_write_dispatch(conn, -1)
+            if not dbusObj.dbus_connection_read_write_dispatch(conn, -1):
+                break
 
     @staticmethod
     def callMethod(conn, des, path, iface, method, timeout=None):
@@ -183370,12 +183492,12 @@ class DbusMgr(object):
         getLine = SysMgr.getLine
         getErr = DbusMgr.getErrInfo
 
-        if not path:
-            path = "/"
         if not des:
             des = "org.freedesktop.DBus"
-        if not des.startswith(":"):
-            path += des.replace(".", "/")
+        if not path:
+            path = "/"
+            if not des.startswith(":"):
+                path += des.replace(".", "/")
         if (
             dbusObj.dbus_validate_path(
                 c_char_p(path.encode()), DbusMgr.getErrP()
@@ -183464,6 +183586,8 @@ class DbusMgr(object):
 
             while 1:
                 ret = dbusObj.dbus_message_iter_get_arg_type(arrayIterP)
+                if ret == 0:
+                    break
                 if ret != d["DBUS_TYPE_DICT_ENTRY"]:
                     _cleanUp(msg, reply, procStr)
                     return statList
@@ -183513,6 +183637,8 @@ class DbusMgr(object):
 
         while 1:
             ret = dbusObj.dbus_message_iter_get_arg_type(arrayIterP)
+            if ret == 0:
+                break
             if ret != d["DBUS_TYPE_DICT_ENTRY"]:
                 _cleanUp(msg, reply, procStr)
                 return
@@ -183676,6 +183802,17 @@ class DbusMgr(object):
             dbusObj.dbus_message_unref(reply)
             return
 
+        if (
+            dbusObj.dbus_message_iter_get_arg_type(rootIterP)
+            != d["DBUS_TYPE_VARIANT"]
+        ):
+            SysMgr.printWarn(
+                "unexpected D-Bus argument type (expected variant)"
+            )
+            dbusObj.dbus_message_unref(msg)
+            dbusObj.dbus_message_unref(reply)
+            return
+
         dbusObj.dbus_message_iter_recurse(rootIterP, varIterP)
 
         ret = dbusObj.dbus_message_iter_get_arg_type(varIterP)
@@ -183758,6 +183895,8 @@ class DbusMgr(object):
             d["DBUS_TYPE_INVALID"],
         )
 
+        unitVal = unit.value.decode() if (res and unit.value) else None
+
         dbusObj.dbus_message_unref(msg)
         dbusObj.dbus_message_unref(reply)
 
@@ -183769,7 +183908,7 @@ class DbusMgr(object):
                 )
             return
 
-        return unit.value.decode()
+        return unitVal
 
     @staticmethod
     def getJobList(bus):
@@ -183948,7 +184087,7 @@ class DbusMgr(object):
         try:
             return {
                 "DBUS_TYPE_BOOLEAN": c_uint32,
-                "DBUS_TYPE_BYTE": c_byte,
+                "DBUS_TYPE_BYTE": c_ubyte,
                 "DBUS_TYPE_DOUBLE": c_double,
                 "DBUS_TYPE_FLOAT": c_float,
                 "DBUS_TYPE_INT16": c_int16,
@@ -183968,45 +184107,24 @@ class DbusMgr(object):
         if DbusMgr._typeList_cache is not None:
             return DbusMgr._typeList_cache
 
-        array = c_char("a".encode())
-        boolean = c_char("b".encode())
-        byte = c_char("y".encode())
-        char = c_char("s".encode())
-        dicte = c_char("e".encode())
-        double = c_char("d".encode())
-        null = c_char("\0".encode())
-        objpath = c_char("o".encode())
-        struct = c_char("r".encode())
-        ufd = c_char("h".encode())
-        int16 = c_char("n".encode())
-        uint16 = c_char("q".encode())
-        int32 = c_char("i".encode())
-        uint32 = c_char("u".encode())
-        int64 = c_char("x".encode())
-        uint64 = c_char("t".encode())
-        variant = c_char("v".encode())
-
-        def _getVal(tname):
-            return cast(byref(tname), POINTER(c_int)).contents.value
-
         DbusMgr._typeList_cache = {
-            "DBUS_TYPE_ARRAY": _getVal(array),
-            "DBUS_TYPE_BOOLEAN": _getVal(boolean),
-            "DBUS_TYPE_BYTE": _getVal(byte),
-            "DBUS_TYPE_DICT_ENTRY": _getVal(dicte),
-            "DBUS_TYPE_DOUBLE": _getVal(double),
-            "DBUS_TYPE_INVALID": _getVal(null),
-            "DBUS_TYPE_OBJECT_PATH": _getVal(objpath),
-            "DBUS_TYPE_STRING": _getVal(char),
-            "DBUS_TYPE_STRUCT": _getVal(struct),
-            "DBUS_TYPE_INT16": _getVal(int16),
-            "DBUS_TYPE_UINT16": _getVal(uint16),
-            "DBUS_TYPE_INT32": _getVal(int32),
-            "DBUS_TYPE_UINT32": _getVal(uint32),
-            "DBUS_TYPE_INT64": _getVal(int64),
-            "DBUS_TYPE_UINT64": _getVal(uint64),
-            "DBUS_TYPE_UNIX_FD": _getVal(ufd),
-            "DBUS_TYPE_VARIANT": _getVal(variant),
+            "DBUS_TYPE_ARRAY": ord("a"),
+            "DBUS_TYPE_BOOLEAN": ord("b"),
+            "DBUS_TYPE_BYTE": ord("y"),
+            "DBUS_TYPE_DICT_ENTRY": ord("e"),
+            "DBUS_TYPE_DOUBLE": ord("d"),
+            "DBUS_TYPE_INVALID": 0,
+            "DBUS_TYPE_OBJECT_PATH": ord("o"),
+            "DBUS_TYPE_STRING": ord("s"),
+            "DBUS_TYPE_STRUCT": ord("r"),
+            "DBUS_TYPE_INT16": ord("n"),
+            "DBUS_TYPE_UINT16": ord("q"),
+            "DBUS_TYPE_INT32": ord("i"),
+            "DBUS_TYPE_UINT32": ord("u"),
+            "DBUS_TYPE_INT64": ord("x"),
+            "DBUS_TYPE_UINT64": ord("t"),
+            "DBUS_TYPE_UNIX_FD": ord("h"),
+            "DBUS_TYPE_VARIANT": ord("v"),
         }
         return DbusMgr._typeList_cache
 
@@ -184095,6 +184213,8 @@ class DbusMgr(object):
 
         while 1:
             ret = dbusObj.dbus_message_iter_get_arg_type(arrayIterP)
+            if ret == 0:
+                break
             if ret != d["DBUS_TYPE_DICT_ENTRY"]:
                 _printWarn(des, getLine(), getErr())
                 break
@@ -184311,12 +184431,12 @@ class DbusMgr(object):
             c_ulong,
             c_void_p,
         ]
-        gioObj.g_dbus_message_bytes_needed.restype = c_ulong
+        gioObj.g_dbus_message_bytes_needed.restype = c_ssize_t
 
         gioObj.g_error_free.argtypes = [c_void_p]
 
         gioObj.g_dbus_message_get_message_type.argtypes = [c_ulong]
-        gioObj.g_dbus_message_get_message_type.restype = c_ulong
+        gioObj.g_dbus_message_get_message_type.restype = c_int
 
         gioObj.g_dbus_message_get_arg0.argtypes = [c_ulong]
         gioObj.g_dbus_message_get_arg0.restype = c_char_p
@@ -184347,7 +184467,7 @@ class DbusMgr(object):
             gioObj.g_dbus_message_get_path.restype = c_char_p
 
         gioObj.g_dbus_message_get_serial.argtypes = [c_ulong]
-        gioObj.g_dbus_message_get_serial.restype = c_ulong
+        gioObj.g_dbus_message_get_serial.restype = c_uint32
 
         gioObj.g_dbus_message_print.argtypes = [c_ulong, c_ulong]
         gioObj.g_dbus_message_print.restype = c_void_p
@@ -184357,7 +184477,7 @@ class DbusMgr(object):
             gioObj.g_free.restype = None
 
         gioObj.g_dbus_message_get_reply_serial.argtypes = [c_ulong]
-        gioObj.g_dbus_message_get_reply_serial.restype = c_ulong
+        gioObj.g_dbus_message_get_reply_serial.restype = c_uint32
 
         dbusObj = SysMgr.libdbusObj
 
@@ -184378,6 +184498,56 @@ class DbusMgr(object):
 
         dbusObj.dbus_error_init.restype = None
         dbusObj.dbus_error_init.argtypes = [c_void_p]
+
+        if hasattr(dbusObj, "dbus_error_free"):
+            dbusObj.dbus_error_free.restype = None
+            dbusObj.dbus_error_free.argtypes = [c_void_p]
+
+        if hasattr(dbusObj, "dbus_message_iter_init_append"):
+            dbusObj.dbus_message_iter_init_append.restype = None
+            dbusObj.dbus_message_iter_init_append.argtypes = [
+                c_void_p,
+                c_void_p,
+            ]
+
+        if hasattr(dbusObj, "dbus_message_iter_open_container"):
+            dbusObj.dbus_message_iter_open_container.restype = c_bool
+            dbusObj.dbus_message_iter_open_container.argtypes = [
+                c_void_p,
+                c_int,
+                c_char_p,
+                c_void_p,
+            ]
+
+        if hasattr(dbusObj, "dbus_message_iter_close_container"):
+            dbusObj.dbus_message_iter_close_container.restype = c_bool
+            dbusObj.dbus_message_iter_close_container.argtypes = [
+                c_void_p,
+                c_void_p,
+            ]
+
+        if hasattr(dbusObj, "dbus_message_iter_append_basic"):
+            dbusObj.dbus_message_iter_append_basic.restype = c_bool
+            dbusObj.dbus_message_iter_append_basic.argtypes = [
+                c_void_p,
+                c_int,
+                c_void_p,
+            ]
+
+        if hasattr(dbusObj, "dbus_connection_read_write_dispatch"):
+            dbusObj.dbus_connection_read_write_dispatch.restype = c_bool
+            dbusObj.dbus_connection_read_write_dispatch.argtypes = [
+                c_void_p,
+                c_int,
+            ]
+
+        if hasattr(dbusObj, "dbus_validate_path"):
+            dbusObj.dbus_validate_path.restype = c_bool
+            dbusObj.dbus_validate_path.argtypes = [c_char_p, c_void_p]
+
+        if hasattr(dbusObj, "dbus_free_string_array"):
+            dbusObj.dbus_free_string_array.restype = None
+            dbusObj.dbus_free_string_array.argtypes = [c_void_p]
 
         dbusObj.dbus_message_iter_next.restype = c_bool
         dbusObj.dbus_message_iter_next.argtypes = [c_void_p]
@@ -184794,9 +184964,8 @@ class DbusMgr(object):
         firmwareStart = "FirmwareTimestampMonotonic"
         loaderStart = "LoaderTimestampMonotonic"
         kernelStart = "KernelTimestamp"
-        securityStart = "SecurityStartTimestamp"
-        securityTime = "SecurityStartTimestampMonotonic"
-        securityFinish = "SecurityFinishTimestamp"
+        securityStart = "SecurityStartTimestampMonotonic"
+        securityFinish = "SecurityFinishTimestampMonotonic"
         initrdStart = "InitRDTimestampMonotonic"
         userStart = "UserspaceTimestampMonotonic"
         genStart = "GeneratorsStartTimestampMonotonic"
@@ -184820,10 +184989,13 @@ class DbusMgr(object):
 
         initrdTime = _getTime(initrdStart)
         userTime = _getTime(userStart)
+        firmwareTime = _getTime(firmwareStart)
+        loaderTime = _getTime(loaderStart)
 
         finishTime = _getTime(finish)
         if finishTime <= 0:
-            SysMgr.printPipe("Bootup is not finished\n%s" % oneLine)
+            if not ret:
+                SysMgr.printPipe("Bootup is not finished\n%s" % oneLine)
             return
 
         if initrdTime > 0:
@@ -184832,8 +185004,6 @@ class DbusMgr(object):
             kernelDoneTime = userTime
 
         offset = userTime
-        firmwareTime = _getTime(firmwareStart)
-        loaderTime = _getTime(loaderStart)
         genStartTime = _getTime(genStart)
         genFinishTime = _getTime(genFinish)
         unitStartTime = _getTime(unitStart)
@@ -185303,7 +185473,7 @@ class DbusMgr(object):
             for msg, cnt in sorted(
                 value.items(), key=lambda e: e[1], reverse=True
             ):
-                per = (cnt / procTotal) * 100
+                per = (cnt / procTotal) * 100 if procTotal > 0 else 0.0
                 SysMgr.printPipe(
                     "{0:>36}({1:5.1f}%) {2:1}".format(convNum(cnt), per, msg)
                 )
@@ -185637,7 +185807,10 @@ class DbusMgr(object):
                 isTopMode = DbusMgr.isTopMode
 
                 msgs = []
-                for key, msg in sorted(msgList.items()):
+                for key, msg in sorted(
+                    msgList.items(),
+                    key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0,
+                ):
                     msgs.append(msg)
 
                 for idx, msg in enumerate(msgs):
@@ -185720,314 +185893,352 @@ class DbusMgr(object):
                     if len(call) < 16:
                         continue
 
-                    buf = c_char_p(call.encode("latin-1"))
+                    while len(call) >= 16:
+                        buf = c_char_p(call.encode("latin-1"))
 
-                    errp = POINTER(DbusMgr.errObj)()
-                    hsize = gioObj.g_dbus_message_bytes_needed(
-                        buf, c_ulong(len(call)), byref(errp)
-                    )
-                    if errp:
-                        SysMgr.printWarn(
-                            (
-                                "failed to get the length of %s D-Bus message"
-                                " %s for %s(%s) because %s(%s), "
-                                "is %s D-Bus %s thread?"
-                            )
-                            % (
-                                direction,
-                                [call],
-                                jsonData["comm"],
-                                jsonData["tid"],
-                                G_IO_ERROR_TYPE[errp.contents.code],
-                                errp.contents.message,
-                                SysMgr.getTaskStr(tid),
-                                ctype,
-                            )
+                        errp = POINTER(DbusMgr.errObj)()
+                        hsize = gioObj.g_dbus_message_bytes_needed(
+                            buf, c_ulong(len(call)), byref(errp)
                         )
-                        gioObj.g_error_free(byref(errp.contents))
-                        TaskAnalyzer.dbusData["totalErr"] += 1
-                        DbusMgr.prevData[tid][ctype] = ""
-                        continue
-                    elif hsize > len(call):
-                        continue
-                    elif direction == "IN":
-                        DbusMgr.prevData[tid][ctype] = ""
-
-                    if gdmsg != 0:
-                        libgObj.g_object_unref(gdmsg)
-                        gdmsg = 0
-
-                    gdmsg = gioObj.g_dbus_message_new_from_blob(
-                        buf, c_ulong(len(call)), 0, byref(errp)
-                    )
-                    if not gdmsg and errp:
-                        SysMgr.printWarn(
-                            (
-                                "failed to deserialize %s D-Bus"
-                                " message %s for %s(%s) because %s(%s)"
+                        if errp:
+                            _ecode = errp.contents.code
+                            _ename = (
+                                G_IO_ERROR_TYPE[_ecode]
+                                if 0 <= _ecode < len(G_IO_ERROR_TYPE)
+                                else str(_ecode)
                             )
-                            % (
-                                direction,
-                                [call],
-                                jsonData["comm"],
-                                jsonData["tid"],
-                                G_IO_ERROR_TYPE[errp.contents.code],
-                                errp.contents.message,
+                            SysMgr.printWarn(
+                                (
+                                    "failed to get the length of %s D-Bus message"
+                                    " %s for %s(%s) because %s(%s), "
+                                    "is %s D-Bus %s thread?"
+                                )
+                                % (
+                                    direction,
+                                    [call],
+                                    jsonData["comm"],
+                                    jsonData["tid"],
+                                    _ename,
+                                    errp.contents.message,
+                                    SysMgr.getTaskStr(tid),
+                                    ctype,
+                                )
                             )
+                            gioObj.g_error_free(byref(errp.contents))
+                            TaskAnalyzer.dbusData["totalErr"] += 1
+                            DbusMgr.prevData[tid][ctype] = ""
+                            break
+                        elif hsize <= 0:
+                            DbusMgr.prevData[tid][ctype] = ""
+                            break
+                        elif hsize > len(call):
+                            if direction == "IN":
+                                DbusMgr.prevData[tid][ctype] = call
+                            break
+
+                        msgBlob = call[:hsize]
+                        call = call[hsize:]
+                        if direction == "IN":
+                            DbusMgr.prevData[tid][ctype] = call
+
+                        if gdmsg != 0:
+                            libgObj.g_object_unref(gdmsg)
+                            gdmsg = 0
+
+                        msgBuf = c_char_p(msgBlob.encode("latin-1"))
+                        gdmsg = gioObj.g_dbus_message_new_from_blob(
+                            msgBuf, c_ulong(hsize), 0, byref(errp)
                         )
-                        gioObj.g_error_free(byref(errp.contents))
-                        TaskAnalyzer.dbusData["totalErr"] += 1
-                        continue
+                        if not gdmsg:
+                            if errp:
+                                _ecode = errp.contents.code
+                                _ename = (
+                                    G_IO_ERROR_TYPE[_ecode]
+                                    if 0 <= _ecode < len(G_IO_ERROR_TYPE)
+                                    else str(_ecode)
+                                )
+                                SysMgr.printWarn(
+                                    (
+                                        "failed to deserialize %s D-Bus"
+                                        " message %s for %s(%s) because %s(%s)"
+                                    )
+                                    % (
+                                        direction,
+                                        [msgBlob],
+                                        jsonData["comm"],
+                                        jsonData["tid"],
+                                        _ename,
+                                        errp.contents.message,
+                                    )
+                                )
+                                gioObj.g_error_free(byref(errp.contents))
+                            TaskAnalyzer.dbusData["totalErr"] += 1
+                            continue
 
-                    addr = c_ulong(gdmsg)
+                        addr = c_ulong(gdmsg)
 
-                    srcInfo = "??"
-                    src = gioObj.g_dbus_message_get_sender(addr)
-                    if src:
-                        if isinstance(src, bytes):
-                            src = src.decode()
-                        srcInfo = src
+                        srcInfo = "??"
+                        src = gioObj.g_dbus_message_get_sender(addr)
+                        if src:
+                            if isinstance(src, bytes):
+                                src = src.decode()
+                            srcInfo = src
 
-                        if service:
-                            if src in service:
-                                srcInfo = service[src]
-                            else:
-                                service[src] = src
-                                _updateServiceProc(bus, tid, service)
+                            if service:
                                 if src in service:
                                     srcInfo = service[src]
+                                else:
+                                    service[src] = src
+                                    _updateServiceProc(bus, tid, service)
+                                    if src in service:
+                                        srcInfo = service[src]
 
-                    desInfo = "??"
-                    des = gioObj.g_dbus_message_get_destination(addr)
-                    if des:
-                        if isinstance(des, bytes):
-                            des = des.decode()
-                        desInfo = des
+                        desInfo = "??"
+                        des = gioObj.g_dbus_message_get_destination(addr)
+                        if des:
+                            if isinstance(des, bytes):
+                                des = des.decode()
+                            desInfo = des
 
-                        if service:
-                            if des in service:
-                                desInfo = service[des]
-                            else:
-                                service[des] = des
-                                _updateServiceProc(bus, tid, service)
+                            if service:
                                 if des in service:
                                     desInfo = service[des]
+                                else:
+                                    service[des] = des
+                                    _updateServiceProc(bus, tid, service)
+                                    if des in service:
+                                        desInfo = service[des]
 
-                    try:
-                        nrType = gioObj.g_dbus_message_get_message_type(addr)
-                        mtype = DbusMgr.GDBusMessageType[nrType]
-                    except SystemExit:
-                        sys.exit(0)
-                    except:
-                        SysMgr.printWarn(
-                            "failed to get type of GDBusMessage", reason=True
-                        )
-                        TaskAnalyzer.dbusData["totalErr"] += 1
-                        continue
-
-                    if _hoistedMtFilter and mtype not in _hoistedMtFilter:
-                        continue
-
-                    effectiveReply = False
-                    if mtype == "RETURN":
-                        repSerial = gioObj.g_dbus_message_get_reply_serial(
-                            c_ulong(gdmsg)
-                        )
-                        if repSerial in replyTable:
-                            effectiveReply = True
-                        else:
-                            effectiveReply = False
-
-                    if not isTopMode or SysMgr.customCmd:
-                        if len(jsonData["backtrace"]) > 2:
-                            backtrace = (
-                                "Backtrace: %s\n" % jsonData["backtrace"]
+                        try:
+                            nrType = gioObj.g_dbus_message_get_message_type(
+                                addr
                             )
-                        else:
-                            backtrace = ""
-
-                        iface = (
-                            gioObj.g_dbus_message_get_interface(addr) or b""
-                        )
-                        member = gioObj.g_dbus_message_get_member(addr) or b""
-                        ifaceStr = (
-                            iface.decode("utf-8", "replace")
-                            if isinstance(iface, bytes)
-                            else str(iface)
-                        )
-                        memberStr = (
-                            member.decode("utf-8", "replace")
-                            if isinstance(member, bytes)
-                            else str(member)
-                        )
-
-                        if isTopMode or SysMgr.showAll:
-                            _ptr = gioObj.g_dbus_message_print(
-                                c_ulong(gdmsg), c_ulong(0)
+                            mtype = DbusMgr.GDBusMessageType[nrType]
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            SysMgr.printWarn(
+                                "failed to get type of GDBusMessage",
+                                reason=True,
                             )
-                            _printedStr = ""
-                            if _ptr:
-                                try:
-                                    _printedStr = string_at(_ptr).decode(
-                                        "utf-8", "replace"
-                                    )
-                                finally:
-                                    if hasattr(gioObj, "g_free"):
-                                        gioObj.g_free(_ptr)
-                            addInfo = "\n%s%s" % (_printedStr, backtrace)
-                        else:
-                            addInfo = " %s.%s" % (ifaceStr, memberStr)
-                            addInfo = UtilMgr.convColor(addInfo, "GREEN")
-
-                        serial = gioObj.g_dbus_message_get_serial(addr) or b""
-
-                        msgStr = "[%s] %.6f %s(%s) %3s %s->%s %s %sB%s" % (
-                            DbusMgr.msgColorList[mtype],
-                            jsonData["time"],
-                            jsonData["comm"],
-                            tid,
-                            direction,
-                            srcInfo,
-                            desInfo,
-                            serial,
-                            UtilMgr.convSize2Unit(hsize),
-                            addInfo,
-                        )
-
-                        if effectiveReply:
-                            pass
-                        elif SysMgr.customCmd and not UtilMgr.isValidStr(
-                            msgStr, SysMgr.customCmd, inc=True, ignCap=True
-                        ):
+                            TaskAnalyzer.dbusData["totalErr"] += 1
                             continue
 
-                        if not isTopMode:
-                            if SysMgr.jsonEnable:
-                                _jRec = {
-                                    "time": jsonData["time"],
-                                    "comm": jsonData["comm"],
-                                    "tid": tid,
-                                    "direction": direction,
-                                    "type": mtype,
-                                    "src": srcInfo,
-                                    "dst": desInfo,
-                                    "serial": (
-                                        serial.decode()
-                                        if isinstance(serial, bytes)
-                                        else serial
-                                    ),
-                                    "size": hsize,
-                                    "interface": ifaceStr,
-                                    "member": memberStr,
-                                }
-                                if hasattr(gioObj, "g_dbus_message_get_path"):
-                                    _mpath = (
-                                        gioObj.g_dbus_message_get_path(addr)
-                                        or b""
-                                    )
-                                    _jRec["path"] = (
-                                        _mpath.decode("utf-8", "replace")
-                                        if isinstance(_mpath, bytes)
-                                        else str(_mpath)
-                                    )
-                                if mtype == "ERROR":
-                                    _merr = (
-                                        gioObj.g_dbus_message_get_error_name(
-                                            addr
-                                        )
-                                        or b""
-                                    )
-                                    _jRec["error"] = (
-                                        _merr.decode("utf-8", "replace")
-                                        if isinstance(_merr, bytes)
-                                        else str(_merr)
-                                    )
-                                _jm = _hoistedJsonMod or SysMgr.getPkg("json")
-                                SysMgr.printPipe(
-                                    _jm.dumps(_jRec),
-                                    flush=True,
-                                    trim=False,
-                                    colorCtl=False,
+                        if _hoistedMtFilter and mtype not in _hoistedMtFilter:
+                            continue
+
+                        effectiveReply = False
+                        if mtype == "RETURN":
+                            repSerial = gioObj.g_dbus_message_get_reply_serial(
+                                c_ulong(gdmsg)
+                            )
+                            if repSerial in replyTable:
+                                effectiveReply = True
+                            else:
+                                effectiveReply = False
+
+                        if not isTopMode or SysMgr.customCmd:
+                            if len(jsonData["backtrace"]) > 2:
+                                backtrace = (
+                                    "Backtrace: %s\n" % jsonData["backtrace"]
                                 )
                             else:
-                                SysMgr.printPipe(msgStr, flush=True)
+                                backtrace = ""
 
-                            SysMgr.checkLogCond(
-                                msgStr, DbusMgr.watchList, DbusMgr.refilterList
+                            iface = (
+                                gioObj.g_dbus_message_get_interface(addr)
+                                or b""
+                            )
+                            member = (
+                                gioObj.g_dbus_message_get_member(addr) or b""
+                            )
+                            ifaceStr = (
+                                iface.decode("utf-8", "replace")
+                                if isinstance(iface, bytes)
+                                else str(iface)
+                            )
+                            memberStr = (
+                                member.decode("utf-8", "replace")
+                                if isinstance(member, bytes)
+                                else str(member)
                             )
 
-                            continue
+                            if isTopMode or SysMgr.showAll:
+                                _ptr = gioObj.g_dbus_message_print(
+                                    c_ulong(gdmsg), c_ulong(0)
+                                )
+                                _printedStr = ""
+                                if _ptr:
+                                    try:
+                                        _printedStr = string_at(_ptr).decode(
+                                            "utf-8", "replace"
+                                        )
+                                    finally:
+                                        if hasattr(gioObj, "g_free"):
+                                            gioObj.g_free(_ptr)
+                                addInfo = "\n%s%s" % (_printedStr, backtrace)
+                            else:
+                                addInfo = " %s.%s" % (ifaceStr, memberStr)
+                                addInfo = UtilMgr.convColor(addInfo, "GREEN")
 
-                    DbusMgr.sentData.setdefault(tid, {})
-                    DbusMgr.recvData.setdefault(tid, {})
+                            serial = int(
+                                gioObj.g_dbus_message_get_serial(addr) or 0
+                            )
 
-                    if mtype == "RETURN":
-                        if effectiveReply:
-                            targetIf, prevTime = replyTable[repSerial]
-                        else:
-                            targetIf = prevTime = None
+                            msgStr = "[%s] %.6f %s(%s) %3s %s->%s %s %sB%s" % (
+                                DbusMgr.msgColorList[mtype],
+                                jsonData["time"],
+                                jsonData["comm"],
+                                tid,
+                                direction,
+                                srcInfo,
+                                desInfo,
+                                serial,
+                                UtilMgr.convSize2Unit(hsize),
+                                addInfo,
+                            )
 
-                        if targetIf in replyData[tid] and prevTime:
-                            lastData = replyData[tid][targetIf]
-                            elapsed = jsonData["time"] - prevTime
-
-                            if (
-                                lastData["min"] == 0
-                                or elapsed < lastData["min"]
+                            if effectiveReply:
+                                pass
+                            elif SysMgr.customCmd and not UtilMgr.isValidStr(
+                                msgStr,
+                                SysMgr.customCmd,
+                                inc=True,
+                                ignCap=True,
                             ):
-                                replyData[tid][targetIf]["min"] = elapsed
+                                continue
 
-                            if elapsed > lastData["max"]:
-                                replyData[tid][targetIf]["max"] = elapsed
+                            if not isTopMode:
+                                if SysMgr.jsonEnable:
+                                    _jRec = {
+                                        "time": jsonData["time"],
+                                        "comm": jsonData["comm"],
+                                        "tid": tid,
+                                        "direction": direction,
+                                        "type": mtype,
+                                        "src": srcInfo,
+                                        "dst": desInfo,
+                                        "serial": serial,
+                                        "size": hsize,
+                                        "interface": ifaceStr,
+                                        "member": memberStr,
+                                    }
+                                    if hasattr(
+                                        gioObj, "g_dbus_message_get_path"
+                                    ):
+                                        _mpath = (
+                                            gioObj.g_dbus_message_get_path(
+                                                addr
+                                            )
+                                            or b""
+                                        )
+                                        _jRec["path"] = (
+                                            _mpath.decode("utf-8", "replace")
+                                            if isinstance(_mpath, bytes)
+                                            else str(_mpath)
+                                        )
+                                    if mtype == "ERROR":
+                                        _merr = (
+                                            gioObj.g_dbus_message_get_error_name(
+                                                addr
+                                            )
+                                            or b""
+                                        )
+                                        _jRec["error"] = (
+                                            _merr.decode("utf-8", "replace")
+                                            if isinstance(_merr, bytes)
+                                            else str(_merr)
+                                        )
+                                    _jm = _hoistedJsonMod or SysMgr.getPkg(
+                                        "json"
+                                    )
+                                    SysMgr.printPipe(
+                                        _jm.dumps(_jRec),
+                                        flush=True,
+                                        trim=False,
+                                        colorCtl=False,
+                                    )
+                                else:
+                                    SysMgr.printPipe(msgStr, flush=True)
 
-                            replyData[tid][targetIf]["total"] += elapsed
-                            replyData[tid][targetIf]["cnt"] += 1
-                            replyData[tid][targetIf]["time"] = 0
+                                SysMgr.checkLogCond(
+                                    msgStr,
+                                    DbusMgr.watchList,
+                                    DbusMgr.refilterList,
+                                )
 
-                        continue
+                                continue
 
-                    interface = gioObj.g_dbus_message_get_interface(addr)
-                    member = gioObj.g_dbus_message_get_member(addr)
-                    arg0 = gioObj.g_dbus_message_get_arg0(addr)
-                    serial = gioObj.g_dbus_message_get_serial(addr)
+                        DbusMgr.sentData.setdefault(tid, {})
+                        DbusMgr.recvData.setdefault(tid, {})
 
-                    if mtype in ("ERROR", "INVALID"):
-                        ename = gioObj.g_dbus_message_get_error_name(addr)
-                        if not ename:
+                        if mtype == "RETURN":
+                            if effectiveReply:
+                                targetIf, prevTime = replyTable[repSerial]
+                            else:
+                                targetIf = prevTime = None
+
+                            if targetIf in replyData[tid] and prevTime:
+                                lastData = replyData[tid][targetIf]
+                                elapsed = jsonData["time"] - prevTime
+
+                                if (
+                                    lastData["min"] == 0
+                                    or elapsed < lastData["min"]
+                                ):
+                                    replyData[tid][targetIf]["min"] = elapsed
+
+                                if elapsed > lastData["max"]:
+                                    replyData[tid][targetIf]["max"] = elapsed
+
+                                replyData[tid][targetIf]["total"] += elapsed
+                                replyData[tid][targetIf]["cnt"] += 1
+                                replyData[tid][targetIf]["time"] = 0
+
                             continue
 
-                        mname = "[%6s] %3s %s: %s" % (
-                            mtype,
-                            direction,
-                            (ename or b"").decode(),
-                            (arg0 or b"").decode(),
-                        )
+                        interface = gioObj.g_dbus_message_get_interface(addr)
+                        member = gioObj.g_dbus_message_get_member(addr)
+                        arg0 = gioObj.g_dbus_message_get_arg0(addr)
+                        serial = gioObj.g_dbus_message_get_serial(addr)
+
+                        if mtype in ("ERROR", "INVALID"):
+                            ename = gioObj.g_dbus_message_get_error_name(addr)
+                            if not ename:
+                                continue
+
+                            mname = "[%6s] %3s %s: %s" % (
+                                mtype,
+                                direction,
+                                (ename or b"").decode(),
+                                (arg0 or b"").decode(),
+                            )
+                            data[tid].setdefault(mname, dict(DbusMgr.taskInfo))
+                            data[tid][mname]["cnt"] += 1
+                            data[tid][mname]["err"] += 1
+                            TaskAnalyzer.dbusData["totalErr"] += 1
+                        else:
+                            mname = "[%6s] %3s %s.%s" % (
+                                mtype,
+                                direction,
+                                (interface or b"").decode(),
+                                (member or b"").decode(),
+                            )
+
+                        if mtype != "SIGNAL":
+                            msgTable[serial] = (mname, jsonData["time"])
+
                         data[tid].setdefault(mname, dict(DbusMgr.taskInfo))
-                        data[tid][mname]["cnt"] += 1
-                        data[tid][mname]["err"] += 1
-                        TaskAnalyzer.dbusData["totalErr"] += 1
-                    else:
-                        mname = "[%6s] %3s %s.%s" % (
-                            mtype,
-                            direction,
-                            (interface or b"").decode(),
-                            (member or b"").decode(),
-                        )
 
-                    if mtype != "SIGNAL":
-                        msgTable[serial] = (mname, jsonData["time"])
+                        cnt += 1
+                        if mname not in mlist:
+                            mlist[mname] = {"count": 1}
+                        else:
+                            mlist[mname]["count"] += 1
 
-                    data[tid].setdefault(mname, dict(DbusMgr.taskInfo))
+                        data[tid][mname]["size"] += hsize
 
-                    cnt += 1
-                    if mname not in mlist:
-                        mlist[mname] = {"count": 1}
-                    else:
-                        mlist[mname]["count"] += 1
-
-                    data[tid][mname]["size"] += hsize
-
-                    data[tid][mname]["time"] = jsonData["time"]
+                        data[tid][mname]["time"] = jsonData["time"]
 
                 if cnt == 0:
                     return
@@ -186482,7 +186693,7 @@ class DbusMgr(object):
                 wrPipe = os.fdopen(wr, "w")
                 SysMgr.setPipeSize(wrPipe)
                 os.dup2(wr, 1)
-                os.close(wr)
+                wrPipe.close()
 
                 SysMgr.setPipeHandler()
 
@@ -186499,8 +186710,14 @@ class DbusMgr(object):
                 SysMgr.customCmd = []
 
                 if syncLock:
-                    for flag in (LOCK_EX, LOCK_UN):
-                        lockf(syncLock, flag)
+                    try:
+                        for flag in (LOCK_EX, LOCK_UN):
+                            lockf(syncLock, flag)
+                    finally:
+                        try:
+                            syncLock.close()
+                        except:
+                            pass
 
                 SysMgr.doTrace("syscall", tid=tid)
 
@@ -186524,12 +186741,17 @@ class DbusMgr(object):
             return
 
         if syncLock:
-            lockf(syncLock, LOCK_UN)
-
-        try:
-            os.remove(syncLock.name)
-        except:
-            pass
+            try:
+                lockf(syncLock, LOCK_UN)
+            finally:
+                try:
+                    syncLock.close()
+                except:
+                    pass
+            try:
+                os.remove(syncLock.name)
+            except:
+                pass
 
         for tobj in threadingList:
             tobj.start()
@@ -187172,6 +187394,18 @@ class DltAnalyzer(object):
             rawLen = len(raw)
             while True:
                 end = min(pos + DLT_USER_BUF_MAX_SIZE, rawLen)
+                if end < rawLen:
+                    # do not split a multi-byte UTF-8 sequence across chunks #
+                    _b = raw[end] if isinstance(raw[end], int) else ord(raw[end])
+                    while end > pos and (_b & 0xC0) == 0x80:
+                        end -= 1
+                        _b = (
+                            raw[end]
+                            if isinstance(raw[end], int)
+                            else ord(raw[end])
+                        )
+                    if end == pos:
+                        end = min(pos + DLT_USER_BUF_MAX_SIZE, rawLen)
                 ret = dltObj.dlt_log_string(
                     byref(SysMgr.dltCtx), loglevel, raw[pos:end]
                 )
@@ -189152,7 +189386,8 @@ class Debugger(object):
             return self.waitpid()
 
         stepBrk = self._getBrkInstForOrig(nextOrig)
-        if self.writeMem(nextPc, stepBrk, skipCheck=True) < 0:
+        _wret = self.writeMem(nextPc, stepBrk, skipCheck=True)
+        if _wret is None or _wret < 0:
             self.cont()
             self.stop()
             return self.waitpid()
@@ -198348,9 +198583,9 @@ typedef struct {
             if ret < 0:
                 return ret
 
-            # 39-bit Virtual Addressing for AARCH64 #
+            # Strip 8-bit TBI tag (preserves 39/48/52-bit user VA) #
             if self.isAARCH64:
-                ret &= 0x7FFFFFFFFF
+                ret &= 0x00FFFFFFFFFFFFFF
 
             return ret
         except SystemExit:
@@ -200455,42 +200690,40 @@ typedef struct {
         else:
             nrLock = -1
         self.lock(nrLock)
+        try:
+            ret = self.removeBp(addr)
+            if not ret:
+                return
 
-        ret = self.removeBp(addr)
-        if not ret:
+            reins = ret[2]
+            origSym = (
+                sym[: -len(Debugger.RETSTR)]
+                if sym.endswith(Debugger.RETSTR)
+                else sym
+            )
+            if not reins or (
+                isRetBp
+                and sym.endswith(Debugger.RETSTR)
+                and origSym not in self.entryTime
+            ):
+                return
+
+            if self.pc == origPC:
+                if self.arch == "arm":
+                    self.cont()
+                    self.stop()
+                    ret = self.waitpid()
+                elif self.arch == "riscv64":
+                    ret = self._riscvSingleStep(addr)
+                else:
+                    ret = self.ptrace(self.singlestepCmd)
+                    ret = self.waitpid()
+
+                self.checkStat(ret, reason="of injection failure")
+
+            self.injectBp(addr, sym, fname=fname, reins=reins)
+        finally:
             self.unlock(nrLock)
-            return
-
-        reins = ret[2]
-        origSym = (
-            sym[: -len(Debugger.RETSTR)]
-            if sym.endswith(Debugger.RETSTR)
-            else sym
-        )
-        if not reins or (
-            isRetBp
-            and sym.endswith(Debugger.RETSTR)
-            and origSym not in self.entryTime
-        ):
-            self.unlock(nrLock)
-            return
-
-        if self.pc == origPC:
-            if self.arch == "arm":
-                self.cont()
-                self.stop()
-                ret = self.waitpid()
-            elif self.arch == "riscv64":
-                ret = self._riscvSingleStep(addr)
-            else:
-                ret = self.ptrace(self.singlestepCmd)
-                ret = self.waitpid()
-
-            self.checkStat(ret, reason="of injection failure")
-
-        self.injectBp(addr, sym, fname=fname, reins=reins)
-
-        self.unlock(nrLock)
 
         if self.pyAddr and sym.startswith(SysMgr.pyCallFunc):
             self.handlePyTrap(sym, fname, addr)
@@ -201613,11 +201846,10 @@ typedef struct {
                 ) = struct.unpack(sigstr, PyThreadState)
 
                 if not cframe:
-                    break
-                framep = self.readMem(cframe, 8)
-                if not framep:
-                    break
-                framep = struct.unpack("Q", framep)[0]
+                    framep = 0
+                else:
+                    framep = self.readMem(cframe, 8)
+                    framep = struct.unpack("Q", framep)[0] if framep else 0
                 nextTstate311 = nextp
 
             elif sys.version_info >= (3, 11):
@@ -201680,11 +201912,10 @@ typedef struct {
                 ) = struct.unpack(sigstr, PyThreadState)
 
                 if not cframe:
-                    break
-                framep = self.readMem(cframe + 8, 8)
-                if not framep:
-                    break
-                framep = struct.unpack("Q", framep)[0]
+                    framep = 0
+                else:
+                    framep = self.readMem(cframe + 8, 8)
+                    framep = struct.unpack("Q", framep)[0] if framep else 0
 
                 # continue the walk from the next thread state #
                 nextTstate311 = nextp
@@ -203158,7 +203389,7 @@ typedef struct {
 
         nrSyscall = self.getNrSyscall()
 
-        if nrSyscall >= len(self.sysList):
+        if nrSyscall is None or nrSyscall >= len(self.sysList):
             return
         elif SysMgr.syscallList and nrSyscall not in SysMgr.syscallList:
             return
@@ -203218,7 +203449,7 @@ typedef struct {
 
         nrSyscall = self.getNrSyscall()
 
-        if nrSyscall >= len(self.sysList):
+        if nrSyscall is None or nrSyscall >= len(self.sysList):
             if not Debugger.dbusEnable:
                 SysMgr.printWarn("no support for syscall(%s)" % nrSyscall)
             return
@@ -206689,6 +206920,17 @@ typedef struct {
 
                 buf = self.readMem(offset, chunk)
                 if not buf:
+                    SysMgr.printWarn(
+                        "partial memory dump for %s(%s): stopped at %s (%s/%s bytes)"
+                        % (
+                            self.comm,
+                            self.pid,
+                            hex(offset).rstrip("L"),
+                            UtilMgr.convNum(total),
+                            UtilMgr.convNum(origSize),
+                        ),
+                        always=True,
+                    )
                     break
 
                 fd.write(buf)
@@ -220387,7 +220629,11 @@ Section header string table index: %d
                             _addEntryOldState(op, [])
                         elif op == DW_LNS["DW_LNS_const_add_pc"]:
                             adjop = 255 - opbase
-                            addrAddend = (adjop // linerange) * minInstLen
+                            addrAddend = (
+                                (adjop // linerange) * minInstLen
+                                if linerange
+                                else 0
+                            )
                             lineState["addr"] += addrAddend
                             _addEntryOldState(op, [addrAddend])
                         elif op == DW_LNS["DW_LNS_fixed_advance_pc"]:
