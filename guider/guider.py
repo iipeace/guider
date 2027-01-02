@@ -7546,8 +7546,13 @@ class UtilMgr(object):
                 subfd = fd.extractfile(member)
                 if not subfd:
                     return ""
-                with subfd:
+                try:
                     return subfd.read().decode("latin-1")
+                finally:
+                    try:
+                        subfd.close()
+                    except Exception:
+                        pass
 
         elif ctype == "zip":
 
@@ -21571,20 +21576,21 @@ class FunctionAnalyzer(object):
                 allocKernelSym = self.pageTable[pfnv]["ksym"]
                 allocKernelStackAddr = self.pageTable[pfnv]["ksubStackAddr"]
                 allocTime = self.pageTable[pfnv]["time"]
+                pType = self.pageTable[pfnv].get("type", pageType)
 
                 self.pageUsageCnt -= 1
                 self.userSymData[allocSym]["pageCnt"] -= 1
                 self.kerSymData[allocKernelSym]["pageCnt"] -= 1
 
-                if pageType == "USER":
+                if pType == "USER":
                     self.userSymData[allocSym]["userPageCnt"] -= 1
                     self.kerSymData[allocKernelSym]["userPageCnt"] -= 1
                     subStackPageInfoIdx = 0
-                elif pageType == "CACHE":
+                elif pType == "CACHE":
                     self.userSymData[allocSym]["cachePageCnt"] -= 1
                     self.kerSymData[allocKernelSym]["cachePageCnt"] -= 1
                     subStackPageInfoIdx = 1
-                elif pageType == "KERNEL":
+                elif pType == "KERNEL":
                     self.userSymData[allocSym]["kernelPageCnt"] -= 1
                     self.kerSymData[allocKernelSym]["kernelPageCnt"] -= 1
                     subStackPageInfoIdx = 2
@@ -22040,9 +22046,7 @@ class FunctionAnalyzer(object):
 
                     if tempSym == "":
                         if self.posData[addr]["origBin"] == "??":
-                            tempSym = "%x" % long(
-                                self.posData[addr]["pos"], 16
-                            )
+                            tempSym = "%x" % long(addr, 16)
                         else:
                             tempSym = "%x" % long(
                                 self.posData[addr]["offset"], 16
@@ -22696,15 +22700,15 @@ class FunctionAnalyzer(object):
             self.posData[upos]["heapSize"] += targetCnt
 
         elif targetEvent == "HEAP_REDUCE":
-            self.posData[kpos]["heapSize"] += targetCnt
-            self.posData[upos]["heapSize"] += targetCnt
+            self.posData[kpos]["heapSize"] -= targetCnt
+            self.posData[upos]["heapSize"] -= targetCnt
 
         elif targetEvent == "SYSCALL":
             nrSyscall = targetArg[0]
             self.syscallCnt += 1
 
             try:
-                self.syscallTable[nrSyscall] += 0
+                self.syscallTable[nrSyscall] += 1
             except:
                 self.syscallTable[nrSyscall] = 1
 
@@ -22931,7 +22935,7 @@ class FunctionAnalyzer(object):
         else:
             SysMgr.printWarn("wrong current mode %s" % self.nowCtx["curMode"])
 
-        if self.nowEvent == "CPU_TICK":
+        if targetEvent == "CPU_TICK":
             self.posData[pos]["totalCnt"] += 1
 
     def allocHeapSeg(self, tid, size):
@@ -24583,6 +24587,7 @@ class FunctionAnalyzer(object):
             # Make user call info #
             ilen = 32
             nowLen = ilen
+            userCall = " 0"
             try:
                 last = call[2][0]
                 stack = call[2][1]
@@ -24738,7 +24743,7 @@ class FunctionAnalyzer(object):
                     )
                 )
 
-            if self.periodicEventCnt == 0:
+            if self.customTotal == 0:
                 SysMgr.printPipe(UtilMgr.NONE_STR + "\n" + oneLine)
 
             SysMgr.printPipe("\n")
@@ -24868,6 +24873,7 @@ class FunctionAnalyzer(object):
             # Make user call info #
             ilen = 32
             nowLen = ilen
+            userCall = " 0"
             try:
                 last = call[2][0]
                 stack = call[2][1]
@@ -24901,6 +24907,7 @@ class FunctionAnalyzer(object):
             # Make kernel call info #
             ilen = 32
             nowLen = ilen
+            kernelCall = " 0"
             try:
                 last = call[3][0]
                 stack = call[3][1]
@@ -25937,6 +25944,7 @@ class FunctionAnalyzer(object):
             # Make user call info #
             ilen = 32
             nowLen = ilen
+            userCall = " 0"
             try:
                 userCall = " %s[%s]" % (
                     usersym,
@@ -25980,14 +25988,12 @@ class FunctionAnalyzer(object):
             # Make kernel call info #
             ilen = 32
             nowLen = ilen
+            kernelCall = " 0"
             try:
                 kernelCall = " %s" % (kernelsym)
                 nowLen += len(kernelCall)
 
-                if self.sort == "sym":
-                    targetStack = self.kerSymData[kernelsym]["symStack"]
-                elif self.sort == "pos":
-                    targetStack = self.kerSymData[kernelsym]["stack"]
+                targetStack = self.kerSymData[kernelsym]["stack"]
 
                 # Find kernel stack by addr #
                 stack = []
@@ -26113,7 +26119,7 @@ class FunctionAnalyzer(object):
                 )
             )
 
-        if self.periodicEventCnt == 0:
+        if self.lockTryEventCnt == 0:
             SysMgr.printPipe(UtilMgr.NONE_STR + "\n" + oneLine)
 
         SysMgr.printPipe("\n")
@@ -26195,7 +26201,7 @@ class FunctionAnalyzer(object):
 
             SysMgr.printPipe(oneLine)
 
-        if self.periodicEventCnt == 0:
+        if self.unlockEventCnt == 0:
             SysMgr.printPipe(UtilMgr.NONE_STR + "\n" + oneLine)
 
         SysMgr.printPipe("\n")
@@ -26237,6 +26243,7 @@ class FunctionAnalyzer(object):
             # Make user call info #
             ilen = 32
             nowLen = ilen
+            userCall = " 0"
             try:
                 last = userstack[0]
                 stack = userstack[1]
@@ -26406,7 +26413,9 @@ class FunctionAnalyzer(object):
                                     if r.strip()
                                 ]
                             )
-                            callList[fstack] = callList.get(fstack, 0) + blkKB
+                            callList[fstack] = callList.get(fstack, 0) + (
+                                blockSubCnt << 9
+                            )
 
                         if not subStack:
                             continue
@@ -66162,7 +66171,7 @@ Commands:
         taskfilter = init.get("TASKFILTER")
         if taskfilter and isinstance(taskfilter, str) and taskfilter.strip():
             if not SysMgr.getOption("g"):
-                SysMgr.parseAnalOption("g:" + taskfilter.strip())
+                SysMgr.parseAnalOption("-g " + taskfilter.strip())
                 _applied.append("TASKFILTER=%s" % taskfilter.strip())
 
         if _applied:
@@ -70521,6 +70530,38 @@ Commands:
                                             % _gname
                                         )
                                         continue
+                                    for _bkey in ("apply", "oneshot"):
+                                        _bval = _gcfg.get(_bkey)
+                                        if _bval is not None and _bval not in (
+                                            "true",
+                                            "false",
+                                        ):
+                                            errors.append(
+                                                "<threshold>.correlation.%s.%s: invalid value '%s' (expected 'true' or 'false')"
+                                                % (_gname, _bkey, _bval)
+                                            )
+                                    _winVal = _gcfg.get("window")
+                                    if _winVal is not None and (
+                                        isinstance(_winVal, bool)
+                                        or not isinstance(
+                                            _winVal, (int, long, float)
+                                        )
+                                        or _winVal <= 0
+                                    ):
+                                        errors.append(
+                                            "<threshold>.correlation.%s.window: must be a positive number, got %r"
+                                            % (_gname, _winVal)
+                                        )
+                                    _refVal = _gcfg.get("refresh")
+                                    if _refVal is not None and (
+                                        isinstance(_refVal, bool)
+                                        or not isinstance(_refVal, (int, long))
+                                        or _refVal < 0
+                                    ):
+                                        errors.append(
+                                            "<threshold>.correlation.%s.refresh: must be a non-negative integer, got %r"
+                                            % (_gname, _refVal)
+                                        )
                                     _mems = _gcfg.get("members")
                                     if not isinstance(_mems, list) or not _mems:
                                         errors.append(
@@ -70626,7 +70667,9 @@ Commands:
                                             continue
                                         try:
                                             _tsec = UtilMgr.convUnit2Time(
-                                                _tval, isFloat=True, verb=False
+                                                _tval,
+                                                isFloat=False,
+                                                verb=False,
                                             )
                                             if _tsec <= 0:
                                                 raise ValueError("non-positive")
@@ -70648,12 +70691,12 @@ Commands:
                                         if (
                                             isinstance(_nval, bool)
                                             or not isinstance(
-                                                _nval, (int, long, float)
+                                                _nval, (int, long)
                                             )
                                             or _nval <= 0
                                         ):
                                             errors.append(
-                                                "<threshold>.%s.%s[%d].%s: must be a positive number, got %r"
+                                                "<threshold>.%s.%s[%d].%s: must be a positive integer, got %r"
                                                 % (
                                                     tgt,
                                                     scope,
@@ -155626,6 +155669,7 @@ class BpfMgr(object):
             if (
                 hist_arg_n is not None
                 and SysMgr.outPath
+                and not SysMgr.jsonEnable
                 and "NOSUMMARY" not in SysMgr.environList
                 and any(total_arg_hists.values())
             ):
@@ -155645,6 +155689,7 @@ class BpfMgr(object):
                 show_kstack
                 and stack_summary
                 and SysMgr.outPath
+                and not SysMgr.jsonEnable
                 and "NOSUMMARY" not in SysMgr.environList
             ):
                 BpfMgr.printKstackReport(stack_summary, "Call Stack Summary")
@@ -160041,6 +160086,7 @@ class BpfMgr(object):
         finally:
             if (
                 SysMgr.outPath
+                and not SysMgr.jsonEnable
                 and "NOSUMMARY" not in SysMgr.environList
                 and summary_call
             ):
@@ -160871,6 +160917,7 @@ class BpfMgr(object):
         finally:
             if (
                 SysMgr.outPath
+                and not SysMgr.jsonEnable
                 and "NOSUMMARY" not in SysMgr.environList
                 and (summary_call or summary_lock)
             ):
@@ -161774,6 +161821,7 @@ class BpfMgr(object):
             BpfMgr._waitBpfAI(timeout=30)
             if (
                 SysMgr.outPath
+                and not SysMgr.jsonEnable
                 and "NOSUMMARY" not in SysMgr.environList
                 and summary_call
             ):
@@ -168297,6 +168345,7 @@ class BpfMgr(object):
         finally:
             if (
                 SysMgr.outPath
+                and not SysMgr.jsonEnable
                 and "NOSUMMARY" not in SysMgr.environList
                 and summary_call
             ):
@@ -168611,6 +168660,7 @@ class BpfMgr(object):
             BpfMgr._waitBpfAI(timeout=30)
             if (
                 SysMgr.outPath
+                and not SysMgr.jsonEnable
                 and "NOSUMMARY" not in SysMgr.environList
                 and summary_call
             ):
@@ -186938,26 +186988,29 @@ class DltAnalyzer(object):
 
             SysMgr.dltCtx = ctx
 
+        if not msg:
+            return 0
+
         if isinstance(msg, list):
             msgList = msg
         else:
             msgList = msg.strip().split("\n")
 
-        for msg in msgList:
+        for item in msgList:
+            raw = (
+                item.encode("utf-8", "replace")
+                if not isinstance(item, bytes)
+                else item
+            )
             pos = 0
-            while 1:
-                if len(msg[pos:]) >= DLT_USER_BUF_MAX_SIZE:
-                    end = DLT_USER_BUF_MAX_SIZE + pos
-                else:
-                    end = len(msg)
-
+            rawLen = len(raw)
+            while True:
+                end = min(pos + DLT_USER_BUF_MAX_SIZE, rawLen)
                 ret = dltObj.dlt_log_string(
-                    byref(SysMgr.dltCtx), loglevel, msg[pos:end].encode()
+                    byref(SysMgr.dltCtx), loglevel, raw[pos:end]
                 )
-
-                if end == len(msg):
+                if end >= rawLen:
                     break
-
                 pos = end
 
         """
@@ -208772,6 +208825,17 @@ class DexAnalyzer(object):
 
         hdr = self._parse_vdex_header(data)
         if hdr:
+            if SysMgr.jsonEnable:
+                self.attr.update(
+                    {
+                        "vdex_version": hdr["version"],
+                        "file_size": hdr["file_size"],
+                        "n_dex": hdr["n_dex"],
+                        "dex_size": hdr["dex_size"],
+                        "deps_size": hdr["deps_size"],
+                        "checksums": ["0x%08X" % c for c in hdr["checksums"]],
+                    }
+                )
             if self.debug:
                 self._print_vdex_header(hdr)
             if self.onlyHdr:
@@ -208802,6 +208866,12 @@ class DexAnalyzer(object):
     def _analyze_dex(self, data, label):
         hdr = self._parse_header(data)
         if not hdr:
+            return
+        if self.onlyHdr and not self.strFilter:
+            if SysMgr.jsonEnable:
+                self._collect_json(label, hdr, [], [], [])
+            else:
+                self._print_header(label, hdr)
             return
         strings = self._parse_strings(data, hdr)
         types = self._parse_types(data, hdr, strings)
@@ -209698,7 +209768,7 @@ class DexAnalyzer(object):
                     ],
                 }
             )
-        self.attr = {
+        dex_entry = {
             "path": label,
             "magic": hdr["magic"],
             "sha1": hdr["sha1"],
@@ -209710,12 +209780,23 @@ class DexAnalyzer(object):
             "field_count": hdr["fi_sz"],
             "method_count": hdr["mi_sz"],
             "class_count": hdr["cd_sz"],
-            "map": [
+        }
+        if not self.onlyHdr:
+            dex_entry["map"] = [
                 {"type": m["type"], "count": m["count"], "offset": m["offset"]}
                 for m in map_list
-            ],
-            "classes": class_list,
-        }
+            ]
+            dex_entry["classes"] = class_list
+
+        if not self.attr:
+            self.attr = dex_entry
+        elif "dex_files" in self.attr:
+            self.attr["dex_files"].append(dex_entry)
+        elif "vdex_version" in self.attr:
+            self.attr["dex_files"] = [dex_entry]
+        else:
+            prev = self.attr
+            self.attr = {"dex_files": [prev, dex_entry]}
 
 
 class ElfAnalyzer(object):
@@ -212583,9 +212664,10 @@ class ElfAnalyzer(object):
     @staticmethod
     def demangleSymbol(symbol, incArg=True):
         # pylint: disable=not-callable
+        cacheKey = (symbol, bool(incArg))
         try:
             # check cache before any string operations (fast path)
-            dsym = ElfAnalyzer.cachedDemangleTable.get(symbol)
+            dsym = ElfAnalyzer.cachedDemangleTable.get(cacheKey)
             if dsym is not None:
                 return dsym
 
@@ -212605,19 +212687,20 @@ class ElfAnalyzer(object):
 
         # handle Rust v0 mangling (_R prefix) #
         if symbol.startswith("_R"):
-            dsym = ElfAnalyzer.cachedDemangleTable.get(origSym)
-            if dsym:
+            dsym = ElfAnalyzer.cachedDemangleTable.get(cacheKey)
+            if dsym is not None:
                 return dsym
             dmSymbol = ElfAnalyzer.demangleRustV0Sym(symbol)
-            ElfAnalyzer._storeDemangleCache(origSym, dmSymbol)
+            ElfAnalyzer._storeDemangleCache(cacheKey, dmSymbol)
             return dmSymbol
 
         if not symbol.startswith("_Z"):
             return symbol
 
         # check cache table (after @@ normalization) #
-        dsym = ElfAnalyzer.cachedDemangleTable.get(symbol)
-        if dsym:
+        normKey = (symbol, bool(incArg))
+        dsym = ElfAnalyzer.cachedDemangleTable.get(normKey)
+        if dsym is not None:
             return dsym
 
         if not SysMgr.importPkgItems("ctypes", False):
@@ -212702,7 +212785,11 @@ class ElfAnalyzer(object):
                 mSymbol = c_char_p(UtilMgr.encodeStr(symbol))
 
                 ret = funcp(mSymbol, 0, 0, statusp)
+                if not ret:
+                    return status, ret, None
                 retc = cast(ret, c_char_p)
+                if retc.value is None:
+                    return status, ret, None
 
                 try:
                     dmSymbol = str(retc.value.decode())
@@ -212715,11 +212802,12 @@ class ElfAnalyzer(object):
 
             status, ret, dmSymbol = _demangle(symbol)
             origStat = status.value
-            if origStat != 0:
-                SysMgr.libcObj.free(ret)
+            if origStat != 0 or dmSymbol is None:
+                if ret:
+                    SysMgr.libcObj.free(ret)
 
                 status, ret, dmSymbol = _demangle(origSym)
-                if status.value != 0:
+                if status.value != 0 or dmSymbol is None:
                     errStr = "failed to demangle %s because of " % origSym
 
                     isRust = False
@@ -212730,11 +212818,12 @@ class ElfAnalyzer(object):
                         isOk = True
                         splitSym = origSym.rsplit(".", 1)
                         if len(splitSym) > 1:
-                            SysMgr.libcObj.free(ret)
+                            if ret:
+                                SysMgr.libcObj.free(ret)
 
-                            status, ret, dmSymbol = _demangle(splitSym[0])
-                            if status.value == 0:
-                                dmSymbol += "." + splitSym[1]
+                            status, ret, subDm = _demangle(splitSym[0])
+                            if status.value == 0 and subDm is not None:
+                                dmSymbol = subDm + "." + splitSym[1]
                             else:
                                 isOk = False
                         else:
@@ -212749,7 +212838,8 @@ class ElfAnalyzer(object):
                             errStr + "unknown status %d" % origStat
                         )
 
-            SysMgr.libcObj.free(ret)
+            if ret:
+                SysMgr.libcObj.free(ret)
 
             if not incArg:
                 try:
@@ -212763,7 +212853,7 @@ class ElfAnalyzer(object):
             dmSymbol = ElfAnalyzer.demangleJavaSym(dmSymbol)
 
             demangledSym = dmSymbol + version
-            ElfAnalyzer._storeDemangleCache(origSym, demangledSym)
+            ElfAnalyzer._storeDemangleCache(cacheKey, demangledSym)
             return demangledSym
         except SystemExit:
             sys.exit(0)
@@ -213364,13 +213454,19 @@ class ElfAnalyzer(object):
             return clist
 
     def getDebugSection(self, fd, sh_offset, sh_size, name):
+        if sh_size <= 0:
+            return b"", 0
         info = self.getCompressInfo(fd, sh_offset, name)
         if not info:
-            return fd.read(sh_size), sh_size
+            fd.seek(sh_offset)
+            data = fd.read(sh_size)
+            return data, len(data)
 
         zlib = SysMgr.getPkg("zlib", False)
         if not zlib:
-            return fd.read(sh_size), sh_size
+            fd.seek(sh_offset)
+            data = fd.read(sh_size)
+            return data, len(data)
 
         # parse compression info #
         if self.is32Bit:
@@ -213380,6 +213476,9 @@ class ElfAnalyzer(object):
         else:
             ctype, reserved, csize, caddralign = info
             headersize = 24
+
+        if sh_size <= headersize:
+            return b"", 0
 
         fd.seek(sh_offset + headersize)
         data = fd.read(sh_size - headersize)
@@ -215274,6 +215373,7 @@ class ElfAnalyzer(object):
         shType = dict(ElfAnalyzer.SH_TYPE)
         dtType = dict(ElfAnalyzer.DT_TYPE)
         relocType = ElfAnalyzer.RELOC_TYPE
+        regList = []
 
         if e_machine.startswith("ARM"):
             ptType.update({0x70000000: "ARCHEXT", 0x70000001: "EXIDX"})
@@ -215900,9 +216000,6 @@ Section header string table index: %d
                 e_shdbglink = i
             elif symbol == ".gnu_debugaltlink":
                 e_shdbgaltlink = i
-            elif symbol in (".BTF", ".BTF.ext"):
-                # eBPF BTF debug info sections #
-                e_shnotelist.setdefault(symbol, i)
             elif symbol.startswith(".note."):
                 e_shnotelist.setdefault(symbol, i)
             elif stype == "GNU_versym":
@@ -217711,6 +217808,8 @@ Section header string table index: %d
                     initLoc = 0
 
                     # version #
+                    if size < 5:
+                        break
                     ver = struct.unpack("B", fd.read(1))[0]
 
                     # data #
@@ -218162,7 +218261,7 @@ Section header string table index: %d
                 if printable:
                     output = "%05s %016x %016x %s" % (idx, initLoc, addr, sym)
 
-                    if symFilter and not isValidStr(symbol, symFilter):
+                    if symFilter and not isValidStr(sym, symFilter):
                         continue
 
                     printer(output)
@@ -218503,11 +218602,15 @@ Section header string table index: %d
                     printer("\tNone\n%s\n" % oneLine)
                 return
 
-            fd.seek(sh_offset)
+            end = offset + size
+            fd.seek(offset)
 
-            while 1:
+            while fd.tell() + 12 <= end:
                 # read meta-data #
-                namesz, descsz, ntype = struct.unpack("III", fd.read(12))
+                hdrBytes = fd.read(12)
+                if len(hdrBytes) < 12:
+                    break
+                namesz, descsz, ntype = struct.unpack("III", hdrBytes)
 
                 # get name #
                 if namesz > 0:
@@ -218515,6 +218618,8 @@ Section header string table index: %d
                     nameszRemain = namesz % 4
                     if nameszRemain > 0:
                         namesz = namesz + 4 - nameszRemain
+                    if fd.tell() + namesz > end:
+                        break
 
                     raw_name = fd.read(namesz).rstrip(b"\x00")
                     try:
@@ -218534,6 +218639,8 @@ Section header string table index: %d
                     descszRemain = descsz % 4
                     if descszRemain > 0:
                         descsz = descsz + 4 - descszRemain
+                    if fd.tell() + descsz > end:
+                        break
 
                     """ read the full aligned size to keep the file position in sync, but drop the alignment-padding
                     bytes from the value itself -- unlike name's NUL-rstrip above, slice by the original size since desc
@@ -218575,7 +218682,7 @@ Section header string table index: %d
                 if posRemain > 0:
                     fd.seek(pos + 4 - posRemain)
 
-                if sh_offset + size <= fd.tell():
+                if end <= fd.tell():
                     break
 
             if debug:
@@ -218789,8 +218896,9 @@ Section header string table index: %d
                 # TODO: read blob of osize #
             elif opcode == "DW_OP_bregx":
                 try:
-                    osize, nsize = UtilMgr.decodeULEB128(vals)
-                    osize, nsize = UtilMgr.decodeSLEB128(vals[osize:])
+                    reg, nsize = UtilMgr.decodeULEB128(vals)
+                    off, _ = UtilMgr.decodeSLEB128(vals[nsize:])
+                    opval = (reg, off)
                 except SystemExit:
                     sys.exit(0)
                 except:
@@ -218918,7 +219026,7 @@ Section header string table index: %d
                 pos += nsize
             # string #
             elif form == 0x08:
-                value, sz = self.getString(table[pos:], retlen=True)
+                value, sz = self.getString(table, start=pos, retlen=True)
                 pos += sz + 1
             # strp/strp_sup/sec_offset/line_strp/strp_alt/ref_alt #
             elif form in (0x0E, 0x1D, 0x17, 0x1F, 0x1F21, 0x1F20):
@@ -219841,28 +219949,28 @@ Section header string table index: %d
                 else:
                     # legacy directories #
                     while 1:
-                        offset = table[pos:].find(b"\x00")
-                        if offset < 0:
+                        endPos = table.find(b"\x00", pos)
+                        if endPos < 0:
                             break
 
-                        dirstr = table[pos : pos + offset]
-                        pos += offset + 1
+                        dirstr = table[pos:endPos]
+                        pos = endPos + 1
 
-                        if dirstr[:-1] == b"":
+                        if not dirstr:
                             break
 
                         ldirs.append(dirstr)
 
                     # legacy file names #
                     while 1:
-                        offset = table[pos:].find(b"\x00")
-                        if offset < 0:
+                        endPos = table.find(b"\x00", pos)
+                        if endPos < 0:
                             break
 
-                        fname = table[pos : pos + offset]
-                        pos += offset + 1
+                        fname = table[pos:endPos]
+                        pos = endPos + 1
 
-                        if fname[:-1] == b"":
+                        if not fname:
                             break
 
                         dindex, nsize = decULEB(table, pos)
@@ -219919,6 +220027,8 @@ Section header string table index: %d
 
                     # special #
                     if op >= opbase:
+                        if linerange == 0:
+                            continue
                         adjop = op - opbase
                         opadv = adjop // linerange
                         addrAddend = minInstLen * (
@@ -219956,10 +220066,12 @@ Section header string table index: %d
                             _addEntryOldState(exop, [operand], isExtended=True)
                         elif exop == DW_LNE["DW_LNE_define_file"]:
                             # TODO: verify this part #
-                            offset = table[pos:].find(b"\x00")
+                            endPos = table.find(b"\x00", pos)
+                            if endPos < 0:
+                                break
 
-                            fname = table[pos : pos + offset]
-                            pos += offset + 1
+                            fname = table[pos:endPos]
+                            pos = endPos + 1
 
                             dindex, nsize = decULEB(table, pos)
                             pos += nsize
@@ -228122,7 +228234,8 @@ class TaskAnalyzer(object):
             except (ValueError, TypeError):
                 SysMgr.printWarn(
                     "invalid DPI value '%s', using default"
-                    % SysMgr.environList["DPI"][0]
+                    % SysMgr.environList["DPI"][0],
+                    True,
                 )
         matplotlib.rcParams["figure.dpi"] = (
             dpi if dpi else SysMgr.matplotlibDpi
@@ -228146,7 +228259,8 @@ class TaskAnalyzer(object):
                 except (ValueError, TypeError):
                     SysMgr.printWarn(
                         "invalid RESOLUTION value '%s' (expected W*H), using default"
-                        % SysMgr.environList["RESOLUTION"][0]
+                        % SysMgr.environList["RESOLUTION"][0],
+                        True,
                     )
             elif SysMgr.matplotlibSize:
                 size = SysMgr.matplotlibSize
