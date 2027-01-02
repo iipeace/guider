@@ -26601,7 +26601,12 @@ class LeakAnalyzer(object):
         try:
             SysMgr.printInfo("start loading '%s'%s" % (f, fsize))
 
-            with open(f, "r") as fd:
+            _lf = (
+                open(f, "r", encoding="utf-8", errors="replace")
+                if sys.version_info >= (3, 0)
+                else open(f, "r")
+            )
+            with _lf as fd:
                 self.callData = self.parseLines(fd)
         except SystemExit:
             sys.exit(0)
@@ -26809,21 +26814,35 @@ class LeakAnalyzer(object):
             return
 
         for timeval, items in sorted(
-            self.callData.items(), key=lambda e: e[0], reverse=False
+            self.callData.items(),
+            key=lambda e: (
+                (e[0][0] or "", e[0][1] or "")
+                if isinstance(e[0], tuple)
+                else (e[0] or "", "")
+            ),
+            reverse=False,
         ):
             stack = " <- ".join(
                 [
                     "%s(%s)[%s]" % (item[1], item[0], item[2])
-                    for item in list(items["symstack"])
+                    for item in list(items.get("symstack", ()))
                 ]
             )
+            _tstr = (
+                (timeval[0] or "")
+                if isinstance(timeval, tuple)
+                else (timeval or "")
+            )
+            _dstr = items.get("data", "")
+            if _dstr.endswith("\n"):
+                _dstr = _dstr[:-1]
 
             SysMgr.printPipe(
                 "{0:>16} | {1:>16} | {2:>6} |{3:<50}| {4:<53}\n{5:1}".format(
-                    timeval,
+                    _tstr,
                     items["addr"] if "addr" in items else " ",
                     long(items["size"]),
-                    items["data"][:-1],
+                    _dstr,
                     stack,
                     oneLine,
                 )
@@ -26846,7 +26865,7 @@ class LeakAnalyzer(object):
                 symData["size"] += val["size"]
                 symData["lastPosSize"] += val["lastPosSize"]
                 if val["lastPosSize"] > 0:
-                    symData["lastPosCnt"] += val["count"]
+                    symData["lastPosCnt"] += val["lastPosCnt"]
             except SystemExit:
                 sys.exit(0)
             except:
@@ -26858,7 +26877,7 @@ class LeakAnalyzer(object):
                 symData["size"] = val["size"]
                 symData["lastPosSize"] = val["lastPosSize"]
                 if val["lastPosSize"] > 0:
-                    symData["lastPosCnt"] += val["count"]
+                    symData["lastPosCnt"] += val["lastPosCnt"]
                 symData["substack"] = {}
 
             # merge by backtrace #
@@ -26882,7 +26901,7 @@ class LeakAnalyzer(object):
                 fileData["size"] += val["size"]
                 fileData["lastPosSize"] += val["lastPosSize"]
                 if val["lastPosSize"] > 0:
-                    fileData["lastPosCnt"] += val["count"]
+                    fileData["lastPosCnt"] += val["lastPosCnt"]
             except SystemExit:
                 sys.exit(0)
             except:
@@ -26892,7 +26911,7 @@ class LeakAnalyzer(object):
                 fileData["size"] = val["size"]
                 fileData["lastPosSize"] = val["lastPosSize"]
                 if val["lastPosSize"] > 0:
-                    fileData["lastPosCnt"] = val["count"]
+                    fileData["lastPosCnt"] = val["lastPosCnt"]
 
             self.totalLeakSize += val["lastPosSize"]
 
@@ -27039,16 +27058,21 @@ class LeakAnalyzer(object):
             if LeakAnalyzer.markedIdlePages and "addr" in item:
                 # get start address for a chunk #
                 addr = long(item["addr"], 16)
-                addrStart = long(addr / pageSize) * pageSize
+                addrStart = (addr // pageSize) * pageSize
                 addrDiff = addr - addrStart
 
                 # get end address for a chunk #
-                sizeAligned = long((size + addrDiff + pageSize - 1) / pageSize)
+                sizeAligned = (size + addrDiff + pageSize - 1) // pageSize
                 addrEnd = addrStart + sizeAligned * pageSize
 
                 # ignore active part for a chunk #
                 try:
-                    for mem in LeakAnalyzer.idlePageList[self.pid]:
+                    idleMaps = (
+                        LeakAnalyzer.idlePageList.get(self.pid, ())
+                        if isinstance(LeakAnalyzer.idlePageList, dict)
+                        else ()
+                    )
+                    for mem in idleMaps:
                         mapStart, mapEnd, bitmap = mem
 
                         # check scope #
@@ -27056,14 +27080,15 @@ class LeakAnalyzer(object):
                             continue
 
                         # get start address for check #
+                        remPages = sizeAligned
                         start = addrStart - mapStart
                         if start < 0:
-                            sizeAligned += start // pageSize
+                            remPages += start // pageSize
                             start = 0
-                        idx = long((start) / pageSize)
+                        idx = start // pageSize
 
                         # subtract the size of used pages #
-                        for offset in range(sizeAligned):
+                        for offset in range(max(remPages, 0)):
                             targetIdx = idx + offset
                             if len(bitmap) <= targetIdx:
                                 break
@@ -27084,6 +27109,9 @@ class LeakAnalyzer(object):
 
                 item["size"] = size
 
+            if "stack" not in item or not item["stack"]:
+                continue
+
             # accumulate into shared position data #
             for pos in item["stack"]:
                 try:
@@ -27103,6 +27131,7 @@ class LeakAnalyzer(object):
                 continue
 
             self.posData[lastPos]["lastPosSize"] += size
+            self.posData[lastPos]["lastPosCnt"] += 1
 
             callinfo[(time, item.get("addr", ""))] = item
 
@@ -57471,91 +57500,103 @@ class RetraceMgr(object):
         pos = 0
         totalSize = UtilMgr.getFileSize(mapFile, False)
         lastMethodEntry = None
-        for rawLine in open(mapFile):
-            pos += len(rawLine)
-            UtilMgr.printProgress(pos, totalSize)
+        _mf = (
+            open(mapFile, "r", encoding="utf-8", errors="replace")
+            if sys.version_info >= (3, 0)
+            else open(mapFile, "r")
+        )
+        with _mf as _mapFd:
+            for rawLine in _mapFd:
+                pos += len(rawLine)
+                UtilMgr.printProgress(pos, totalSize)
 
-            rawLine = UtilMgr.convHTMLChar(rawLine, reverse=True)
+                rawLine = UtilMgr.convHTMLChar(rawLine, reverse=True)
 
-            line = rawLine.strip()
-            if not line:
-                continue
+                line = rawLine.strip()
+                if not line:
+                    continue
 
-            mClass = classHeaderRe.match(line)
-            if mClass:
-                currentOrigClass = mClass.group(1)
-                currentObfClass = mClass.group(2)
-                classesMap[currentObfClass] = currentOrigClass
-                methodsMap.setdefault(currentObfClass, {})
-                fieldsMap.setdefault(currentObfClass, {})
-                lastMethodEntry = None
-                continue
+                mClass = classHeaderRe.match(line)
+                if mClass:
+                    currentOrigClass = mClass.group(1)
+                    currentObfClass = mClass.group(2)
+                    classesMap[currentObfClass] = currentOrigClass
+                    methodsMap.setdefault(currentObfClass, {})
+                    fieldsMap.setdefault(currentObfClass, {})
+                    lastMethodEntry = None
+                    continue
 
-            mSource = commentSourceFileRe.match(line)
-            if mSource and currentOrigClass:
-                classSourceFiles[currentOrigClass] = mSource.group(1)
-                continue
+                mSource = commentSourceFileRe.match(line)
+                if mSource and currentOrigClass:
+                    classSourceFiles[currentOrigClass] = mSource.group(1)
+                    continue
 
-            if line.startswith("#") and r8SynthesizedRe.match(line):
-                if lastMethodEntry is not None:
-                    lastMethodEntry["synthesized"] = True
-                continue
+                if line.startswith("#") and r8SynthesizedRe.match(line):
+                    if lastMethodEntry is not None:
+                        lastMethodEntry["synthesized"] = True
+                    continue
 
-            if line.startswith("#") and r8MappingMetaRe.match(line):
-                try:
-                    import json as _json
+                if line.startswith("#") and r8MappingMetaRe.match(line):
+                    try:
+                        import json as _json
 
-                    meta = _json.loads(line.lstrip("# ").strip())
-                    r8MappingVersion = meta.get("version")
-                except:
-                    pass
-                continue
+                        meta = _json.loads(line.lstrip("# ").strip())
+                        r8MappingVersion = meta.get("version")
+                    except:
+                        pass
+                    continue
 
-            if line.startswith("#"):
-                continue
+                if line.startswith("#"):
+                    continue
 
-            if currentObfClass is None:
-                continue
+                if currentObfClass is None:
+                    continue
 
-            mField = fieldRe.match(line)
-            if mField:
-                fieldsMap[currentObfClass][mField.group(3)] = {
-                    "origField": mField.group(2),
-                    "type": mField.group(1),
-                }
-                lastMethodEntry = None
-                continue
+                mField = fieldRe.match(line)
+                if mField:
+                    fieldsMap[currentObfClass][mField.group(3)] = {
+                        "origField": mField.group(2),
+                        "type": mField.group(1),
+                    }
+                    lastMethodEntry = None
+                    continue
 
-            mMethod = methodRe.match(line)
-            if mMethod:
-                obfStart = int(mMethod.group(1))
-                obfEnd = int(mMethod.group(2))
-                sigInfo = parseSignature(mMethod.group(3), currentOrigClass)
-                origStart = int(mMethod.group(4)) if mMethod.group(4) else None
-                origEnd = (
-                    int(mMethod.group(5)) if mMethod.group(5) else origStart
-                )
-                obfMethod = mMethod.group(6)
+                mMethod = methodRe.match(line)
+                if mMethod:
+                    obfStart = int(mMethod.group(1))
+                    obfEnd = int(mMethod.group(2))
+                    sigInfo = parseSignature(
+                        mMethod.group(3), currentOrigClass
+                    )
+                    origStart = (
+                        int(mMethod.group(4)) if mMethod.group(4) else None
+                    )
+                    origEnd = (
+                        int(mMethod.group(5))
+                        if mMethod.group(5)
+                        else origStart
+                    )
+                    obfMethod = mMethod.group(6)
 
-                entry = {
-                    "ownerObfClass": currentObfClass,
-                    "ownerOrigClass": currentOrigClass,
-                    "origOwnerClass": sigInfo["ownerClass"],
-                    "retType": sigInfo["retType"],
-                    "origMethod": sigInfo["methodName"],
-                    "origParams": sigInfo["params"],
-                    "obfMethod": obfMethod,
-                    "obfLineStart": obfStart,
-                    "obfLineEnd": obfEnd,
-                    "origLineStart": origStart,
-                    "origLineEnd": origEnd,
-                    "synthesized": False,
-                }
-                methodsMap[currentObfClass].setdefault(obfMethod, []).append(
-                    entry
-                )
-                lastMethodEntry = entry
-                continue
+                    entry = {
+                        "ownerObfClass": currentObfClass,
+                        "ownerOrigClass": currentOrigClass,
+                        "origOwnerClass": sigInfo["ownerClass"],
+                        "retType": sigInfo["retType"],
+                        "origMethod": sigInfo["methodName"],
+                        "origParams": sigInfo["params"],
+                        "obfMethod": obfMethod,
+                        "obfLineStart": obfStart,
+                        "obfLineEnd": obfEnd,
+                        "origLineStart": origStart,
+                        "origLineEnd": origEnd,
+                        "synthesized": False,
+                    }
+                    methodsMap[currentObfClass].setdefault(
+                        obfMethod, []
+                    ).append(entry)
+                    lastMethodEntry = entry
+                    continue
 
         obfSimpleToFull = {}
         for full in classesMap.keys():
@@ -57571,15 +57612,19 @@ class RetraceMgr(object):
             "r8MappingVersion": r8MappingVersion,
         }
 
+    _BRACKET_RE = re.compile(
+        r"\[(?P<class>[A-Za-z0-9_.$]+)::(?P<method>[<>\w$]+)::(?P<line>\d+)\]"
+    )
+    _STACK_SEG_RE = re.compile(
+        r"(?P<class>[A-Za-z0-9_.$]+)\.(?P<method>[<>\w$]+)\((?P<fileinfo>[^)]*)\)"
+    )
+
     @staticmethod
     def parseBracketMarkers(line):
         """
         Find ALL bracket markers like '[ObfClass::ObfMethod::ObfLine]' in the line.
         Returns a list of dicts with parsed data and (start, end) span.
         """
-        pat = re.compile(
-            r"\[(?P<class>[A-Za-z0-9_.$]+)::(?P<method>[<>\w$]+)::(?P<line>\d+)\]"
-        )
         return [
             {
                 "className": m.group("class"),
@@ -57587,7 +57632,7 @@ class RetraceMgr(object):
                 "lineNumber": int(m.group("line")),
                 "span": m.span(),
             }
-            for m in pat.finditer(line)
+            for m in RetraceMgr._BRACKET_RE.finditer(line)
         ]
 
     @staticmethod
@@ -57636,15 +57681,16 @@ class RetraceMgr(object):
         This restores the inline call chain for R8-inlined methods.
         Returns list of (entry, obfClass) pairs, or empty list if none match.
         """
+        if obfLineNumber is None:
+            return []
+
         methodsMap = mappings.get("methodsMap", {})
         matches = []
 
         for c in candidates:
             entries = methodsMap.get(c, {}).get(methodName, [])
             for e in entries:
-                if obfLineNumber is None:
-                    matches.append((e, c))
-                elif e["obfLineStart"] <= obfLineNumber <= e["obfLineEnd"]:
+                if e["obfLineStart"] <= obfLineNumber <= e["obfLineEnd"]:
                     matches.append((e, c))
 
         # sort innermost first: smallest orig line range = most inlined #
@@ -57817,10 +57863,7 @@ class RetraceMgr(object):
         parsed info with span (start, end) of the matched substring.
         Returns None if not found.
         """
-        subPattern = re.compile(
-            r"(?P<class>[A-Za-z0-9_.$]+)\.(?P<method>[<>\w$]+)\((?P<fileinfo>[^)]*)\)"
-        )
-        m = subPattern.search(line)
+        m = RetraceMgr._STACK_SEG_RE.search(line)
         if not m:
             return None
 
@@ -57890,10 +57933,34 @@ class RetraceMgr(object):
                 candidates, methodName, obfLineNumber, mappings
             )
 
+            def _resolveTargetLine(entry):
+                oStart = entry.get("origLineStart")
+                if oStart is None:
+                    return obfLineNumber
+                oEnd = entry.get("origLineEnd")
+                obfStart = entry.get("obfLineStart")
+                if (
+                    obfLineNumber is not None
+                    and obfStart is not None
+                    and oEnd is not None
+                    and oEnd > oStart
+                ):
+                    return oStart + (obfLineNumber - obfStart)
+                return oStart
+
             if len(chain) > 1:
                 # expand inline chain: emit one line per inlined frame #
-                prefix = line[:s]
-                suffix = line[e:]
+                lineEnd = ""
+                if line.endswith("\r\n"):
+                    lineEnd = "\r\n"
+                    body = line[:-2]
+                elif line.endswith("\n"):
+                    lineEnd = "\n"
+                    body = line[:-1]
+                else:
+                    body = line
+                prefix = body[:s]
+                suffix = body[e:]
                 frameLines = []
                 for entry, obfClass in chain:
                     origClass = classesMap.get(obfClass)
@@ -57904,11 +57971,7 @@ class RetraceMgr(object):
                     targetFile = RetraceMgr.inferSourceFile(
                         targetClass, classSourceFiles
                     )
-                    targetLine = (
-                        entry.get("origLineStart")
-                        if entry.get("origLineStart") is not None
-                        else obfLineNumber
-                    )
+                    targetLine = _resolveTargetLine(entry)
                     synth = (
                         " [synthesized]" if entry.get("synthesized") else ""
                     )
@@ -57920,7 +57983,7 @@ class RetraceMgr(object):
                         synth,
                     )
                     frameLines.append(prefix + frameStr + suffix)
-                return "\n".join(frameLines)
+                return "\n".join(frameLines) + lineEnd
             elif len(chain) == 1:
                 entry, obfClass = chain[0]
                 origClass = classesMap.get(obfClass)
@@ -57931,11 +57994,7 @@ class RetraceMgr(object):
                 targetFile = RetraceMgr.inferSourceFile(
                     targetClass, classSourceFiles
                 )
-                targetLine = (
-                    entry.get("origLineStart")
-                    if entry.get("origLineStart") is not None
-                    else obfLineNumber
-                )
+                targetLine = _resolveTargetLine(entry)
                 synth = " [synthesized]" if entry.get("synthesized") else ""
                 replacement = "%s.%s(%s:%s)%s" % (
                     targetClass,
@@ -70314,9 +70373,9 @@ Commands:
 
     @staticmethod
     def loadConfig(fname, local=False, verb=True):
+        fd = None
         try:
             targetList = []
-            fd = None
             skip = False
 
             if local:
@@ -107007,6 +107066,8 @@ Key Value List:
                 path = " ".join(SysMgr.getExeCmd(SysMgr.pid))
                 value = "%s %s" % (path, cmd)
 
+            procObj = None
+            nullFd = None
             try:
                 myEnv = deepcopy(os.environ)
                 myEnv["REMOTERUN"] = "True"
@@ -107014,8 +107075,6 @@ Key Value List:
                 SysMgr.setSignal(signal.SIGCHLD, signal.SIG_DFL)
 
                 printFlag = SysMgr.getPrintFlag()
-                procObj = None
-                nullFd = None
                 if printFlag:
                     procOut = subprocess.PIPE
                     procErr = subprocess.STDOUT
@@ -137171,6 +137230,8 @@ class PcapMgr(object):
     _binascii = None
     _binasciiInit = False
     _tcpFlagTbl = None
+    _ip4Cache = {}
+    _ip6Cache = {}
 
     @staticmethod
     def _getSock():
@@ -137497,13 +137558,23 @@ class PcapMgr(object):
     @staticmethod
     def _ip6Str(buf, off):
         raw = bytes(buf[off : off + 16])
+        cache = PcapMgr._ip6Cache
+        cached = cache.get(raw)
+        if cached is not None:
+            return cached
         sock = PcapMgr._getSock()
+        res = None
         if sock and hasattr(sock, "inet_ntop"):
             try:
-                return sock.inet_ntop(sock.AF_INET6, raw)
+                res = sock.inet_ntop(sock.AF_INET6, raw)
             except Exception:
                 pass
-        return PcapMgr._ip6Fmt(struct.unpack(">8H", raw))
+        if res is None:
+            res = PcapMgr._ip6Fmt(struct.unpack(">8H", raw))
+        if len(cache) >= 4096:
+            cache.clear()
+        cache[raw] = res
+        return res
 
     @staticmethod
     def _parseLink(linktype, buf, size):
@@ -137630,14 +137701,37 @@ class PcapMgr(object):
             total = (buf[off + 2] << 8) | buf[off + 3]
             fragField = (buf[off + 6] << 8) | buf[off + 7]
             proto = buf[off + 9]
-            src = "%d.%d.%d.%d" % tuple(buf[off + 12 : off + 16])
-            dst = "%d.%d.%d.%d" % tuple(buf[off + 16 : off + 20])
+            _ip4c = PcapMgr._ip4Cache
+            _sraw = bytes(buf[off + 12 : off + 16])
+            src = _ip4c.get(_sraw)
+            if src is None:
+                if len(_ip4c) >= 4096:
+                    _ip4c.clear()
+                src = "%d.%d.%d.%d" % (
+                    buf[off + 12],
+                    buf[off + 13],
+                    buf[off + 14],
+                    buf[off + 15],
+                )
+                _ip4c[_sraw] = src
+            _draw = bytes(buf[off + 16 : off + 20])
+            dst = _ip4c.get(_draw)
+            if dst is None:
+                if len(_ip4c) >= 4096:
+                    _ip4c.clear()
+                dst = "%d.%d.%d.%d" % (
+                    buf[off + 16],
+                    buf[off + 17],
+                    buf[off + 18],
+                    buf[off + 19],
+                )
+                _ip4c[_draw] = dst
             if ihl <= total <= size - off:
                 end = off + total
             else:
                 end = size  # truncated capture or zero length (TSO)
             l4 = off + ihl
-            if l4 > size:
+            if l4 > end:
                 trunc = True
             if fragField & 0x2000 or fragField & 0x1FFF:
                 isFrag = True
@@ -137659,7 +137753,7 @@ class PcapMgr(object):
             while proto in PcapMgr.EXT_HDRS_V6 and hops < PcapMgr.MAX_EXT_HDRS:
                 hops += 1
                 if proto == 44:
-                    if l4 + 8 > size:
+                    if l4 + 8 > end:
                         trunc = True
                         break
                     isFrag = True
@@ -137667,8 +137761,10 @@ class PcapMgr(object):
                         nonFirst = True
                     proto = buf[l4]
                     l4 += 8
+                    if nonFirst:
+                        break
                 else:
-                    if l4 + 2 > size:
+                    if l4 + 2 > end:
                         trunc = True
                         break
                     if proto == 51:
@@ -137677,7 +137773,7 @@ class PcapMgr(object):
                         hlen = (buf[l4 + 1] + 1) * 8
                     proto = buf[l4]
                     l4 += hlen
-                    if l4 > size:
+                    if l4 > end:
                         trunc = True
                         break
         else:
@@ -137685,7 +137781,7 @@ class PcapMgr(object):
 
         sport = dport = 0
         payOff = payEnd = -1
-        avail = size - l4
+        avail = end - l4 if end > l4 else 0
 
         if isFrag:
             flags.append("frag")
@@ -139708,7 +139804,10 @@ class PcapLive(object):
                 selMod = SysMgr.getPkg("select")
                 self.poller = selMod.poll()
                 self.poller.register(self.sock.fileno(), selMod.POLLIN)
-            return bool(self.poller.poll(int(timeout * 1000)))
+            ms = int(timeout * 1000)
+            if timeout > 0 and ms == 0:
+                ms = 1
+            return bool(self.poller.poll(ms))
         except Exception:
             # EINTR of a signal on old pythons #
             return False
@@ -185308,12 +185407,13 @@ class DbusMgr(object):
             if not isinstance(msgList, dict):
                 return
 
+            gdmsg = 0
+            libgObj = None
             try:
                 tid, params, bus, service = data
 
                 mlist = {}
                 cnt = 0
-                gdmsg = 0
 
                 gioObj = SysMgr.libgioObj
                 libgObj = SysMgr.libgObj
@@ -186554,6 +186654,17 @@ class DltAnalyzer(object):
         if not quitLoop:
             SysMgr.addPrint("%s\n" % oneLine, force=force)
 
+        if SysMgr.jsonEnable:
+            SysMgr.jsonData["dlt"] = {
+                "uptime": SysMgr.uptime,
+                "interval": SysMgr.uptimeDiff,
+                "dltTime": SysMgr.dltTime,
+                "total": DltAnalyzer.dltData["cnt"],
+                "ecus": {
+                    k: v for k, v in DltAnalyzer.dltData.items() if k != "cnt"
+                },
+            }
+
         SysMgr.printTopStats()
 
         DltAnalyzer.totalTime += SysMgr.uptimeDiff
@@ -186710,12 +186821,18 @@ class DltAnalyzer(object):
             mtime = "%.6f" % uptime
 
             try:
-                level = DltAnalyzer.getMsgLogLevel(msg)
-                level = DltAnalyzer.msgColorList[level]
+                rawLevel = DltAnalyzer.getMsgLogLevel(msg)
+                level = DltAnalyzer.msgColorList[rawLevel]
+                plainLevel = (
+                    DltAnalyzer.LOGINFO[rawLevel]
+                    if 0 <= rawLevel < len(DltAnalyzer.LOGINFO)
+                    else ""
+                )
             except SystemExit:
                 sys.exit(0)
             except:
                 level = ""
+                plainLevel = ""
 
             ntime = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timeSec))
 
@@ -186725,17 +186842,13 @@ class DltAnalyzer(object):
                 output = {
                     "localdate": ldate,
                     "localtime": ltime,
-                    "seconds": UtilMgr.convStr2Time(
-                        "%s.%s" % (ntime, timeUs),
-                        timefmt="%Y-%m-%d %H:%M:%S.%f",
-                        isSec=True,
-                    ),
+                    "seconds": float(timeSec) + (float(timeUs) / 1000000.0),
                     "mtime": mtime,
                     "ntime": ntime,
                     "ecuId": ecuId,
                     "apId": apId,
                     "ctxId": ctxId,
-                    "level": level,
+                    "level": plainLevel,
                     "message": string,
                     "source": fname if fname else "daemon",
                 }
@@ -186861,13 +186974,16 @@ class DltAnalyzer(object):
             with open(path, "rb") as fobj:
                 lastPos = filePos
                 fobj.seek(lastPos)
-                buf = fobj.read(1024)
-                while buf:
+                tail = b""
+                chunk = fobj.read(1024)
+                while chunk:
+                    buf = tail + chunk
                     found = buf.find(b"DLT\x01")
                     if found != -1:
-                        return lastPos + found
-                    lastPos = fobj.tell()
-                    buf = fobj.read(1024)
+                        return lastPos - len(tail) + found
+                    lastPos += len(chunk)
+                    tail = buf[-3:] if len(buf) >= 3 else buf
+                    chunk = fobj.read(1024)
             return None
 
         def _setFilter(
@@ -186911,7 +187027,7 @@ class DltAnalyzer(object):
 
         class in_addr(Structure):
             _fields_ = [
-                ("s_addr", c_ulong),
+                ("s_addr", c_uint32),
             ]
 
         class sockaddr_in(Structure):
@@ -187853,6 +187969,7 @@ class DltAnalyzer(object):
                         break
 
             if findMode:
+                cpu = 0
                 try:
                     cpu, _, _ = SysMgr.getTotalUsage(SysMgr.pid)
                     cpustr = " and used CPU %s%% totally" % UtilMgr.convNum(
@@ -188162,8 +188279,13 @@ class DltAnalyzer(object):
                         if not read1stMsg:
                             read1stMsg = True
                             continue
-                        elif level and DltAnalyzer.getMsgLogLevel(msg) > level:
-                            continue
+                        elif level:
+                            _mlvl = DltAnalyzer.getMsgLogLevel(msg)
+                            if fixLevel:
+                                if _mlvl != level:
+                                    continue
+                            elif _mlvl > level:
+                                continue
 
                         if verb:
                             dltObj.dlt_message_print_ascii(
@@ -188206,6 +188328,11 @@ class DltAnalyzer(object):
                     continue
         finally:
             dltObj.dlt_message_free(byref(msg), verb)
+            try:
+                if "connSock" in locals() and connSock is not None:
+                    connSock.close()
+            except Exception:
+                pass
 
 
 class Debugger(object):
@@ -206456,14 +206583,16 @@ class EventAnalyzer(object):
             else:
                 interval = float(time) - float(entry[6])
                 entry[1] += 1
-                if entry[3] < 0 or interval < entry[3]:
-                    entry[3] = interval
-                if entry[4] < 0 or interval > entry[4]:
-                    entry[4] = interval
-                nrIntervals = entry[1] - 1
-                if entry[2] < 0:
+                if entry[1] == 2:
                     entry[2] = interval
+                    entry[3] = interval
+                    entry[4] = interval
                 else:
+                    if interval < entry[3]:
+                        entry[3] = interval
+                    if interval > entry[4]:
+                        entry[4] = interval
+                    nrIntervals = entry[1] - 1
                     entry[2] += (interval - entry[2]) / nrIntervals
                 entry[6] = time
                 eventData[name]["list"].append([ID, time, entry[1]])
@@ -206475,6 +206604,39 @@ class EventAnalyzer(object):
         eventData = EventAnalyzer.eventData
 
         if eventData:
+            if SysMgr.jsonEnable:
+                startTime = float(SysMgr.startTime)
+                eventsOut = {}
+                for key, value in eventData.items():
+                    if not value.get("summary"):
+                        continue
+                    eventsOut[key] = {
+                        "total": len(value["list"]),
+                        "subEvents": [
+                            {
+                                "id": n[0] or "MAIN",
+                                "count": n[1],
+                                "avg": round(n[2], 6) if n[1] >= 2 else -1,
+                                "min": round(n[3], 6) if n[1] >= 2 else -1,
+                                "max": round(n[4], 6) if n[1] >= 2 else -1,
+                                "first": round(float(n[5]) - startTime, 6),
+                                "last": round(float(n[6]) - startTime, 6),
+                            }
+                            for n in value["summary"]
+                        ],
+                    }
+                SysMgr.printPipe(
+                    UtilMgr.convDict2Str(
+                        {
+                            "type": "event_info",
+                            "total": len(eventsOut),
+                            "events": eventsOut,
+                        },
+                        gpretty=True,
+                    )
+                )
+                return
+
             SysMgr.printPipe(
                 "\n[%s] [Total: %d]\n%s"
                 % ("Event Info", len(eventData), twoLine)
@@ -206492,8 +206654,11 @@ class EventAnalyzer(object):
         eventData = EventAnalyzer.eventData
         startTime = float(SysMgr.startTime)
 
+        validEvents = [
+            (k, v) for k, v in eventData.items() if v.get("summary")
+        ]
         for key, value in sorted(
-            eventData.items(), key=lambda x: float(x[1]["summary"][0][5])
+            validEvents, key=lambda x: float(x[1]["summary"][0][5])
         ):
             string = ""
             head = "%10s: [total: %s] [subEvent: %s] " % (
@@ -206515,20 +206680,19 @@ class EventAnalyzer(object):
                 else:
                     msg = " " * len(head)
 
-                if not n[0]:
-                    n[0] = "MAIN"
+                evId = n[0] if n[0] else "MAIN"
 
                 try:
                     string = (
-                        "%s[%8s > cnt: %3d, avr: %3d, min: %3d,"
-                        "max: %3d, first: %7.3f, last: %7.3f]"
+                        "%s[%8s > cnt: %3d, avr: %6.3f, min: %6.3f, "
+                        "max: %6.3f, first: %7.3f, last: %7.3f]"
                     ) % (
                         msg,
-                        n[0],
+                        evId,
                         n[1],
-                        n[2],
-                        n[3],
-                        n[4],
+                        float(n[2]),
+                        float(n[3]),
+                        float(n[4]),
                         float(n[5]) - startTime,
                         float(n[6]) - startTime,
                     )
@@ -206616,34 +206780,38 @@ class MemoryFile(object):
 
         targetPos = self.mem.find(b"\n", self.pos, self.size)
         if targetPos == -1:
-            data = self.mem[self.pos : self.size].decode()
+            data = self.mem[self.pos : self.size].decode("utf-8", "replace")
             self.pos = self.size
         else:
-            data = self.mem[self.pos : targetPos].decode()
+            data = self.mem[self.pos : targetPos].decode("utf-8", "replace")
             self.pos = targetPos + 1
 
         return data
 
     def readlines(self, hint=-1):
         data = self.read()
-        data = data.decode().split("\n")
+        data = data.decode("utf-8", "replace").split("\n")
         if hint > 0:
             return data[:hint]
         else:
             return data
 
     def read(self, size=0, upscale=True):
+        if upscale and self.pos >= self.size:
+            return b""
+
         # update size: 0 or negative means "read all remaining",
         # matching the built-in file object's read() convention #
         if not size or size < 0:
-            size = self.size - self.pos
+            size = max(self.size - self.pos, 0)
 
         des = self.pos + size
 
         # clamp to remaining bytes #
         if upscale:
-            if self.pos + size > self.size:
-                size = self.size - self.pos
+            if des > self.size:
+                size = max(self.size - self.pos, 0)
+                des = self.pos + size
         # WARN: upscaling buffer causes segmentation fault #
         else:
             if des > self.size:
@@ -206656,7 +206824,12 @@ class MemoryFile(object):
         return bytes(segment)
 
     def write(self, buf):
-        self.mem = self.mem[: self.pos] + buf + self.mem[self.pos + len(buf) :]
+        if self.pos == len(self.mem):
+            self.mem.extend(buf)
+        else:
+            if self.pos > len(self.mem):
+                self.mem.extend(b"\x00" * (self.pos - len(self.mem)))
+            self.mem[self.pos : self.pos + len(buf)] = buf
         self.pos += len(buf)
         self.size = len(self.mem)
 
@@ -206674,7 +206847,7 @@ class MemoryFile(object):
             SysMgr.printErr("wrong which value '%s' for seek()" % which)
             sys.exit(-1)
 
-        self.pos = pos
+        self.pos = pos if pos >= 0 else 0
 
     def __iter__(self):
         return self
@@ -207464,16 +207637,17 @@ class ApkAnalyzer(object):
                             soff = _struct.unpack_from(
                                 "<I", dex_data, si_off + str_idx * 4
                             )[0]
-                            # read ULEB128 length then string bytes
+                            # read ULEB128 length then NUL-terminated MUTF-8 string
                             p = soff
-                            b0 = dex_data[p]
-                            p += 1
-                            if b0 & 0x80:
-                                p += 1  # two-byte uleb
-                            s = b""
-                            while p < len(dex_data) and dex_data[p] != 0:
-                                s += bytes([dex_data[p]])
+                            _ub = 0
+                            while p < len(dex_data) and _ub < 5:
+                                _b = dex_data[p]
                                 p += 1
+                                _ub += 1
+                                if not (_b & 0x80):
+                                    break
+                            _end = dex_data.find(b"\x00", p)
+                            s = dex_data[p:_end] if _end != -1 else dex_data[p:]
                             cn = s.decode("utf-8", errors="replace")
                             last = cn.strip("L;").split("/")[-1]
                             # strip inner class suffix ($A etc.)
@@ -207494,11 +207668,12 @@ class ApkAnalyzer(object):
             except Exception:
                 pass
 
-        # Library detection: scan type_ids from first DEX
+        # Library detection: scan type_ids from first DEX (reuse dex_data if already read)
         detected_libs = set()
         if dex_names:
             try:
-                dex_data = zfd.read(dex_names[0])
+                if "dex_data" not in locals() or not dex_data:
+                    dex_data = zfd.read(dex_names[0])
                 if len(dex_data) >= 112 and dex_data[:4] in (
                     b"dex\n",
                     b"cdex",
@@ -207517,14 +207692,15 @@ class ApkAnalyzer(object):
                                 "<I", dex_data, si_off + str_idx * 4
                             )[0]
                             p = soff
-                            b0 = dex_data[p]
-                            p += 1
-                            if b0 & 0x80:
+                            _ub = 0
+                            while p < len(dex_data) and _ub < 5:
+                                _b = dex_data[p]
                                 p += 1
-                            s = b""
-                            while p < len(dex_data) and dex_data[p] != 0:
-                                s += bytes([dex_data[p]])
-                                p += 1
+                                _ub += 1
+                                if not (_b & 0x80):
+                                    break
+                            _end = dex_data.find(b"\x00", p)
+                            s = dex_data[p:_end] if _end != -1 else dex_data[p:]
                             desc = s.decode("utf-8", errors="replace")
                             for (
                                 prefix,
@@ -207645,13 +207821,19 @@ class ApkAnalyzer(object):
 
         block_size = _struct.unpack_from("<Q", raw, cd_offset - 24)[0]
         block_start = cd_offset - block_size - 8
+        if (
+            block_size < 24
+            or block_start < 0
+            or _struct.unpack_from("<Q", raw, block_start)[0] != block_size
+        ):
+            return False, False
 
         has_v2 = False
         has_v3 = False
         p = block_start + 8
         while p + 12 <= cd_offset - 24:
             pair_sz = _struct.unpack_from("<Q", raw, p)[0]
-            if pair_sz < 4:
+            if pair_sz < 4 or p + 8 + pair_sz > cd_offset - 24:
                 break
             key = _struct.unpack_from("<I", raw, p + 8)[0]
             if key == 0x7109871A:
@@ -207881,13 +208063,17 @@ class ApkAnalyzer(object):
                 import struct as _struct
 
                 arsc = zfd.read("resources.arsc")
-                # TABLE chunk (0x0002): hdr_sz(2 at +2)+chunksize(4 at +4)
-                # String pool is usually chunk at offset 8
-                if len(arsc) >= 28 + 8:
-                    sp_type = _struct.unpack_from("<H", arsc, 8)[0]
-                    if sp_type == 0x0001:
-                        str_cnt = _struct.unpack_from("<I", arsc, 8 + 8)[0]
-                        res["stringCount"] = str_cnt
+                # ResTable_header (type 0x0002) is 12 bytes (ResChunk_header 8B + packageCount 4B);
+                # global ResStringPool_header (type 0x0001) follows at hdr_sz with stringCount at +8.
+                if len(arsc) >= 24:
+                    hdr_sz = _struct.unpack_from("<H", arsc, 2)[0]
+                    if hdr_sz >= 12 and len(arsc) >= hdr_sz + 12:
+                        sp_type = _struct.unpack_from("<H", arsc, hdr_sz)[0]
+                        if sp_type == 0x0001:
+                            str_cnt = _struct.unpack_from(
+                                "<I", arsc, hdr_sz + 8
+                            )[0]
+                            res["stringCount"] = str_cnt
             except Exception:
                 pass
 
@@ -208664,7 +208850,7 @@ class DexAnalyzer(object):
     @staticmethod
     def _uleb128(data, pos):
         val, shift = 0, 0
-        while True:
+        while shift < 35 and pos < len(data):
             b = data[pos]
             pos += 1
             val |= (b & 0x7F) << shift
@@ -208742,9 +208928,9 @@ class DexAnalyzer(object):
             try:
                 data_off = struct.unpack_from("<I", data, si_off + i * 4)[0]
                 slen, pos = self._uleb128(data, data_off)
-                strings.append(
-                    data[pos : pos + slen].decode("utf-8", errors="replace")
-                )
+                end = data.find(b"\x00", pos)
+                raw_s = data[pos:end] if end != -1 else data[pos : pos + slen]
+                strings.append(raw_s.decode("utf-8", errors="replace"))
             except Exception:
                 strings.append("")
         return strings
@@ -214268,6 +214454,43 @@ class ElfAnalyzer(object):
         symbolize=True,
         verb=True,
     ):
+        self._ownedFd = None
+        try:
+            self._parseElf(
+                path=path,
+                debug=debug,
+                onlyHdr=onlyHdr,
+                onlyStr=onlyStr,
+                fd=fd,
+                size=size,
+                incArg=incArg,
+                printer=printer,
+                origPath=origPath,
+                symbolize=symbolize,
+                verb=verb,
+            )
+        finally:
+            if self._ownedFd is not None:
+                try:
+                    self._ownedFd.close()
+                except Exception:
+                    pass
+                self._ownedFd = None
+
+    def _parseElf(
+        self,
+        path=None,
+        debug=False,
+        onlyHdr=False,
+        onlyStr=False,
+        fd=None,
+        size=sys.maxsize,
+        incArg=False,
+        printer=False,
+        origPath=None,
+        symbolize=True,
+        verb=True,
+    ):
         def _printer(item):
             if not hasattr(self, "logList"):
                 self.logList = []
@@ -214931,6 +215154,7 @@ class ElfAnalyzer(object):
 
             try:
                 fd = open(path, "rb")
+                self._ownedFd = fd
             except SystemExit:
                 sys.exit(0)
             except:
@@ -214985,9 +215209,9 @@ class ElfAnalyzer(object):
 
         if (
             ei_mag0 != 0x7F
-            and ei_mag1 != ord("E")
-            and ei_mag2 != ord("L")
-            and ei_mag3 != ord("F")
+            or ei_mag1 != ord("E")
+            or ei_mag2 != ord("L")
+            or ei_mag3 != ord("F")
         ):
             SysMgr.printWarn(errStr % (path, "it is not an ELF file"), debug)
             self.ret = None
@@ -215163,7 +215387,7 @@ class ElfAnalyzer(object):
             e_flags_str = "0x%02x (%s)" % (e_flags, ", ".join(rvFlags))
         self.attr["elfHeader"]["ehsize"] = e_ehsize
         self.attr["elfHeader"]["phentsize"] = e_phentsize
-        self.attr["elfHeader"]["shnum"] = e_shnum
+        self.attr["elfHeader"]["phnum"] = e_phnum
         self.attr["elfHeader"]["shentsize"] = e_shentsize
         self.attr["elfHeader"]["shnum"] = e_shnum
         self.attr["elfHeader"]["shstrndx"] = e_shstrndx
@@ -215213,7 +215437,7 @@ Section header string table index: %d
                     e_flags_str,
                     e_ehsize,
                     e_phentsize,
-                    e_shnum,
+                    e_phnum,
                     e_shentsize,
                     e_shnum,
                     e_shstrndx,
@@ -215740,7 +215964,6 @@ Section header string table index: %d
                 for s in strtable_decoded.split("\0"):
                     sd = ElfAnalyzer.demangleSymbol(s)
                     self.strTable[sd] = None
-                return None
 
             return None
 
@@ -220099,53 +220322,51 @@ Section header string table index: %d
         self.attr.setdefault("dynFiles", [])
 
         isPrinted = False
+        _dynFmt = "II" if self.is32Bit else "QQ"
+        _dynMin = 8 if self.is32Bit else 16
+        _dynTbl = dynsymTable if "dynsymTable" in locals() else {}
         for i in xrange(nrItems):
             fd.seek(sh_offset + i * sh_entsize)
             dyndata = fd.read(sh_entsize)
-            if not dyndata:
+            if not dyndata or len(dyndata) < _dynMin:
                 break
 
-            d_tag, d_un = struct.unpack(
-                "II" if self.is32Bit else "QQ", dyndata
-            )
+            d_tag, d_un = struct.unpack_from(_dynFmt, dyndata, 0)
 
             # NULL termination #
             if d_tag == d_un == 0:
                 break
 
-            if not debug or not isTarget:
-                continue
-
             if d_tag in dtType:
                 dtype = dtType[d_tag]
                 if dtype in ("NEEDED", "SONAME", "RPATH"):
-                    printer(
-                        "%016x %20s %1s"
-                        % (
-                            d_tag,
-                            dtype,
-                            dynsymTable[d_un],
-                        )
-                    )
-
+                    _dval = _dynTbl.get(d_un)
+                    if _dval is None and "dynstr_section" in locals():
+                        _dval = self.getString(dynstr_section, d_un)
+                    if _dval is None:
+                        _dval = hex(d_un)
                     if dtype == "NEEDED":
-                        self.attr["dynFiles"].append(dynsymTable[d_un])
-                elif dtype in (
-                    "STRSZ",
-                    "RELSZ",
-                    "RELENT",
-                    "PLTRELSZ",
-                    "VERDEFNUM",
-                    "VERNEEDNUM",
-                    "RELCOUNT",
-                ):
-                    printer("%016x %20s %1s" % (d_tag, dtype, d_un))
-                else:
-                    printer("%016x %20s %1s" % (d_tag, dtype, hex(d_un)))
-            else:
+                        self.attr["dynFiles"].append(_dval)
+                    if debug and isTarget:
+                        printer("%016x %20s %1s" % (d_tag, dtype, _dval))
+                        isPrinted = True
+                elif debug and isTarget:
+                    if dtype in (
+                        "STRSZ",
+                        "RELSZ",
+                        "RELENT",
+                        "PLTRELSZ",
+                        "VERDEFNUM",
+                        "VERNEEDNUM",
+                        "RELCOUNT",
+                    ):
+                        printer("%016x %20s %1s" % (d_tag, dtype, d_un))
+                    else:
+                        printer("%016x %20s %1s" % (d_tag, dtype, hex(d_un)))
+                    isPrinted = True
+            elif debug and isTarget:
                 printer("%016x %20s %1s" % (d_tag, d_tag, hex(d_un)))
-
-            isPrinted = True
+                isPrinted = True
 
         if printable:
             if not isPrinted and isTarget:
