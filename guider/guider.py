@@ -120937,33 +120937,29 @@ Key Value List:
     @staticmethod
     def getRemoteLoggers(exitHandler=True, statusDict=None):
         if statusDict is None:
-            statusDict = {
-                "info": [],
-                "warn": [],
-                "error": [],
-                "stat": [],
-                "good": [],
-            }
+            statusDict = {}
+        for _k in ("info", "warn", "error", "stat", "good"):
+            statusDict.setdefault(_k, [])
 
         def _printErr(data, reason=False):
             SysMgr.printErr(data, reason=reason)
-            statusDict["error"] = data
+            statusDict.setdefault("error", []).append(data)
 
         def _printInfo(data, color=True):
             SysMgr.printInfo(data, color=color)
-            statusDict["info"].append(data)
+            statusDict.setdefault("info", []).append(data)
 
         def _printWarn(data, always=False):
             SysMgr.printWarn(data, always)
-            statusDict["warn"].append(data)
+            statusDict.setdefault("warn", []).append(data)
 
         def _printStat(data):
             SysMgr.printStat(data)
-            statusDict["stat"].append(data)
+            statusDict.setdefault("stat", []).append(data)
 
         def _printGood(data):
             SysMgr.printGood(data)
-            statusDict["good"].append(data)
+            statusDict.setdefault("good", []).append(data)
 
         if exitHandler:
             if SysMgr.jsonEnable and "SERVERTASK" in SysMgr.environList:
@@ -121264,10 +121260,13 @@ Key Value List:
             chunkSize = 1 << 20
 
             wroteSize = 0
+            infd = None
             if os.path.isfile(infile):
-                infd = open(infile, "rb")
-
-                fileSize = long(os.fstat(infd.fileno()).st_size)
+                if compType != "zip":
+                    infd = open(infile, "rb")
+                    fileSize = long(os.fstat(infd.fileno()).st_size)
+                else:
+                    fileSize = long(os.stat(infile).st_size)
                 infileSizeStr = UtilMgr.convSize2Unit(fileSize)
             else:
                 fileSize = 0
@@ -121278,7 +121277,7 @@ Key Value List:
                 )
 
             progstr = (
-                (" (%.1f%%)" % (float(idx / len(infileList) * 100.0)))
+                (" (%.1f%%)" % (float(idx) / len(infileList) * 100.0))
                 if len(infileList) > 1
                 else ""
             )
@@ -121369,11 +121368,14 @@ Key Value List:
                                     info, f.read(), compresslevel=zipLevel
                                 )
 
-                    for root, dirs, files in os.walk(infile):
-                        for f in files:
-                            fpath = os.path.join(root, f)
-                            relpath = os.path.relpath(fpath, infile)
-                            _add2Zip(outfd, fpath, relpath)
+                    if os.path.isfile(infile):
+                        _add2Zip(outfd, infile, os.path.basename(infile))
+                    else:
+                        for root, dirs, files in os.walk(infile):
+                            for f in files:
+                                fpath = os.path.join(root, f)
+                                relpath = os.path.relpath(fpath, infile)
+                                _add2Zip(outfd, fpath, relpath)
 
                 else:
                     outfd = compressor.open(outfile, "wb")
@@ -121392,6 +121394,11 @@ Key Value List:
             finally:
                 if wroteSize:
                     UtilMgr.deleteProgress()
+                if infd is not None:
+                    try:
+                        infd.close()
+                    except Exception:
+                        pass
                 if outfd is not None:
                     try:
                         outfd.close()
@@ -121523,6 +121530,7 @@ Key Value List:
             decompPath = os.path.join(outDirFinal, subDir) or "./"
 
             # decompress tar.* at all because it is stream data #
+            tarObj = None
             if compType == "tartype" and not multiproc:
                 tarObj = SysMgr.getPkg("tarfile").open(infile, "r:*")
                 try:
@@ -121533,6 +121541,11 @@ Key Value List:
                     _printErrFile(
                         "failed to extract all files in '%s'", infile, True
                     )
+                    try:
+                        tarObj.close()
+                    except:
+                        pass
+                    tarObj = None
                     continue
 
             if multiproc:
@@ -121578,7 +121591,7 @@ Key Value List:
                     infile,
                     UtilMgr.getFileSizeStr(infile),
                     decompPath,
-                    float(idx / len(infileList) * 100.0),
+                    float(idx) / len(infileList) * 100.0,
                 ),
                 prefix=True,
             )
@@ -121648,6 +121661,8 @@ Key Value List:
                 chunkSize = 1 << 20
 
                 decompressor = None
+                infd = None
+                zipObj = None
                 try:
                     if compType == "base64":
                         infd = open(item, "rb")
@@ -121661,13 +121676,10 @@ Key Value List:
                     elif compType == "zlib":
                         infd = open(item, "rb")
                         fileSize = long(os.fstat(infd.fileno()).st_size)
-                        decompressor = SysMgr.getPkg("zlib")
+                        decompressor = SysMgr.getPkg("zlib").decompressobj()
                     elif compType == "zip":
-                        infd = (
-                            SysMgr.getPkg("zipfile")
-                            .ZipFile(infile)
-                            .open(item, "r")
-                        )
+                        zipObj = SysMgr.getPkg("zipfile").ZipFile(infile)
+                        infd = zipObj.open(item, "r")
                         fileSize = infd._orig_compress_size
                     elif compType in ("tar", "tartype"):
                         if not objList:
@@ -121734,6 +121746,14 @@ Key Value List:
                     outfd = open(outfile, "wb")
                 os.chmod(outfile, 0o777)
 
+                def _closeDecompFds():
+                    for _f in (outfd, infd, zipObj):
+                        if _f is not None:
+                            try:
+                                _f.close()
+                            except:
+                                pass
+
                 if not sequential:
                     while 1:
                         if len(SysMgr.getChildList()) > nrCore:
@@ -121744,36 +121764,47 @@ Key Value List:
 
                     pid = SysMgr.createProcess()
                     if pid > 0:
+                        _closeDecompFds()
                         retList.append(outfile)
                         continue
                     elif pid < 0:
+                        _closeDecompFds()
                         sys.exit(-1)
                 else:
                     pid = 1
 
                 wroteSize = 0
 
-                if compType == "base64":
-                    chunk = infd.read()
-                    buf = UtilMgr.decodeBase64(chunk)
-                    wroteSize = outfd.write(buf)
-                else:
-                    while 1:
-                        chunk = infd.read(chunkSize)
-                        if not chunk:
-                            outfd.flush()
-                            break
+                try:
+                    if compType == "base64":
+                        chunk = infd.read()
+                        buf = UtilMgr.decodeBase64(chunk)
+                        outfd.write(buf)
+                        wroteSize = len(buf)
+                    else:
+                        while 1:
+                            chunk = infd.read(chunkSize)
+                            if not chunk:
+                                if decompressor:
+                                    tail = decompressor.flush()
+                                    if tail:
+                                        outfd.write(tail)
+                                        wroteSize += len(tail)
+                                outfd.flush()
+                                break
 
-                        if decompressor:
-                            chunk = decompressor.decompress(chunk)
+                            if decompressor:
+                                chunk = decompressor.decompress(chunk)
 
-                        size = outfd.write(chunk)
+                            outfd.write(chunk)
 
-                        wroteSize += size
-                        UtilMgr.printProgress()
+                            wroteSize += len(chunk)
+                            UtilMgr.printProgress()
 
-                    if wroteSize:
-                        UtilMgr.deleteProgress()
+                        if wroteSize:
+                            UtilMgr.deleteProgress()
+                finally:
+                    _closeDecompFds()
 
                 _printFileInfo(outfile)
 
@@ -121781,6 +121812,13 @@ Key Value List:
                     os._exit(0)
 
                 retList.append(outfile)
+
+            if tarObj is not None:
+                try:
+                    tarObj.close()
+                except:
+                    pass
+                tarObj = None
 
             SysMgr.waitChild()
 
@@ -123545,7 +123583,7 @@ Key Value List:
                     "user": user,
                     "life": life,
                     "cmdline": cmdline,
-                    "label": label.rstrip("\u0000 "),
+                    "label": label.rstrip("\x00 "),
                     "group": group.rstrip(),
                 }
                 continue
@@ -123645,8 +123683,8 @@ Key Value List:
         def _printJson(path, obj):
             if not SysMgr.jsonEnable:
                 return
-            jsonStr = UtilMgr.convDict2Str(obj.attr, gpretty=True)
-            SysMgr.printPipe(('"%s": ' % path) + jsonStr)
+            jsonStr = UtilMgr.convDict2Str({path: obj.attr}, gpretty=True)
+            SysMgr.printPipe(jsonStr)
 
         try:
             if path == "vdso":
@@ -123698,8 +123736,8 @@ Key Value List:
         def _printJson(label, obj):
             if not SysMgr.jsonEnable:
                 return
-            jsonStr = UtilMgr.convDict2Str(obj.attr, gpretty=True)
-            SysMgr.printPipe(('"%s": ' % label) + jsonStr)
+            jsonStr = UtilMgr.convDict2Str({label: obj.attr}, gpretty=True)
+            SysMgr.printPipe(jsonStr)
 
         DEX_EXTS = (".dex", ".jar", ".apk", ".vdex", ".odex", ".oat")
 
@@ -123811,8 +123849,8 @@ Key Value List:
         def _printJson(label, obj):
             if not SysMgr.jsonEnable:
                 return
-            jsonStr = UtilMgr.convDict2Str(obj.attr, gpretty=True)
-            SysMgr.printPipe(('"%s": ' % label) + jsonStr)
+            jsonStr = UtilMgr.convDict2Str({label: obj.attr}, gpretty=True)
+            SysMgr.printPipe(jsonStr)
 
         try:
             pathList = []
@@ -124060,6 +124098,15 @@ Key Value List:
             cputime = long(statList[UTIME_IDX]) + long(statList[STIME_IDX])
             return (comm, cputime)
 
+        def _closeAllTaskFds():
+            for _v in taskList.values():
+                _fd = _v.get("fd")
+                if SysMgr.isLinux and _fd is not None and hasattr(_fd, "close"):
+                    try:
+                        _fd.close()
+                    except:
+                        pass
+
         for task, per in limitInfo.items():
             taskList[task] = {
                 "per": per,
@@ -124076,17 +124123,20 @@ Key Value List:
                     SysMgr.printErr(
                         "failed to get thread list of '%s' process" % task
                     )
+                    _closeAllTaskFds()
                     return
 
                 taskList[task]["fd"] = _openStatFd(task, isProcess)
                 if not taskList[task]["fd"]:
                     SysMgr.printErr("failed to get stats of %s thread" % task)
+                    _closeAllTaskFds()
                     return
             else:
                 taskList[task]["group"] = [int(task)]
                 taskList[task]["fd"] = _openStatFd(task, isProcess)
                 if not taskList[task]["fd"]:
                     SysMgr.printErr("failed to get stats of %s thread" % task)
+                    _closeAllTaskFds()
                     return
 
         try:
@@ -124126,7 +124176,17 @@ Key Value List:
                         SysMgr.printErr(
                             "failed to get CPU time of %s thread" % tid
                         )
-                        taskList.pop(tid, None)
+                        popped = taskList.pop(tid, None)
+                        if (
+                            SysMgr.isLinux
+                            and popped
+                            and popped.get("fd") is not None
+                            and hasattr(popped["fd"], "close")
+                        ):
+                            try:
+                                popped["fd"].close()
+                            except:
+                                pass
                     else:
                         val["comm"], val["nowTick"] = stat
 
@@ -124238,6 +124298,7 @@ Key Value List:
                         pass
                     except:
                         SysMgr.printSigError(tid, "SIGCONT")
+            _closeAllTaskFds()
 
     @staticmethod
     def terminateTasks(
@@ -124414,6 +124475,12 @@ Key Value List:
 
                 isSent = True
 
+                sigName = (
+                    SIG_LIST[nrSig]
+                    if 0 <= nrSig < len(SIG_LIST)
+                    else str(nrSig)
+                )
+
                 try:
                     comm = SysMgr.getComm(pid)
 
@@ -124424,24 +124491,19 @@ Key Value List:
                     if verb:
                         SysMgr.printInfo(
                             "sent %s to %s(%s) %s"
-                            % (SIG_LIST[nrSig], comm, pid, taskType)
+                            % (sigName, comm, pid, taskType)
                         )
 
                     targetList[pid] = {
                         "comm": comm,
                         "cmdline": cmdline,
-                        "signal": SIG_LIST[nrSig],
+                        "signal": sigName,
                         "type": taskType,
                     }
                 except SystemExit:
                     sys.exit(0)
                 except:
-                    if nrSig in SIG_LIST:
-                        signame = SIG_LIST[nrSig]
-                    else:
-                        signame = nrSig
-
-                    SysMgr.printSigError(pid, signame, False)
+                    SysMgr.printSigError(pid, sigName, False)
 
             if isSent:
                 return targetList
@@ -124476,6 +124538,9 @@ Key Value List:
                 if len(cmdlineList) > 2 and myCmdline[:2] != cmdlineList[:2]:
                     continue
 
+            sigName = (
+                SIG_LIST[nrSig] if 0 <= nrSig < len(SIG_LIST) else str(nrSig)
+            )
             if nrSig == signal.SIGINT:
                 waitStatus = False
 
@@ -124504,19 +124569,19 @@ Key Value List:
                         else:
                             SysMgr.printInfo(
                                 "sent %s to %s(%s) %s"
-                                % (SIG_LIST[nrSig], comm, pid, taskType)
+                                % (sigName, comm, pid, taskType)
                             )
 
                     targetList[pid] = {
                         "comm": comm,
                         "cmdline": " ".join(cmdList),
-                        "signal": SIG_LIST[nrSig],
+                        "signal": sigName,
                         "type": taskType,
                     }
                 except SystemExit:
                     sys.exit(0)
                 except:
-                    SysMgr.printSigError(pid, SIG_LIST[nrSig], False)
+                    SysMgr.printSigError(pid, sigName, False)
             else:
                 try:
                     _kill(long(pid), nrSig)
@@ -124524,12 +124589,12 @@ Key Value List:
                     if verb:
                         SysMgr.printInfo(
                             "sent %s to %s(%s) %s"
-                            % (SIG_LIST[nrSig], comm, pid, taskType)
+                            % (sigName, comm, pid, taskType)
                         )
                 except SystemExit:
                     sys.exit(0)
                 except:
-                    SysMgr.printSigError(pid, SIG_LIST[nrSig], False)
+                    SysMgr.printSigError(pid, sigName, False)
 
             nrProc += 1
 
@@ -124796,16 +124861,16 @@ Key Value List:
         act = "get" if get else "set"
 
         try:
-            ver = SysMgr.getKernelVersion().split(".")[0:2]
-            ver = float(".".join(ver))
+            verParts = SysMgr.getKernelVersion().split(".")[:2]
+            verTuple = tuple(int(p) for p in verParts)
             # check whether kernel version is higher than 3.14 #
-            if ver < 3.14:
+            if verTuple < (3, 14):
                 SysMgr.printErr(
                     (
                         "failed to %s the CPU sched priority for %s(%s) "
                         "because kernel version %s is lesser than 3.14"
                     )
-                    % (act, comm, pid, UtilMgr.convFloat2Str(ver))
+                    % (act, comm, pid, ".".join(verParts))
                 )
                 return -1
         except SystemExit:
@@ -124987,9 +125052,10 @@ Key Value List:
             return nmClass, pri
         except SystemExit:
             sys.exit(0)
-        else:
+        except:
             SysMgr.printErr(
-                "failed to get I/O priority of %s" % SysMgr.getTaskStr(pid)
+                "failed to get I/O priority of %s" % SysMgr.getTaskStr(pid),
+                True,
             )
             return None
 
@@ -124998,9 +125064,11 @@ Key Value List:
         if not SysMgr.isLinux:
             return
 
+        SysMgr.importPkgItems("ctypes")
+
         IOPRIO_CLASS_SHIFT = 13
 
-        nmWho = nmClass = None
+        comm = nmWho = nmClass = None
 
         try:
             pri = long(pri)
@@ -125026,7 +125094,7 @@ Key Value List:
             ret = SysMgr.syscall(
                 "ioprio_set", c_int(who), c_int(pid), c_int(iopri)
             )
-            if ret < 0:
+            if ret is None or ret < 0:
                 raise Exception("error return")
 
             if verb:
@@ -125102,7 +125170,7 @@ Key Value List:
                     return None
                 param = param.sched_priority
 
-            if SysMgr.warnEnable or True:
+            if verb and SysMgr.warnEnable:
                 SysMgr.printWarn(
                     "the sched of %s is %s(%s)"
                     % (SysMgr.getTaskStr(pid), param, schedStr),
@@ -125122,6 +125190,8 @@ Key Value List:
     def setPriority(
         pid, policy, pri, runtime=0, deadline=0, period=0, verb=True
     ):
+        comm = None
+        upolicy = policy
         try:
             comm = SysMgr.getComm(pid)
             upolicy = policy.upper()
@@ -125244,7 +125314,8 @@ Key Value List:
         try:
             subprocess = SysMgr.getPkg("subprocess", False)
             pd = subprocess.Popen(["stty", "-g"], stdout=subprocess.PIPE)
-            SysMgr.ttyData = pd.stdout.read().strip()
+            out, _ = pd.communicate()
+            SysMgr.ttyData = out.strip()
         except SystemExit:
             sys.exit(0)
         except:
@@ -125259,31 +125330,23 @@ Key Value List:
         elif not SysMgr.ttyData:
             return
 
-        try:
-            subprocess_pkg = SysMgr.getPkg("subprocess")
-            p = subprocess_pkg.Popen(
-                ["stty", "sane"],
-                stdout=subprocess_pkg.DEVNULL,
-                stderr=subprocess_pkg.DEVNULL,
-            )
-            p.wait()
-        except SystemExit:
-            sys.exit(0)
-        except:
-            pass
-
-        try:
-            subprocess_pkg = SysMgr.getPkg("subprocess")
-            p = subprocess_pkg.Popen(
-                ["stty", SysMgr.ttyData],
-                stdout=subprocess_pkg.DEVNULL,
-                stderr=subprocess_pkg.DEVNULL,
-            )
-            p.wait()
-        except SystemExit:
-            sys.exit(0)
-        except:
-            pass
+        subprocess_pkg = SysMgr.getPkg("subprocess")
+        devnull = getattr(subprocess_pkg, "DEVNULL", None)
+        for sttyArgs in (["stty", "sane"], ["stty", SysMgr.ttyData]):
+            try:
+                if devnull is not None:
+                    p = subprocess_pkg.Popen(
+                        sttyArgs, stdout=devnull, stderr=devnull
+                    )
+                    p.wait()
+                else:
+                    with open(os.devnull, "wb") as dn:
+                        p = subprocess_pkg.Popen(sttyArgs, stdout=dn, stderr=dn)
+                        p.wait()
+            except SystemExit:
+                sys.exit(0)
+            except:
+                pass
 
     @staticmethod
     def setTTY(rows, cols, verb=True):
@@ -125369,8 +125432,9 @@ Key Value List:
 
             subprocess = SysMgr.getPkg("subprocess", False)
             pd = subprocess.Popen(["stty", "size"], stdout=subprocess.PIPE)
+            out, _ = pd.communicate()
             SysMgr.ttyRows, SysMgr.ttyCols = list(
-                map(long, pd.stdout.readline().split())
+                map(long, out.splitlines()[0].split())
             )
         except SystemExit:
             sys.exit(0)
@@ -126132,9 +126196,8 @@ Key Value List:
         bufFile = "%s/buffer_size_kb" % SysMgr.getTracefsPath()
 
         try:
-            f = open(bufFile, "r")
-            size = f.readlines()[0]
-            f.close()
+            with open(bufFile, "r") as f:
+                size = f.readlines()[0]
         except SystemExit:
             sys.exit(0)
         except:
@@ -126305,17 +126368,17 @@ Key Value List:
 
                 path = SysMgr.outputFile
 
-                rbuf = ""
-                with open(path, "r") as fd:
-                    rbuf = fd.read()
+                if SysMgr.sysinfoBuffer != "":
+                    rbuf = ""
+                    with open(path, "r") as fd:
+                        rbuf = fd.read()
 
-                with open(path, "w") as fd:
-                    if SysMgr.sysinfoBuffer != "":
-                        fd.writelines(SysMgr.magicStr + "\n")
-                        fd.writelines(SysMgr.sysinfoBuffer)
-                        fd.writelines(SysMgr.magicStr + "\n")
-                        fd.writelines(rbuf)
-                    os.chmod(path, 0o777)
+                    with open(path, "w") as fd:
+                        fd.write(SysMgr.magicStr + "\n")
+                        fd.write(SysMgr.sysinfoBuffer)
+                        fd.write(SysMgr.magicStr + "\n")
+                        fd.write(rbuf)
+                os.chmod(path, 0o777)
 
                 SysMgr.printInfo(
                     "wrote data to '%s' [%s] successfully"
@@ -126869,8 +126932,8 @@ Key Value List:
 
         # sync #
         self.cmdList["sync"] = sm.syncEnable  # kernel < 4.9
-        self.cmdList["fense"] = sm.syncEnable  # kernel == 4.9
-        self.cmdList["dma_fense"] = sm.syncEnable  # kernel > 4.9
+        self.cmdList["fence"] = sm.syncEnable  # kernel == 4.9
+        self.cmdList["dma_fence"] = sm.syncEnable  # kernel > 4.9
 
         # i2c #
         self.cmdList["i2c"] = sm.i2cEnable
@@ -127294,9 +127357,7 @@ Key Value List:
 
             # segmentation fault events #
             elist = SysMgr.customCmd
-            if elist:
-                pass
-            elif any([True for evt in elist if evt.startswith("signal")]):
+            if any(evt.startswith("signal") for evt in elist):
                 pass
             else:
                 sigCmd = "sig == %d" % signal.SIGSEGV
@@ -127411,8 +127472,6 @@ Key Value List:
 
             # special events #
             _writeCommonCmd()
-
-            SysMgr.runProfCmd("AFTER")
 
             self.startTracing()
 
@@ -127765,8 +127824,14 @@ Key Value List:
 
         if SysMgr.jsonEnable:
             SysMgr.jsonData.setdefault("general", {})
-            SysMgr.jsonData["general"]["os"] = {}
-            jsonData = SysMgr.jsonData["general"]["os"]
+            prevOs = SysMgr.jsonData["general"].get("os")
+            if isinstance(prevOs, dict):
+                jsonData = prevOs
+            else:
+                SysMgr.jsonData["general"]["os"] = (
+                    {"uname": prevOs} if prevOs else {}
+                )
+                jsonData = SysMgr.jsonData["general"]["os"]
         else:
             jsonData = {}
 
@@ -127793,10 +127858,11 @@ Key Value List:
 
         nameLen = 36
 
-        def _printEntry(name, raw_val):
+        def _printEntry(name, raw_val, jsonKey=None):
             valLen = lenLine - (nameLen + 4)
             if len(name) > nameLen:
                 valLen -= len(name) - nameLen
+            clean_val = raw_val.strip().strip('"').rstrip("\n")
             value = UtilMgr.convLineStr(
                 raw_val.replace('"', "")
                 .replace("\n", "")
@@ -127812,16 +127878,18 @@ Key Value List:
                 "{0:{nameLen}} {1:<1}".format(name, value, nameLen=nameLen)
             )
             if SysMgr.jsonEnable:
-                jsonData[name] = raw_val
+                jsonData[jsonKey if jsonKey is not None else name.strip()] = (
+                    clean_val
+                )
 
         for data in flatList:
             try:
-                val = data.split("=")
+                val = data.split("=", 1)
                 if len(val) < 2:
-                    val = data.split(":")
+                    val = data.split(":", 1)
                 if len(val) < 2:
                     continue
-                _printEntry(val[0].replace('"', ""), val[1])
+                _printEntry(val[0].replace('"', "").strip(), val[1])
             except SystemExit:
                 sys.exit(0)
             except:
@@ -127837,7 +127905,9 @@ Key Value List:
                 )
                 for sub_k, v in sorted(entries):
                     try:
-                        _printEntry("  " + sub_k, v)
+                        _printEntry(
+                            "  " + sub_k, v, jsonKey="%s.%s" % (grp, sub_k)
+                        )
                     except SystemExit:
                         sys.exit(0)
                     except:
@@ -127846,12 +127916,12 @@ Key Value List:
             # fallback: flat display for non-Android or custom PROPFILTER #
             for data in self.propData:
                 try:
-                    val = data.split("=")
+                    val = data.split("=", 1)
                     if len(val) < 2:
-                        val = data.split(":")
+                        val = data.split(":", 1)
                     if len(val) < 2:
                         continue
-                    _printEntry(val[0].replace('"', ""), val[1])
+                    _printEntry(val[0].replace('"', "").strip(), val[1])
                 except SystemExit:
                     sys.exit(0)
                 except:
@@ -128216,7 +128286,7 @@ Key Value List:
 
             formatted = []
             for total, irq_id, desc, counts in top_entries:
-                per_cpu = round(total / ncpu, 1) if ncpu else 0
+                per_cpu = round(total / float(ncpu), 1) if ncpu else 0
                 cpu_str = " ".join(convNum(c) for c in counts)
                 formatted.append(
                     (
@@ -130911,6 +130981,16 @@ Key Value List:
                     tdrop,
                 ) = value
 
+                curRecv = [
+                    rsize,
+                    rpacket,
+                    rerr,
+                    rdrop,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]
                 if "recv" in self.networkInfo[dev]:
                     rvalue = self.networkInfo[dev]["recv"]
                     self.networkInfo[dev]["rdiff"] = [
@@ -130924,19 +131004,21 @@ Key Value List:
                         0,
                     ]
                 else:
+                    self.networkInfo[dev]["initrecv"] = list(curRecv)
                     self.networkInfo[dev]["rdiff"] = statData
 
-                self.networkInfo[dev]["recv"] = [
-                    rsize,
-                    rpacket,
-                    rerr,
-                    rdrop,
+                self.networkInfo[dev]["recv"] = curRecv
+
+                curTran = [
+                    tsize,
+                    tpacket,
+                    terr,
+                    tdrop,
                     0,
                     0,
                     0,
                     0,
                 ]
-
                 if "tran" in self.networkInfo[dev]:
                     tvalue = self.networkInfo[dev]["tran"]
                     self.networkInfo[dev]["tdiff"] = [
@@ -130950,18 +131032,10 @@ Key Value List:
                         0,
                     ]
                 else:
+                    self.networkInfo[dev]["inittran"] = list(curTran)
                     self.networkInfo[dev]["tdiff"] = statData
 
-                self.networkInfo[dev]["tran"] = [
-                    tsize,
-                    tpacket,
-                    terr,
-                    tdrop,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]
+                self.networkInfo[dev]["tran"] = curTran
         except SystemExit:
             sys.exit(0)
         except:
@@ -131522,7 +131596,7 @@ Key Value List:
             command = [powershellPath, "get-partition"]
             shell = True
         else:
-            shell = False
+            return {}
 
         try:
             proc = subprocess.Popen(
@@ -131545,77 +131619,90 @@ Key Value List:
         node = None
         devnum = -1
 
-        while 1:
-            try:
-                line = proc.stdout.readline()
-            except SystemExit:
-                sys.exit(0)
-            except:
-                SysMgr.printErr(
-                    "failed to read from '%s'" % " ".join(command), reason=True
-                )
-                sys.exit(-1)
-
-            if not line:
-                err = proc.stderr.read()
-                if err:
-                    try:
-                        proc.terminate()
-                    except:
-                        pass
-
-                    SysMgr.printErr(err[err.find(":") + 2 :])
+        try:
+            while 1:
+                try:
+                    line = proc.stdout.readline()
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    SysMgr.printErr(
+                        "failed to read from '%s'" % " ".join(command),
+                        reason=True,
+                    )
                     sys.exit(-1)
-                break
 
-            line = UtilMgr.safeDecode(line)
-
-            if SysMgr.isDarwin:
-                if line.startswith("/"):
-                    path, attr = line.split(" ", 1)
-                    continue
-
-                line = line.strip()
                 if not line:
-                    continue
-                elif line[0].isdigit():
-                    node = "/dev/%s" % line.split()[-1]
-                    mapTable[node] = path
-                elif line.startswith("Physical Store "):
-                    mapTable.pop(node, None)
-                    path = "/dev/%s" % line.split()[-1]
-                    mapTable[node] = path
-                    path = node
-
-                    while 1:
+                    err = UtilMgr.safeDecode(proc.stderr.read())
+                    if err:
                         try:
-                            if path == mapTable[path]:
-                                break
-                            else:
-                                path = mapTable[path]
+                            proc.terminate()
                         except:
-                            break
-                else:
-                    continue
-            else:
-                line = line.strip()
-                if not line:
-                    continue
-                elif line.startswith("PartitionNumber"):
-                    devnum += 1
-                    continue
-                elif line[0].isdigit():
-                    items = line.split()
-                    if items[1].isalpha():
-                        node = "%s:\\" % items[1]
-                        path = "PhysicalDrive%s" % devnum
-                    else:
+                            pass
+
+                        SysMgr.printErr(err[err.find(":") + 2 :])
+                        sys.exit(-1)
+                    break
+
+                line = UtilMgr.safeDecode(line)
+
+                if SysMgr.isDarwin:
+                    if line.startswith("/"):
+                        path, attr = line.split(" ", 1)
                         continue
 
-            if not node or not path:
-                continue
+                    line = line.strip()
+                    if not line:
+                        continue
+                    elif line[0].isdigit():
+                        node = "/dev/%s" % line.split()[-1]
+                        mapTable[node] = path
+                    elif line.startswith("Physical Store "):
+                        mapTable.pop(node, None)
+                        path = "/dev/%s" % line.split()[-1]
+                        mapTable[node] = path
+                        path = node
 
-            mapTable[node] = path
+                        while 1:
+                            try:
+                                if path == mapTable[path]:
+                                    break
+                                else:
+                                    path = mapTable[path]
+                            except:
+                                break
+                    else:
+                        continue
+                else:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    elif line.startswith("PartitionNumber"):
+                        devnum += 1
+                        continue
+                    elif line[0].isdigit():
+                        items = line.split()
+                        if items[1].isalpha():
+                            node = "%s:\\" % items[1]
+                            path = "PhysicalDrive%s" % devnum
+                        else:
+                            continue
+
+                if not node or not path:
+                    continue
+
+                mapTable[node] = path
+        finally:
+            for _pfd in (proc.stdout, proc.stderr):
+                if _pfd is not None:
+                    try:
+                        _pfd.close()
+                    except:
+                        pass
+            try:
+                proc.wait()
+            except:
+                pass
 
         return mapTable
 
@@ -132038,6 +132125,13 @@ Key Value List:
                 )
                 sys.exit(-1)
 
+        if cmd and SysMgr.jsonEnable:
+            SysMgr.printPipe(
+                UtilMgr.convDict2Str(cgroupTree, gpretty=True),
+                pager=False,
+            )
+            return
+
         commList = {}
         memCaches = {}
 
@@ -132053,10 +132147,14 @@ Key Value List:
         if SysMgr.showAll and "ONLYTASK" not in SysMgr.environList:
             procMgr.saveSystemStat()
 
-        SysMgr.processEnable = False
-        taskMgr = TaskAnalyzer(onlyInstance=True)
-        if SysMgr.showAll and "ONLYPROC" not in SysMgr.environList:
-            taskMgr.saveSystemStat()
+        origProcessEnable = SysMgr.processEnable
+        try:
+            SysMgr.processEnable = False
+            taskMgr = TaskAnalyzer(onlyInstance=True)
+            if SysMgr.showAll and "ONLYPROC" not in SysMgr.environList:
+                taskMgr.saveSystemStat()
+        finally:
+            SysMgr.processEnable = origProcessEnable
 
         uid2pkg = "UID2PKG" in SysMgr.environList
         pid2comm = "PID2COMM" in SysMgr.environList
@@ -132085,8 +132183,6 @@ Key Value List:
             if progress:
                 UtilMgr.printProgress()
 
-            tempRoot = UtilMgr.deepcopy(root)
-
             convColor = UtilMgr.convColor
             convNum = UtilMgr.convNum
             convSize = UtilMgr.convSize2Unit
@@ -132100,11 +132196,13 @@ Key Value List:
             skipNoTask = "SKIPNOTASK" in SysMgr.environList
 
             newTotals = {}
-            for curdir, subdir in tempRoot.items():
+            for curdir, subdir in root.items():
+                if not isinstance(subdir, dict):
+                    continue
                 if not (variables - set(subdir)):
                     continue
 
-                for parent, children in subdir.items():
+                for childKey, children in subdir.items():
                     if not isinstance(children, dict):
                         continue
 
@@ -132126,11 +132224,13 @@ Key Value List:
                         totals[item] += newTotals[item]
 
             if depth == 0:
-                sortedList = sorted(tempRoot.items())
+                sortedList = sorted(root.items())
             else:
                 sortedList = sorted(
-                    tempRoot.items(),
-                    key=lambda e: long(e[0]) if e[0].isdigit() else e[0],
+                    root.items(),
+                    key=lambda e: (
+                        (0, long(e[0])) if e[0].isdigit() else (1, e[0])
+                    ),
                 )
 
             for curdir, subdir in sortedList:
@@ -132144,7 +132244,7 @@ Key Value List:
                 if depth == 0:
                     res = curdir
 
-                tempSubdir = UtilMgr.deepcopy(subdir)
+                tempSubdir = dict(subdir)
                 for val in sorted(list(subdir), reverse=True):
                     cname = ""
 
@@ -132451,9 +132551,9 @@ Key Value List:
                                     execTime = instance["execTime"]
                                     waitTime = instance["waitTime"]
                                     execPer = (
-                                        execTime / (execTime + waitTime)
+                                        float(execTime) / (execTime + waitTime)
                                     ) * 100
-                                    totalTime = ttime * (100 / execPer)
+                                    totalTime = ttime * (100.0 / execPer)
                                     dtime = long(totalTime - ttime)
                                     if dtime:
                                         dtimestr = convNum(dtime)
@@ -132528,7 +132628,7 @@ Key Value List:
                                 path = "%s/%s" % (SysMgr.procPath, pid)
                                 ioBuf = procMgr.saveTaskData(path, pid, "io")
                                 if not ioBuf:
-                                    return
+                                    return statstr
 
                                 instance[pid]["io"] = {}
 
@@ -132589,9 +132689,7 @@ Key Value List:
                             thrList = taskMgr.procData[pid]["tids"]
 
                             if thrList:
-                                missList = set(map(str, thrList)) - set(
-                                    tempRoot
-                                )
+                                missList = set(map(str, thrList)) - set(root)
                                 if missList:
                                     missMark = True
                         else:
@@ -132879,8 +132977,14 @@ Key Value List:
 
         if SysMgr.jsonEnable:
             SysMgr.jsonData.setdefault("general", {})
-            SysMgr.jsonData["general"]["gpu"] = {}
-            jsonData = SysMgr.jsonData["general"]["gpu"]
+            prevGpu = SysMgr.jsonData["general"].get("gpu")
+            if isinstance(prevGpu, dict):
+                jsonData = prevGpu
+            else:
+                SysMgr.jsonData["general"]["gpu"] = (
+                    {"list": prevGpu} if prevGpu else {}
+                )
+                jsonData = SysMgr.jsonData["general"]["gpu"]
         else:
             jsonData = {}
 
@@ -132934,11 +133038,17 @@ Key Value List:
                     stderr=_sp.PIPE,
                 )
                 try:
-                    _stdout, _ = _proc.communicate(timeout=3)
-                    raw = _stdout.decode(errors="replace").splitlines()
-                except _sp.TimeoutExpired:
-                    _proc.kill()
-                    _proc.communicate()
+                    if sys.version_info >= (3, 3):
+                        _stdout, _ = _proc.communicate(timeout=3)
+                    else:
+                        _stdout, _ = _proc.communicate()
+                    raw = UtilMgr.safeDecode(_stdout).splitlines()
+                except Exception:
+                    try:
+                        _proc.kill()
+                        _proc.communicate()
+                    except Exception:
+                        pass
                     raw = []
             except SystemExit:
                 sys.exit(0)
