@@ -188836,6 +188836,19 @@ class Debugger(object):
 
         alignSize = sizeof(c_longdouble)
 
+        if self.arch == "x64":
+            if num < 0 or num >= 16:
+                return None
+            offset = addressof(self.fpregs.xmm_space) + (num * 16)
+            count = long(16 / sizeof(ftype))
+            return cast(offset, POINTER(ftype * count)).contents[0]
+        elif self.arch == "aarch64":
+            if num < 0 or num >= 32:
+                return None
+            offset = addressof(self.fpregs.vregs) + (num * 16)
+            count = long(16 / sizeof(ftype))
+            return cast(offset, POINTER(ftype * count)).contents[0]
+
         length = long(sizeof(self.fpregs) / alignSize)
         buf = cast(byref(self.fpregs), POINTER(c_longdouble * length)).contents
 
@@ -188857,6 +188870,14 @@ class Debugger(object):
                 _fields_ = (
                     ("f", c_uint64 * 32),  # f0-f31 (64-bit each, D-extension)
                     ("fcsr", c_uint32),
+                )
+            elif self.arch == "aarch64":
+                # Linux AArch64 user_fpsimd_state (528 bytes)
+                _fields_ = (
+                    ("vregs", c_uint64 * 64),  # 32 x 128-bit SIMD/FP regs
+                    ("fpsr", c_uint32),
+                    ("fpcr", c_uint32),
+                    ("__pad", c_uint64),
                 )
             elif self.arch.endswith("64"):
                 _fields_ = (
@@ -189666,7 +189687,30 @@ typedef struct {
     def getIovec(self, reg):
         return self.iovec(iov_base=addressof(reg), iov_len=sizeof(reg))
 
+    def _closeFds(self):
+        memFd = getattr(self, "memFd", None)
+        if memFd and memFd is not False:
+            try:
+                os.close(memFd)
+            except SystemExit:
+                sys.exit(0)
+            except:
+                pass
+            self.memFd = None
+
+        for attr in ("statFd", "jmapFd", "stackFd", "kernelFd"):
+            fd = getattr(self, attr, None)
+            if fd:
+                try:
+                    fd.close()
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    pass
+                setattr(self, attr, None)
+
     def __del__(self, stop=False):
+        self._closeFds()
         if not self.attached:
             return
         elif not self.isAlive():
@@ -190186,11 +190230,12 @@ typedef struct {
 
         return tuple(map(lambda x: -1 if c_int(x).value == -1 else x, ret))
 
-    def writeArgs(self, argList):
+    def writeArgs(self, argList, syscall=None):
         if not argList:
             return
 
         arch = self.arch
+        useSyscall = (self.mode == "syscall") if syscall is None else syscall
 
         if arch == "aarch64":
             regs = ("x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7")
@@ -190199,7 +190244,7 @@ typedef struct {
                 "rdi",
                 "rsi",
                 "rdx",
-                "r10" if self.mode == "syscall" else "rcx",
+                "r10" if useSyscall else "rcx",
                 "r8",
                 "r9",
             )
@@ -192295,7 +192340,7 @@ typedef struct {
             elfObj = None
 
             if sfaddr:
-                elfData = self.readMem(sfaddr, sfsize, retWord=True)
+                elfData = self.readMem(sfaddr, sfsize)
                 memFd = MemoryFile(name=fname, data=elfData)
                 elfObj = ElfAnalyzer(path=fname, fd=memFd, debug=printJitObj)
 
@@ -192321,12 +192366,9 @@ typedef struct {
             for n, v in elfObj.attr.items():
                 if n in ("symTable", "dynsymTable"):
                     symInfo = origElfObj.attr.get(n, {})
-                    for sym, attrs in sorted(
-                        v.items(), key=lambda x: x[1]["value"]
-                    ):
-                        if not sym:
-                            continue
-                        symInfo.update(v)
+                    for sym, attrs in v.items():
+                        if sym:
+                            symInfo[sym] = attrs
                     origElfObj.attr[n] = symInfo
                 elif n in ("dwarf", "dwarfsymTable"):
                     dwarfInfo = origElfObj.attr.get(n, {})
@@ -192502,7 +192544,7 @@ typedef struct {
             fname = self.getFileFromMap(sfaddr, inc=True)
             fname = fname + "(%s)" % hex(sfaddr) if fname else "JIT"
 
-            elfData = self.readMem(sfaddr, sfsize, retWord=True)
+            elfData = self.readMem(sfaddr, sfsize)
             memFd = MemoryFile(name=fname, data=elfData)
             elfObj = ElfAnalyzer(path=fname, fd=memFd, debug=False)
             if elfObj:
@@ -193106,6 +193148,8 @@ typedef struct {
 
                 # load original data from storage #
                 origWord = self.loadInst(fname, offset)
+                if not origWord:
+                    return False
 
             filterCmd = []
             if cmd:
@@ -193159,7 +193203,7 @@ typedef struct {
 
         # WARN: this code may cause SIGTRAP fault for other tasks #
         ret = self.writeMem(addr, inst, skipCheck=True)
-        if ret < 0:
+        if ret is None or ret < 0:
             if self.isAlive():
                 reason = "because of remote write failure"
             else:
@@ -193760,7 +193804,7 @@ typedef struct {
             return None
         setattr(self.regs, self.retreg, func)
 
-        self.writeArgs(args)
+        self.writeArgs(args, syscall=False)
 
         if self.arch in ("arm", "aarch64"):
             self.setLR(0)
@@ -193864,7 +193908,7 @@ typedef struct {
 
         args, freelist = self.convRemoteArgs(args)
 
-        self.writeArgs([sysid] + args)
+        self.writeArgs([sysid] + args, syscall=True)
 
         addr = self.getSyscallAddr()
         if not addr:
@@ -193883,7 +193927,7 @@ typedef struct {
 
         if not self.updateRegs():
             return -1
-        self.writeArgs(args)
+        self.writeArgs(args, syscall=True)
         self.setRegs()
 
         self.ptrace(self.syscallCmd)
@@ -194007,7 +194051,7 @@ typedef struct {
         if check:
             cnt = 1000
             while 1:
-                ret = self.ptrace(self.contCmd, 0, sig)
+                ret = self.ptrace(self.contCmd, 0, sig, pid=pid)
                 if ret == 0:
                     return 0
 
@@ -194025,7 +194069,7 @@ typedef struct {
 
                 time.sleep(0.001)
 
-        ret = self.ptrace(self.contCmd, 0, sig)
+        ret = self.ptrace(self.contCmd, 0, sig, pid=pid)
         if ret != 0:
             SysMgr.printWarn(
                 "failed to continue %s(%s) because %s"
@@ -194041,14 +194085,7 @@ typedef struct {
 
         self.attached = False
 
-        if self.memFd and self.memFd is not False:
-            try:
-                os.close(self.memFd)
-            except SystemExit:
-                sys.exit(0)
-            except:
-                pass
-            self.memFd = None
+        self._closeFds()
 
         while 1:
             ret = self.ptrace(self.detachCmd, pid=pid)
@@ -194136,6 +194173,28 @@ typedef struct {
             )
             return None
 
+        if not skipCheck:
+            if UtilMgr.isNumber(data):
+                wordBytes = UtilMgr.convWord2Str(
+                    UtilMgr.convStr2Num(data), wordSize
+                )
+                if not wordBytes:
+                    return -1
+                cnt = size if size > 1 else 1
+                data = wordBytes * cnt
+                size = wordSize * cnt
+            elif UtilMgr.isString(data):
+                data = UtilMgr.encodeStr(data)
+            elif not isinstance(data, bytes):
+                SysMgr.printErr(
+                    (
+                        "failed to recognize data to write because "
+                        "%s type is not supported"
+                    )
+                    % type(data)
+                )
+                return -1
+
         if size == 0 or size > len(data):
             size = len(data)
 
@@ -194175,7 +194234,7 @@ typedef struct {
 
                 try:
                     lbuf = (c_char * size)()
-                    memmove(byref(lbuf), data, len(data))
+                    memmove(byref(lbuf), data, size)
                     liov = (self.iovec * 1)()[0]
                     liov.iov_base = cast(lbuf, c_void_p)
                     liov.iov_len = size
@@ -194366,7 +194425,12 @@ typedef struct {
                     )
             if self.memFd:
                 try:
-                    return os.pread(self.memFd, size, int(addr))
+                    data = os.pread(self.memFd, size, int(addr))
+                    if not data:
+                        return None
+                    if retWord:
+                        return UtilMgr.convStr2Word(data, wordSize)
+                    return data
                 except SystemExit:
                     sys.exit(0)
                 except OSError as e:
@@ -194575,8 +194639,9 @@ typedef struct {
             except:
                 if string:
                     ret += string
+                    addr += len(string)
 
-                if len(ret) > SysMgr.PAGESIZE:
+                if len(string) < chunk or len(ret) > SysMgr.PAGESIZE:
                     return ret
 
     def readMultiMsgHdr(self, addr, vlen):
@@ -194605,6 +194670,8 @@ typedef struct {
         paddr = cast(addr, c_void_p).value
 
         pobj = self.readMem(addr, sizeof(self.io_uring_params))
+        if not pobj:
+            return None
         pobj = cast(pobj, self.io_uring_params_ptr)
 
         params = {
@@ -194650,6 +194717,8 @@ typedef struct {
             iov[idx] = {}
 
             iovobj = self.readMem(iovaddr + offset, sizeof(self.iovec))
+            if not iovobj:
+                break
             iovobj = cast(iovobj, self.iovec_ptr)
 
             iovobjlen = long(iovobj.contents.iov_len)
@@ -194763,6 +194832,8 @@ typedef struct {
                 offset = idx * sizeof(self.iovec)
 
                 iovobj = self.readMem(iovaddr + offset, sizeof(self.iovec))
+                if not iovobj:
+                    break
                 iovobj = cast(iovobj, self.iovec_ptr)
 
                 iovobjlen = long(iovobj.contents.iov_len)
@@ -194827,6 +194898,8 @@ typedef struct {
             msginfo["msg_control"]["addr"] = control
         elif controllen >= sizeof(self.cmsghdr):
             control = self.readMem(header.contents.msg_control, controllen)
+            if not control:
+                return msginfo
             controlobj = cast(control, self.cmsghdr_ptr)
 
             if not controlobj:
@@ -194849,21 +194922,19 @@ typedef struct {
             except:
                 msginfo["msg_control"]["cmsg_type"] = cmsgtype
 
-            datasize = controllen - cmsglen
+            datasize = min(cmsglen, controllen) - sizeof(self.cmsghdr)
             if datasize > 0:
+                cmsgdata = bytes()
                 try:
-                    cmsgdata = bytes()
                     cmsgdata = self.readMem(
                         header.contents.msg_control + sizeof(self.cmsghdr),
                         datasize,
                     )
 
-                    if len(cmsgdata) == 4:
+                    if cmsgdata and len(cmsgdata) == 4:
                         cmsgdata = struct.unpack("I", cmsgdata)[0]
-                    elif len(cmsgdata) == 8:
+                    elif cmsgdata and len(cmsgdata) == 8:
                         cmsgdata = struct.unpack("Q", cmsgdata)[0]
-                    else:
-                        raise Exception()
                 except:
                     pass
                 finally:
@@ -195729,7 +195800,7 @@ typedef struct {
                     totalCnt += cnt
                     nrSamples += cnt
 
-                if btSamplePer or ltSamplePer:
+                if (btSamplePer or ltSamplePer) and totalCnt > 0:
                     for x in list(callList):
                         per = callList[x] / totalCnt * 100
 
@@ -195805,7 +195876,9 @@ typedef struct {
                     else {}
                 )
                 titleLines += metaData.get("titleLines", [])
-                profinfo += metaData.get("profinfo", "")
+                profinfo += metaData.get("profInfo") or metaData.get(
+                    "profinfo", ""
+                )
 
                 if diff:
                     sampleSetList.append(sampleDict)
@@ -195881,7 +195954,7 @@ typedef struct {
             if "SCALESAMPLE" in SysMgr.environList:
                 origTotal = sum(list(orig.values()))
                 newTotal = sum(list(new.values()))
-                scaleVal = newTotal / float(origTotal)
+                scaleVal = newTotal / float(origTotal) if origTotal > 0 else 1
             else:
                 scaleVal = 1
 
@@ -196471,7 +196544,12 @@ typedef struct {
                     call = call.rsplit("[", 1)[0]
 
                 if hasCallFilter:
-                    func, path = call.rstrip("]").rsplit("[", 1)
+                    parts = call.rstrip("]").rsplit("[", 1)
+                    func, path = (
+                        (parts[0], parts[1])
+                        if len(parts) == 2
+                        else (parts[0], "")
+                    )
                     if targetFunc and not UtilMgr.isValidStr(func, targetFunc):
                         continue
                     elif exceptFunc and UtilMgr.isValidStr(func, exceptFunc):
@@ -196634,112 +196712,118 @@ typedef struct {
                 _m = re.match(r"[\d,]+", after_cnt.strip())
                 return long(_m.group().replace(",", "")) if _m else 0
 
-        for line in fd:
-            if needDecode:
-                line = UtilMgr.safeDecode(line)
-            elif isinstance(line, bytes):
-                return samples, title
-
-            # get system info #
-            try:
-                if not SysMgr.sysinfoBuffer and line.startswith(
-                    "[System General Info]"
-                ):
-                    infoBuf = ""
-                elif infoBuf is not None:
-                    if line.startswith("["):
-                        # store the completed system-info block #
-                        SysMgr.sysinfoBuffer = infoBuf
-                        infoBuf = None
-                        continue
-                    elif line in (oneLine, twoLine):
-                        continue
-                    else:
-                        if not line.endswith("\n"):
-                            line += "\n"
-                        infoBuf += line
-                        continue
-            except SystemExit:
-                sys.exit(0)
-            except:
-                SysMgr.printWarn(
-                    "failed to read system info from '%s'" % fd.name,
-                    reason=True,
-                )
-
-            if (
-                context
-                and line.startswith("[")
-                and not line.startswith(
-                    ("[Top ", "[Trace ", "[Fperf ", "[Call ")
-                )
-            ):
-                # a different section (e.g. Detailed Statistics) started #
-                return samples, title
-            elif line.startswith(("[Top ", "[Trace ", "[Fperf ", "[Call ")):
-                if " Summary]" not in line or context:
+        try:
+            for line in fd:
+                if needDecode:
+                    line = UtilMgr.safeDecode(line)
+                elif isinstance(line, bytes):
                     return samples, title
 
-                title = line.strip()
-                context = "start"
-                continue
-            elif context is None:
-                continue
+                # get system info #
+                try:
+                    if not SysMgr.sysinfoBuffer and line.startswith(
+                        "[System General Info]"
+                    ):
+                        infoBuf = ""
+                    elif infoBuf is not None:
+                        if line.startswith("["):
+                            # store the completed system-info block #
+                            SysMgr.sysinfoBuffer = infoBuf
+                            infoBuf = None
+                            continue
+                        elif line in (oneLine, twoLine):
+                            continue
+                        else:
+                            if not line.endswith("\n"):
+                                line += "\n"
+                            infoBuf += line
+                            continue
+                except SystemExit:
+                    sys.exit(0)
+                except:
+                    SysMgr.printWarn(
+                        "failed to read system info from '%s'" % fd.name,
+                        reason=True,
+                    )
 
-            sline = line.split("|")
+                if (
+                    context
+                    and line.startswith("[")
+                    and not line.startswith(
+                        ("[Top ", "[Trace ", "[Fperf ", "[Call ")
+                    )
+                ):
+                    # a different section (e.g. Detailed Statistics) started #
+                    return samples, title
+                elif line.startswith(("[Top ", "[Trace ", "[Fperf ", "[Call ")):
+                    if " Summary]" not in line or context:
+                        return samples, title
 
-            # last call #
-            if len(sline) == 2:
-                per = sline[0].strip()
-                if not per[0].isdigit():
+                    title = line.strip()
+                    context = "start"
+                    continue
+                elif context is None:
                     continue
 
-                string = sline[1].lstrip()
-                # backtraces #
-                if string.startswith("<-"):
-                    last = string.split("<Cnt: ")
-                    if not stack:
-                        stack = main
+                sline = line.split("|")
+
+                # last call #
+                if len(sline) == 2:
+                    per = sline[0].strip()
+                    if not per or not per[0].isdigit():
+                        continue
+
+                    string = sline[1].lstrip()
+                    # backtraces #
+                    if string.startswith("<-"):
+                        last = string.split("<Cnt: ")
+                        if not stack:
+                            stack = main
+                        if len(last) == 2:
+                            stack = "%s %s" % (stack, last[0].strip())
+                            count = _extractWeight(last[1])
+                            samples.setdefault(stack, 0)
+                            samples[stack] += count
+                            stack = ""
+                        else:
+                            stack = "%s %s" % (stack, last[0].strip())
+                    # PC #
+                    else:
+                        # no backtrace call #
+                        if not onlybt and stack:
+                            samples.setdefault(stack, 0)
+                            samples[stack] += mainCnt
+
+                        last = string.split("<Cnt: ")
+                        if len(last) < 2:
+                            stack = ""
+                            continue
+                        stack = last[0].strip()
+                        mainCnt = _extractWeight(last[1])
+                        main = stack
+
+                # backtrace #
+                elif line.lstrip().startswith("<-"):
+                    last = line.split("<Cnt: ")
+                    stack = "%s %s" % (stack, last[0].strip())
                     if len(last) == 2:
-                        stack = "%s %s" % (stack, last[0].strip())
                         count = _extractWeight(last[1])
                         samples.setdefault(stack, 0)
                         samples[stack] += count
                         stack = ""
-                    else:
-                        stack = "%s %s" % (stack, last[0].strip())
-                # PC #
-                else:
-                    # no backtrace call #
-                    if not onlybt and stack:
-                        samples.setdefault(stack, 0)
-                        samples[stack] += mainCnt
 
-                    last = string.split("<Cnt: ")
-                    if len(last) < 2:
-                        stack = ""
-                        continue
-                    stack = last[0].strip()
-                    mainCnt = _extractWeight(last[1])
-                    main = stack
-
-            # backtrace #
-            elif line.lstrip().startswith("<-"):
-                last = line.split("<Cnt: ")
-                stack = "%s %s" % (stack, last[0].strip())
-                if len(last) == 2:
-                    count = _extractWeight(last[1])
+                # no backtrace #
+                elif not onlybt and stack:
                     samples.setdefault(stack, 0)
-                    samples[stack] += count
+                    samples[stack] += mainCnt
                     stack = ""
 
-            # no backtrace #
-            elif not onlybt and stack:
-                samples.setdefault(stack, 0)
-                samples[stack] += mainCnt
-                stack = ""
-
-        return samples, title
+            return samples, title
+        finally:
+            try:
+                fd.close()
+            except:
+                pass
 
     @staticmethod
     def updateCommFlag(flag=True):
@@ -199054,10 +199138,13 @@ typedef struct {
         if update:
             self.getStack()
 
-        if not self.stack or not self.startStack <= addr <= self.endStack:
-            return self.readWord(addr)
-
         offset = addr - self.startStack
+        if (
+            not self.stack
+            or offset < 0
+            or offset + ConfigMgr.wordSize > len(self.stack)
+        ):
+            return self.readWord(addr)
 
         word = self.stack[offset : offset + ConfigMgr.wordSize]
         return struct.unpack("Q" if ConfigMgr.wordSize == 8 else "I", word)[0]
@@ -199461,8 +199548,8 @@ typedef struct {
             if pcIdx in recovered:
                 return getattr(self.regs, self.archRegList[pcIdx])
         elif self.isAARCH64:
-            # 39-bit Virtual Addressing for AARCH64 #
-            return self.lr & 0x7FFFFFFFFF
+            # Strip 8-bit TBI tag (preserves 39/48/52-bit user VA) #
+            return self.lr & 0x00FFFFFFFFFFFFFF
         elif self.arch in ("riscv64", "arm"):
             return self.lr
 
@@ -199511,7 +199598,7 @@ typedef struct {
                         pass
 
                 if dumpStack:
-                    nextFp = self.getWordFromStack(targetAddr)
+                    nextFp = self.getWordFromStack(nextFp)
                 else:
                     nextFp = self.readWord(nextFp)
 
@@ -199576,9 +199663,10 @@ typedef struct {
         return self.convAddrList(btList)
 
     def getBacktrace_AARCH64(self, limit=32, cur=False, dumpStack=False):
-        # 39-bit Virtual Addressing for AARCH64 #
-        nextFp = self.fp & 0x7FFFFFFFFF
-        nextLr = self.lr & 0x7FFFFFFFFF
+        # Strip 8-bit TBI tag (preserves 39/48/52-bit user VA) #
+        vaMask = 0x00FFFFFFFFFFFFFF
+        nextFp = self.fp & vaMask
+        nextLr = self.lr & vaMask
 
         # skip invalid initial LR (below mmap_min_addr = 0x10000) #
         if nextLr and nextLr >= 0x10000:
@@ -199627,9 +199715,9 @@ typedef struct {
                 else:
                     nextFp = self.readWord(nextFp)
 
-                # 39-bit Virtual Addressing for AARCH64 #
-                nextLr &= 0x7FFFFFFFFF
-                nextFp &= 0x7FFFFFFFFF
+                # Strip 8-bit TBI tag (preserves 39/48/52-bit user VA) #
+                nextLr &= vaMask
+                nextFp &= vaMask
 
                 if nextFp <= 0:
                     break
@@ -200374,8 +200462,15 @@ typedef struct {
             return
 
         reins = ret[2]
+        origSym = (
+            sym[: -len(Debugger.RETSTR)]
+            if sym.endswith(Debugger.RETSTR)
+            else sym
+        )
         if not reins or (
-            isRetBp and sym.endswith(Debugger.RETSTR) and sym in self.entryTime
+            isRetBp
+            and sym.endswith(Debugger.RETSTR)
+            and origSym not in self.entryTime
         ):
             self.unlock(nrLock)
             return
@@ -200419,11 +200514,9 @@ typedef struct {
             printEnable = printEnable and SysMgr.printEnable
 
             SysMgr.blockSignal(act="block")
-
-            while 1:
+            try:
                 try:
                     self.handleBp(printStat=printEnable)
-                    break
                 except SystemExit:
                     sys.exit(0)
                 except Exception as ex:
@@ -200433,13 +200526,13 @@ typedef struct {
                         True,
                         reason=True,
                     )
-                    if type(ex).__name__ == "IOError":
+                    if isinstance(ex, OSError):
                         sys.exit(-1)
 
-            if self.cont(check=True) < 0:
-                sys.exit(-1)
-
-            SysMgr.blockSignal(act="unblock")
+                if self.cont(check=True) < 0:
+                    sys.exit(-1)
+            finally:
+                SysMgr.blockSignal(act="unblock")
         elif self.mode == "pycall":
             self.handlePycall()
 
@@ -201129,122 +201222,87 @@ typedef struct {
                     RESUME_CHECK_OPCODE = 207
 
             table_addr = None
+            table_raw = None
 
-            # Method 1: RIP-relative LEA (PIE binary, Python 3.14+)
-            for i in range(min(len(code) - 7, 2048)):
-                b0 = code[i]
-                if b0 not in (0x48, 0x4C, 0x49, 0x4D):
-                    continue
-                if code[i + 1] != 0x8D:
-                    continue
-                if (
-                    code[i + 2] & 0xC7
-                ) != 0x05:  # mod=00, rm=101 → RIP-relative
-                    continue
-                disp = struct.unpack_from("<i", code, i + 3)[0]
-                table_candidate = my_eval_ptr + i + 7 + disp
-                if table_candidate <= my_eval_ptr + len(code):
-                    continue
-                try:
-                    _mfd = os.open("/proc/self/mem", os.O_RDONLY)
-                    try:
-                        all_raw = os.pread(_mfd, 256 * 8, table_candidate)
-                    finally:
-                        os.close(_mfd)
-                    if len(all_raw) < 256 * 8:
-                        continue
-                    resume_addr = struct.unpack_from(
-                        "<Q", all_raw, RESUME_OPCODE * 8
-                    )[0]
-                    if not (0 < resume_addr - my_eval_ptr < 8 * 1024 * 1024):
-                        continue
-                    n_valid = sum(
-                        1
-                        for op in range(256)
-                        if 0
-                        < struct.unpack_from("<Q", all_raw, op * 8)[0]
-                        - my_eval_ptr
-                        < 8 * 1024 * 1024
-                    )
-                    if n_valid >= 100:
-                        table_addr = table_candidate
-                        break
-                except Exception:
-                    continue
+            _mfd = None
+            try:
+                _mfd = os.open("/proc/self/mem", os.O_RDONLY)
 
-            # Method 2: absolute JMP (non-PIE binary, Python 3.12-3.13)
-            # Matches: [REX] ff 24 <SIB(scale=8,base=none)> <disp32>
-            if table_addr is None:
-                for i in range(len(code) - 10):
-                    rex = 0
-                    off = i
-                    if code[i] in (
-                        0x41,
-                        0x42,
-                        0x43,
-                        0x45,
-                        0x46,
-                        0x47,
-                        0x49,
-                        0x4A,
-                        0x4B,
-                        0x4D,
-                        0x4E,
-                        0x4F,
-                    ):
-                        rex = code[i]
-                        off = i + 1
-                    if off + 5 >= len(code):
-                        break
-                    if code[off] != 0xFF or code[off + 1] != 0x24:
-                        continue
-                    sib = code[off + 2]
-                    scale = (sib >> 6) & 0x03
-                    base = sib & 0x07
-                    if scale != 3 or base != 5:  # scale=8, base=none (disp32)
-                        continue
-                    disp = struct.unpack_from("<i", code, off + 3)[0]
-                    table_candidate = c_uint64(disp).value
+                def _checkTableCandidate(cand):
                     try:
-                        _mfd = os.open("/proc/self/mem", os.O_RDONLY)
-                        try:
-                            all_raw = os.pread(_mfd, 256 * 8, table_candidate)
-                        finally:
-                            os.close(_mfd)
-                        if len(all_raw) < 256 * 8:
-                            continue
-                        resume_addr = struct.unpack_from(
-                            "<Q", all_raw, RESUME_OPCODE * 8
+                        raw = os.pread(_mfd, 256 * 8, cand)
+                        if len(raw) < 256 * 8:
+                            return None
+                        raddr = struct.unpack_from(
+                            "<Q", raw, RESUME_OPCODE * 8
                         )[0]
-                        if not (
-                            0 < resume_addr - my_eval_ptr < 8 * 1024 * 1024
-                        ):
-                            continue
+                        if not (0 < raddr - my_eval_ptr < 8 * 1024 * 1024):
+                            return None
                         n_valid = sum(
                             1
                             for op in range(256)
                             if 0
-                            < struct.unpack_from("<Q", all_raw, op * 8)[0]
+                            < struct.unpack_from("<Q", raw, op * 8)[0]
                             - my_eval_ptr
                             < 8 * 1024 * 1024
                         )
                         if n_valid >= 100:
-                            table_addr = table_candidate
-                            break
+                            return raw
                     except Exception:
-                        continue
+                        pass
+                    return None
 
-            if table_addr is not None:
-                try:
-                    _mfd = os.open("/proc/self/mem", os.O_RDONLY)
+                # Method 1: RIP-relative LEA (PIE binary, Python 3.14+)
+                for i in range(min(len(code) - 7, 2048)):
+                    if code[i] not in (0x48, 0x4C, 0x49, 0x4D):
+                        continue
+                    if code[i + 1] != 0x8D:
+                        continue
+                    if (
+                        code[i + 2] & 0xC7
+                    ) != 0x05:  # mod=00, rm=101 → RIP-relative
+                        continue
+                    disp = struct.unpack_from("<i", code, i + 3)[0]
+                    table_candidate = my_eval_ptr + i + 7 + disp
+                    if table_candidate <= my_eval_ptr + len(code):
+                        continue
+                    raw = _checkTableCandidate(table_candidate)
+                    if raw is not None:
+                        table_addr = table_candidate
+                        table_raw = raw
+                        break
+
+                # Method 2: absolute JMP (non-PIE binary, Python 3.12-3.13)
+                # Matches: [REX] ff 24 <SIB(scale=8,base=none)> <disp32>
+                if table_addr is None:
+                    pos = 0
+                    code_len = len(code)
+                    while pos < code_len - 6:
+                        off = code.find(b"\xff\x24", pos)
+                        if off < 0 or off + 7 > code_len:
+                            break
+                        pos = off + 1
+                        sib = code[off + 2]
+                        if (sib >> 6) != 3 or (sib & 0x07) != 5:
+                            continue
+                        disp = struct.unpack_from("<i", code, off + 3)[0]
+                        table_candidate = c_uint64(disp).value
+                        raw = _checkTableCandidate(table_candidate)
+                        if raw is not None:
+                            table_addr = table_candidate
+                            table_raw = raw
+                            break
+            except Exception:
+                pass
+            finally:
+                if _mfd is not None:
                     try:
-                        all_raw = os.pread(_mfd, 256 * 8, table_addr)
-                    finally:
                         os.close(_mfd)
-                    if len(all_raw) < 256 * 8:
-                        return []
-                except Exception:
-                    return []
+                    except Exception:
+                        pass
+
+            if table_addr is not None and table_raw is not None:
+                all_raw = table_raw
 
                 results = []
 
@@ -201429,11 +201487,16 @@ typedef struct {
                 nextp = 0
 
             elif sys.version_info >= (3, 13):
-                gil_holder_off = self.pyGilHolderOff or 7760
-                tstate_current = self.readMem(addr + gil_holder_off)
-                if not tstate_current:
-                    break
-                tstate_current = struct.unpack("Q", tstate_current)[0]
+                if nextTstate311:
+                    tstate_current = nextTstate311
+                else:
+                    gil_holder_off = self.pyGilHolderOff or 7760
+                    tstate_current = self.readMem(addr + gil_holder_off)
+                    if not tstate_current:
+                        break
+                    tstate_current = struct.unpack("Q", tstate_current)[0]
+                    if not tstate_current:
+                        break
 
                 # read frame data #
                 # Python 3.13 PyThreadState layout (verified offsets):
@@ -201491,13 +201554,19 @@ typedef struct {
                 ) = struct.unpack(sigstr, PyThreadState)
 
                 framep = current_frame
+                nextTstate311 = nextp
 
             elif sys.version_info >= (3, 12):
                 # get addr for PyThreadState head (interp._gil.last_holder._value) #
-                tstate_current = self.readMem(addr + 1048)
-                if not tstate_current:
-                    break
-                tstate_current = struct.unpack("Q", tstate_current)[0]
+                if nextTstate311:
+                    tstate_current = nextTstate311
+                else:
+                    tstate_current = self.readMem(addr + 1048)
+                    if not tstate_current:
+                        break
+                    tstate_current = struct.unpack("Q", tstate_current)[0]
+                    if not tstate_current:
+                        break
 
                 sigstr = "QQQiiiiiiiQQQQQQQQiQLLiQQQiQQQQQQQQ"
                 dsize = struct.calcsize(sigstr)
@@ -201543,8 +201612,13 @@ typedef struct {
                     datastack_limit,
                 ) = struct.unpack(sigstr, PyThreadState)
 
+                if not cframe:
+                    break
                 framep = self.readMem(cframe, 8)
+                if not framep:
+                    break
                 framep = struct.unpack("Q", framep)[0]
+                nextTstate311 = nextp
 
             elif sys.version_info >= (3, 11):
                 """addr is a PyInterpreterState ptr only on the first pass; on later passes it is the next
@@ -201605,7 +201679,11 @@ typedef struct {
                     on_delete_data,
                 ) = struct.unpack(sigstr, PyThreadState)
 
+                if not cframe:
+                    break
                 framep = self.readMem(cframe + 8, 8)
+                if not framep:
+                    break
                 framep = struct.unpack("Q", framep)[0]
 
                 # continue the walk from the next thread state #
@@ -201613,6 +201691,8 @@ typedef struct {
 
             elif sys.version_info >= (3, 7):
                 tstate_head = self.readMem(addr + 8)
+                if not tstate_head:
+                    break
 
                 PyThreadState = struct.unpack("Q", tstate_head)[0]
                 if PyThreadState == 0:
@@ -202192,10 +202272,10 @@ typedef struct {
 
         if sys.version_info >= (3, 12):
             pystr = self.readMem(addr + 40, ob_size)
-            return pystr.decode() if pystr else "?"
+            return pystr.decode("utf-8", errors="replace") if pystr else "?"
         elif sys.version_info >= (3, 0):
             pystr = self.readMem(addr + 48, ob_size)
-            return pystr.decode() if pystr else "?"
+            return pystr.decode("utf-8", errors="replace") if pystr else "?"
         else:
             return self.readMem(addr + 36, ob_size)
 
@@ -202266,7 +202346,7 @@ typedef struct {
             if not self.prevPySym:
                 return
 
-            sym = sym.rstrip(Debugger.RETSTR)
+            sym = sym[: -len(Debugger.RETSTR)]
             if sym not in self.entryTime:
                 return
         else:
@@ -202327,7 +202407,12 @@ typedef struct {
                     """rbx = next_instr, which points PAST the RESUME opcode after dispatch increments it. Opcode
                     validation is skipped; the RESUME handler is only reachable via opcode 149 dispatch.
                     """
-                    pass
+                    _cur_instr = 0
+                    _valid_opc = ()
+                if _cur_instr:
+                    _opc_raw = self.readMem(_cur_instr, 1)
+                    if _opc_raw and _opc_raw[0] not in _valid_opc:
+                        return
             elif self.pyResumeCheckAddr and addr == self.pyResumeCheckAddr:
                 # RESUME_CHECK handler: fired when RESUME specializes to RESUME_CHECK.
                 #   Python 3.12-3.13: opcode 207 (specialized form); rbp = frame (same as RESUME)
@@ -202426,7 +202511,8 @@ typedef struct {
             btstr = ""
             entry = self.entryTime[sym].pop()
             etime = self.vdiff - entry
-            elapsed = "/%.6f" % etime
+            elapsedRaw = "%.6f" % etime
+            elapsed = "/" + elapsedRaw
             if etime >= Debugger.pyElapsed:
                 elapsed = convColor(elapsed, "CYAN")
 
@@ -202449,7 +202535,7 @@ typedef struct {
                         tinfo if tinfo else "%s(%s)" % (self.comm, self.pid)
                     ),
                     "symbol": self.prevPySym,
-                    "elapsed": elapsed.lstrip("/"),
+                    "elapsed": elapsedRaw,
                     "file": self.prevPyFile,
                     "line": self.prevPyLine,
                 }
@@ -202863,9 +202949,8 @@ typedef struct {
         return name in ConfigMgr.SYSCALL_DEFFERABLE_RET
 
     def addTimeline(self, isIntval, sym, bts, gid=-1, sid=-1, diff=0):
-        if (
-            not Debugger.envFlags["TIMELINE"]
-            or not Debugger.envFlags["INTERCALL"]
+        if not Debugger.envFlags["TIMELINE"] or (
+            isIntval and not Debugger.envFlags["INTERCALL"]
         ):
             return
 
@@ -203073,7 +203158,7 @@ typedef struct {
 
         nrSyscall = self.getNrSyscall()
 
-        if nrSyscall >= len(ConfigMgr.sysList):
+        if nrSyscall >= len(self.sysList):
             return
         elif SysMgr.syscallList and nrSyscall not in SysMgr.syscallList:
             return
@@ -203488,6 +203573,15 @@ typedef struct {
             return stat
 
     def getStatList(self, retstr=False, status=False, proc=False):
+        if (
+            getattr(self, "statFd", None)
+            and getattr(self, "_statFdProc", None) != bool(proc)
+        ):
+            try:
+                self.statFd.close()
+            except:
+                pass
+            self.statFd = None
         try:
             self.statFd.seek(0)
             stat = self.statFd.read()
@@ -203506,6 +203600,7 @@ typedef struct {
                     threadPath,
                 )
                 self.statFd = open(statPath, "r")
+                self._statFdProc = bool(proc)
                 stat = self.statFd.read()
             except SystemExit:
                 sys.exit(0)
@@ -203520,7 +203615,7 @@ typedef struct {
             return stat
 
         try:
-            statItem = stat.split(") ", 1)[1]
+            statItem = stat.rsplit(") ", 1)[1]
             if status:
                 return statItem[0]
             else:
@@ -203563,7 +203658,7 @@ typedef struct {
             )
             return "0"
 
-        statList = stat.split(") ", 1)[1].split()
+        statList = stat.rsplit(") ", 1)[1].split()
 
         try:
             byteSize = long(statList[self.rssIdx - 2]) * SysMgr.PAGESIZE
@@ -203590,7 +203685,7 @@ typedef struct {
             )
             return [0, 0, 0]
 
-        statList = stat.split(") ", 1)[1].split()
+        statList = stat.rsplit(") ", 1)[1].split()
 
         utime = long(statList[self.utimeIdx - 2])
         stime = long(statList[self.stimeIdx - 2])
@@ -203637,7 +203732,7 @@ typedef struct {
 
         self.prevStat = stat
 
-        statList = stat.split(") ", 1)[1].split()
+        statList = stat.rsplit(") ", 1)[1].split()
         if not statList:
             return [0, 0, 0, ctime]
 
@@ -204085,11 +204180,13 @@ typedef struct {
         dobj.trace(mode=self.mode, multi=self.multi, initStatus=initStatus)
 
     def initValues(self, fork=True):
+        self._closeFds()
         self.pthreadid = 0
         self.comm = SysMgr.getComm(self.pid, cache=True)
         self.exe = SysMgr.getExeName(self.pid)
         self.start = self.last = time.time()
         self.statFd = None
+        self._statFdProc = None
         self.kernelFd = None
         self.prevStat = None
         self.pyLibPath = None
@@ -204217,8 +204314,11 @@ typedef struct {
         self.pyFrameCache = {}
 
         if (
-            not Debugger.tracerInstance
-            or Debugger.tracerInstance.pid != SysMgr.pid
+            Debugger.tracerInstance is not self
+            and (
+                not Debugger.tracerInstance
+                or Debugger.tracerInstance.pid != SysMgr.pid
+            )
         ):
             Debugger.tracerInstance = Debugger(SysMgr.pid, attach=False)
             Debugger.tracerInstance.initValues()
@@ -204462,8 +204562,10 @@ typedef struct {
                 elif self.isBreakMode or signalMode or statMode:
                     pass
                 elif instMode and self.skipInst > 0:
-                    for _ in xrange(self.skipInst):
+                    for _ in xrange(self.skipInst - 1):
                         self.ptrace(self.cmd)
+                        self.waitpid()
+                    self.ptrace(self.cmd)
                 else:
                     self.ptrace(self.cmd)
 
@@ -205118,10 +205220,12 @@ typedef struct {
 
             if origWord and instance._isBrkInst(origWord):
                 ret = instance.getSymbolInfo(addr)
-                fname = ret[1]
-                offset = long(ret[2], 16)
-                inst = instance.loadInst(fname, offset)
-                instance.writeMem(addr, inst, skipCheck=True)
+                if ret and len(ret) >= 3 and UtilMgr.isNumber(ret[2]):
+                    fname = ret[1]
+                    offset = long(ret[2], 16)
+                    inst = instance.loadInst(fname, offset)
+                    if inst:
+                        instance.writeMem(addr, inst, skipCheck=True)
 
         if tgid == instance.pid:
             origPrintFlag = SysMgr.printEnable
@@ -205208,18 +205312,13 @@ typedef struct {
                 offset = instance.mmapList[addr]["size"]
                 moffset = amap[maddr]["size"] << 10
                 mtotal = amap[maddr]["total"] << 10
-                if maddr > addr + offset:
+                if maddr >= addr + offset:
                     break
-                elif onlyRes:
-                    if addr <= maddr < maddr + moffset < addr + offset:
-                        addrList.append([maddr, moffset >> 10])
-                else:
-                    if maddr <= addr < addr + offset <= maddr + mtotal:
-                        addrList.append([addr, offset >> 10])
-                    elif addr <= maddr < maddr + mtotal <= addr + offset:
-                        addrList.append([maddr, mtotal >> 10])
-                    elif addr <= maddr < addr + offset <= maddr + mtotal:
-                        addrList.append([maddr, (addr + offset - maddr) >> 10])
+                end = maddr + (moffset if onlyRes else mtotal)
+                ovS = max(addr, maddr)
+                ovE = min(addr + offset, end)
+                if ovS < ovE:
+                    addrList.append([ovS, (ovE - ovS) >> 10])
             if not addrList:
                 instance.mmapList.pop(addr, None)
                 continue
@@ -205591,20 +205690,13 @@ typedef struct {
                     offset = instance.mmapList[addr]["size"]
                     moffset = amap[maddr]["size"] << 10
                     mtotal = amap[maddr]["total"] << 10
-                    if maddr > addr + offset:
+                    if maddr >= addr + offset:
                         break
-                    elif onlyRes:
-                        if addr <= maddr < maddr + moffset < addr + offset:
-                            addrList.append([maddr, moffset >> 10])
-                    else:
-                        if maddr <= addr < addr + offset <= maddr + mtotal:
-                            addrList.append([addr, offset >> 10])
-                        elif addr <= maddr < maddr + mtotal <= addr + offset:
-                            addrList.append([maddr, mtotal >> 10])
-                        elif addr <= maddr < addr + offset <= maddr + mtotal:
-                            addrList.append(
-                                [maddr, (addr + offset - maddr) >> 10]
-                            )
+                    end = maddr + (moffset if onlyRes else mtotal)
+                    ovS = max(addr, maddr)
+                    ovE = min(addr + offset, end)
+                    if ovS < ovE:
+                        addrList.append([ovS, (ovE - ovS) >> 10])
                 if not addrList:
                     instance.mmapList.pop(addr, None)
                     continue
@@ -206555,67 +206647,73 @@ typedef struct {
             SysMgr.printOpenErr(output)
             return 0
 
-        if "SAVEBITMAP" in SysMgr.environList:
-            pageSize = SysMgr.PAGESIZE
-            tsize = long((size + pageSize - 1) / pageSize)
+        try:
+            if "SAVEBITMAP" in SysMgr.environList:
+                pageSize = SysMgr.PAGESIZE
+                tsize = long((size + pageSize - 1) / pageSize)
 
-            table = [0] * tsize
+                table = [0] * tsize
 
-            for idx in range(tsize):
-                entry = PageAnalyzer.getPagemapEntry(
-                    self.pid, start + (idx * pageSize)
-                )
-                res = PageAnalyzer.isPresent(entry)
-                if res:
-                    table[idx] = 1
+                for idx in range(tsize):
+                    entry = PageAnalyzer.getPagemapEntry(
+                        self.pid, start + (idx * pageSize)
+                    )
+                    res = PageAnalyzer.isPresent(entry)
+                    if res:
+                        table[idx] = 1
 
-            btable = bytes(table)
-            fd.write(btable)
-            fd.close()
+                btable = bytes(table)
+                fd.write(btable)
+
+                if verb:
+                    fsize = UtilMgr.getFileSizeStr(output)
+
+                    SysMgr.printStat(
+                        "saved the bitmap data to '%s'%s successfully"
+                        % (output, fsize)
+                    )
+
+                return size
+
+            offset = start
+            chunk = UtilMgr.convUnit2Size("10MB")
+            origSize = size
+            total = 0
+
+            while size > 0:
+                if size < chunk:
+                    chunk = size
+                    size = 0
+                else:
+                    size -= chunk
+
+                buf = self.readMem(offset, chunk)
+                if not buf:
+                    break
+
+                fd.write(buf)
+
+                offset += chunk
+                total += len(buf)
+
+                if verb:
+                    UtilMgr.printProgress(total, origSize)
 
             if verb:
-                fsize = UtilMgr.getFileSizeStr(output)
+                UtilMgr.deleteProgress()
 
+            if verb:
                 SysMgr.printStat(
-                    "saved the bitmap data to '%s'%s successfully"
-                    % (output, fsize)
+                    "start writing dump data [%s] to %s"
+                    % (UtilMgr.convSize2Unit(total), output)
                 )
 
-            return size
-
-        offset = start
-        chunk = UtilMgr.convUnit2Size("10MB")
-        total = 0
-
-        while size > 0:
-            if size < chunk:
-                chunk = size
-                size = 0
-            else:
-                size -= chunk
-
-            buf = self.readMem(offset, chunk)
-
-            fd.write(buf)
-
-            if verb:
-                UtilMgr.printProgress(total, size)
-
-            offset += chunk
-            total += len(buf)
-
-        if verb:
-            UtilMgr.deleteProgress()
-
-        if verb:
-            SysMgr.printStat(
-                "start writing dump data [%s] to %s"
-                % (UtilMgr.convSize2Unit(total), output)
-            )
-
-        fd.close()
-
-        return total
+            return total
+        finally:
+            try:
+                fd.close()
+            except:
+                pass
 
     def ptraceEvent(self, reqList):
         option = 0
