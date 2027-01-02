@@ -7769,11 +7769,13 @@ class UtilMgr(object):
 
         return UtilMgr.checkMagicNum(path, fd, _check)
 
+    _RE_ALPHANUM = re.compile(r"([-+]?[0-9]+\.?[0-9]*)")
+
     @staticmethod
     def sort(l, val=None, reverse=False):
         convert = lambda text: float(text) if text.isdigit() else text
         alphanum = lambda key: [
-            convert(c) for c in re.split(r"([-+]?[0-9]+\.?[0-9]*)", key)
+            convert(c) for c in UtilMgr._RE_ALPHANUM.split(key)
         ]
 
         if isinstance(l, list):
@@ -9716,9 +9718,10 @@ class UtilMgr(object):
     @staticmethod
     def convTime(time, remainder=False, digits=2):
         try:
-            if not remainder:
+            if not remainder or digits <= 0:
                 raise Exception("integer")
-            remain = (".%0d" % (int(time * 100 % 100)))[: digits + 1]
+            frac = int((abs(float(time)) % 1.0) * (10 ** digits))
+            remain = (".%%0%dd" % digits) % frac
         except SystemExit:
             sys.exit(0)
         except:
@@ -9812,6 +9815,10 @@ class UtilMgr(object):
         else:
             unit = long
 
+        if isinstance(data, (int, long, float)):
+            return unit(data)
+
+        data = str(data).strip()
         if data.startswith("-"):
             negative = True
             data = data[1:]
@@ -9890,6 +9897,8 @@ class UtilMgr(object):
 
         if str(value).isdigit():
             return long(value) * factor
+        if value.replace(".", "", 1).isdigit():
+            return float(value) * factor
 
         value = value.upper()
 
@@ -10295,10 +10304,21 @@ var details, searchbtn, unzoombtn, infobtn, matchedtxt, svg, searching,
     textFilterBtn, isTextFiltering, textFilterTerm;
             """
             + """
-var infodata = `{0:1}`;
-var titledata = `{1:1}`;
+var infodata = {0:1};
+var titledata = {1:1};
             """.format(
-                infodata, rawtitle.replace("`", "\\`") if rawtitle else ""
+                SysMgr.getPkg("json")
+                .dumps(
+                    (infodata or "").replace("\\n", "\n")
+                    if isinstance(infodata, str)
+                    else str(infodata or "")
+                )
+                .replace("</", "<\\/")
+                .replace("]]>", "]]\\u003e"),
+                SysMgr.getPkg("json")
+                .dumps(str(rawtitle) if rawtitle else "")
+                .replace("</", "<\\/")
+                .replace("]]>", "]]\\u003e"),
             )
             + r"""
 // ============================================================================
@@ -12238,12 +12258,14 @@ function reset_help() {
             if "COMPFLAME" in SysMgr.environList:
                 path += ".gz"
                 gzip = SysMgr.getPkg("gzip")
-                finalCode = finalCode.encode()
-                fd = gzip.open(path, "wb")
+                with gzip.open(path, "wb") as fd:
+                    fd.write(finalCode.encode("utf-8"))
+            elif sys.version_info >= (3, 0):
+                with open(path, "w", encoding="utf-8") as fd:
+                    fd.write(finalCode)
             else:
-                fd = open(path, "w")
-            fd.write(finalCode)
-            fd.close()
+                with open(path, "w") as fd:
+                    fd.write(finalCode)
 
             os.chmod(path, 0o777)
 
@@ -16455,6 +16477,9 @@ class Timeline(object):
         self.groups = len(self.segment_groups)
         self.scaled_height = self.config.HEIGHT / self.groups
         self.group_list = list(self.segment_groups)
+        self._group_idx = {
+            g: i for i, g in enumerate(self.group_list)
+        }
         self.group_stat = [
             {
                 "cnt": 0,
@@ -16764,7 +16789,7 @@ class Timeline(object):
     def _draw_segment(self, segment, dwg, start=0):
         x0 = float(segment.time_start - self.time_start) * self.ratio
         x1 = float(segment.time_end - self.time_start) * self.ratio
-        group_idx = self.group_list.index(segment.group)
+        group_idx = self._group_idx[segment.group]
         y0 = self.scaled_height * float(group_idx % self.groups)
         y1 = self.scaled_height * float((group_idx % self.groups) + 1)
         scaled_width = x1 - x0
@@ -21011,11 +21036,15 @@ class PageAnalyzer(object):
     def getFlagTypes(flags):
         nrFlags = long(flags, 16)
         maxBit = nrFlags.bit_length()
-        sflags = [
-            PageAnalyzer.flagList[idx][4:]
-            for idx in xrange(maxBit)
-            if nrFlags & (1 << idx)
-        ]
+        flagList = PageAnalyzer.flagList
+        nFlags = len(flagList)
+        sflags = []
+        for idx in xrange(maxBit):
+            if nrFlags & (1 << idx):
+                if idx < nFlags and flagList[idx]:
+                    sflags.append(flagList[idx][4:])
+                else:
+                    sflags.append("BIT%d" % idx)
         return "|".join(sflags)
 
     @staticmethod
@@ -27767,6 +27796,7 @@ class FileAnalyzer(object):
 
     @staticmethod
     def getAnonMapInfo(pid, fd=None, onlyExec=True):
+        owned_fd = fd is None
         if fd:
             fd.seek(0, 0)
         else:
@@ -27774,7 +27804,14 @@ class FileAnalyzer(object):
             if fd is None:
                 return []
 
-        mapBuf = fd.readlines()
+        try:
+            mapBuf = fd.readlines()
+        finally:
+            if owned_fd:
+                try:
+                    fd.close()
+                except Exception:
+                    pass
 
         anonMap = []
 
@@ -27797,9 +27834,11 @@ class FileAnalyzer(object):
 
     @staticmethod
     def getFileMapSize(pid, target, reverse=False):
+        fd = None
         try:
             fd = FileAnalyzer.getProcMapFd(pid)
-
+            if fd is None:
+                return 0
             mapBuf = fd.readlines()
             if reverse:
                 mapBuf = reversed(mapBuf)
@@ -27807,6 +27846,12 @@ class FileAnalyzer(object):
             sys.exit(0)
         except:
             return 0
+        finally:
+            if fd is not None:
+                try:
+                    fd.close()
+                except Exception:
+                    pass
 
         fileMap = {}
 
@@ -27839,6 +27884,7 @@ class FileAnalyzer(object):
     def getProcMapInfo(
         pid, fd=None, onlyExec=False, saveAll=False, cache=True
     ):
+        owned_fd = fd is None
         try:
             if fd:
                 fd.seek(0, 0)
@@ -27852,6 +27898,12 @@ class FileAnalyzer(object):
             sys.exit(0)
         except:
             return {}
+        finally:
+            if owned_fd and fd is not None:
+                try:
+                    fd.close()
+                except Exception:
+                    pass
 
         optKey = (bool(onlyExec), bool(saveAll))
 
@@ -27926,25 +27978,24 @@ class FileAnalyzer(object):
             dataObj[fileName]["size"] = newSize
             dataObj[fileName]["nrMap"] = 1
 
+    _RE_MAP_NAME = re.compile(
+        r"^(?P<startAddr>.\S+)-(?P<endAddr>.\S+) (?P<perm>.\S+) "
+        r"(?P<offset>.\S+) (?P<devid>.\S+) (?P<inode>[0-9]+)"
+        r".\s*(?P<binName>.+)"
+    )
+    _RE_MAP_NONAME = re.compile(
+        r"^(?P<startAddr>.\S+)-(?P<endAddr>.\S+) (?P<perm>.\S+) "
+        r"(?P<offset>.\S+) (?P<devid>.\S+) (?P<inode>[0-9]+)"
+    )
+
     @staticmethod
     def parseMapLine(string, needName=True):
-        if needName:
-            matchStr = (
-                r"^(?P<startAddr>.\S+)-(?P<endAddr>.\S+) (?P<perm>.\S+) "
-                r"(?P<offset>.\S+) (?P<devid>.\S+) (?P<inode>[0-9]+)"
-                r".\s*(?P<binName>.+)"
-            )
-        else:
-            matchStr = (
-                r"^(?P<startAddr>.\S+)-(?P<endAddr>.\S+) (?P<perm>.\S+) "
-                r"(?P<offset>.\S+) (?P<devid>.\S+) (?P<inode>[0-9]+)"
-            )
-
-        m = re.match(matchStr, string)
-        if not m:
-            return None
-
-        return m.groupdict()
+        m = (
+            FileAnalyzer._RE_MAP_NAME
+            if needName
+            else FileAnalyzer._RE_MAP_NONAME
+        ).match(string)
+        return m.groupdict() if m else None
 
     @staticmethod
     def getReadaheadListStr(raList, raSummary):
@@ -28378,6 +28429,54 @@ class FileAnalyzer(object):
         if not self.fileData:
             SysMgr.printErr("no file profiled")
             sys.exit(-1)
+
+        if SysMgr.jsonEnable:
+            pageSize = SysMgr.PAGESIZE
+            _resChecker = UtilMgr.getSizeFilterFunc("RESFILTER")
+            _pssChecker = UtilMgr.getSizeFilterFunc("PSSFILTER")
+            filesOut = []
+            for fileName, val in sorted(
+                self.fileData.items(),
+                key=lambda x: x[1]["pageCnt"],
+                reverse=True,
+            ):
+                memSize = val["pageCnt"] * pageSize
+                nrPids = len(val["pids"])
+                pss = long(memSize / nrPids) if nrPids > 0 else 0
+                if (
+                    not val["isRep"]
+                    or not _pssChecker(pss)
+                    or not _resChecker(memSize)
+                ):
+                    continue
+                filesOut.append(
+                    {
+                        "path": fileName,
+                        "pages": val["pageCnt"],
+                        "bytes": memSize,
+                        "totalBytes": val["totalSize"],
+                        "pssBytes": pss,
+                        "nrProc": nrPids,
+                        "hardLink": val.get("hardLink", 1),
+                        "nrMap": val.get("nrMap", 0),
+                        "nrOpen": val.get("nrOpen", 0),
+                    }
+                )
+            _jObj = {
+                "type": "filetop",
+                "uptime": SysMgr.updateUptime(),
+                "fileCount": len(filesOut),
+                "ramBytes": self.profPageCnt << (SysMgr.PAGEKBSHIFT + 10),
+                "reclaimBgBytes": self.reclaimBg << (SysMgr.PAGEKBSHIFT + 10),
+                "reclaimFgBytes": self.reclaimFg << (SysMgr.PAGEKBSHIFT + 10),
+                "files": filesOut,
+            }
+            SysMgr.printPipe(
+                SysMgr.getPkg("json").dumps(_jObj),
+                trim=False,
+                colorCtl=False,
+            )
+            return
 
         SysMgr.printLogo(big=True)
 
@@ -29051,7 +29150,8 @@ class FileAnalyzer(object):
                             continue
 
                         offset = start * pageSize
-                        size = (idx - start + 1) * pageSize
+                        endIdx = idx if bit else idx - 1
+                        size = (endIdx - start + 1) * pageSize
                         readaheadList.append([fileIdx, offset, size])
 
                         start = -1
@@ -60285,8 +60385,12 @@ Commands:
 
     @staticmethod
     def updateEventStatus():
+        if not SysMgr.eventCommandList and not SysMgr.eventLockList:
+            return
         runList = SysMgr.getChildList()
-        for event, pids in UtilMgr.deepcopy(SysMgr.eventCommandList).items():
+        for event, pids in [
+            (k, list(v)) for k, v in SysMgr.eventCommandList.items()
+        ]:
             for pid in pids:
                 if pid in runList or SysMgr.isAlive(pid):
                     continue
@@ -60301,11 +60405,12 @@ Commands:
                     curList.remove(pid)
                 except ValueError:
                     pass
+                SysMgr.watcherCmdList.pop(pid, None)
 
                 if not curList:
                     SysMgr.eventCommandList.pop(event, None)
 
-        for event in UtilMgr.deepcopy(SysMgr.eventLockList):
+        for event in list(SysMgr.eventLockList):
             if event not in SysMgr.eventCommandList:
                 SysMgr.eventLockList.pop(event, None)
                 SysMgr.printWarn(
@@ -61831,8 +61936,16 @@ Commands:
                         "mem_limit": convSize(res[3]),
                         "mem_used_max": convSize(res[4]),
                         "same_pages": convSize(res[5] * PAGESIZE),
-                        "pages_compacted": convNum(res[6] * PAGESIZE),
-                        "huge_pages": convNum(res[7] * PAGESIZE),
+                        "pages_compacted": (
+                            convSize(res[6] * PAGESIZE)
+                            if len(res) > 6
+                            else "0"
+                        ),
+                        "huge_pages": (
+                            convSize(res[7] * PAGESIZE)
+                            if len(res) > 7
+                            else "0"
+                        ),
                     }
 
                     for name in list(items):
@@ -68787,6 +68900,22 @@ Commands:
                 )
             )
             SysMgr.thrData = confData
+            SysMgr.thrGroupIndex = {}
+            for _res, _scopes in confData.items():
+                if not isinstance(_scopes, dict):
+                    continue
+                for _scope, _sitems in _scopes.items():
+                    _elist = (
+                        _sitems if isinstance(_sitems, list) else [_sitems]
+                    )
+                    for _entry in _elist:
+                        if not isinstance(_entry, dict):
+                            continue
+                        _grp = _entry.get("tgroup")
+                        if _grp:
+                            SysMgr.thrGroupIndex.setdefault(_grp, []).append(
+                                (_res, _scope, _entry)
+                            )
 
         if SysMgr.isAndroid and "SAVELMKLOG" not in SysMgr.environList:
             _lmk_attrs = {
@@ -69188,6 +69317,8 @@ Commands:
             SysMgr.printWarn(UtilMgr.convDict2Str(confData))
 
         corrCfg = confData.get("correlation", {})
+        if not update:
+            SysMgr.thrEvtCorrGroups = {}
         if corrCfg and isinstance(corrCfg, dict):
             for _grpName, _grpCfg in corrCfg.items():
                 if isinstance(_grpCfg, dict):
@@ -70227,6 +70358,42 @@ Commands:
                                     % (tgt, type(tbody).__name__)
                                 )
                                 continue
+                            if tgt == "correlation":
+                                for _gname, _gcfg in tbody.items():
+                                    if not isinstance(_gcfg, dict):
+                                        errors.append(
+                                            "<threshold>.correlation.%s: expected object"
+                                            % _gname
+                                        )
+                                        continue
+                                    _mems = _gcfg.get("members")
+                                    if not isinstance(_mems, list) or not _mems:
+                                        errors.append(
+                                            "<threshold>.correlation.%s.members: must be a non-empty list"
+                                            % _gname
+                                        )
+                                    else:
+                                        _mm = _gcfg.get(
+                                            "minMatch", len(_mems)
+                                        )
+                                        if not isinstance(
+                                            _mm, (int, long)
+                                        ) or _mm < 1 or _mm > len(_mems):
+                                            errors.append(
+                                                "<threshold>.correlation.%s.minMatch: must be in [1, %d]"
+                                                % (_gname, len(_mems))
+                                            )
+                                    for _cc in _gcfg.get("commands", []):
+                                        if (
+                                            isinstance(_cc, str)
+                                            and _cc.startswith("CMD_")
+                                            and _cc not in cmdShortcuts
+                                        ):
+                                            warnings.append(
+                                                "<threshold>.correlation.%s: undefined command shortcut '%s'"
+                                                % (_gname, _cc)
+                                            )
+                                continue
                             for scope, sval in tbody.items():
                                 rules = (
                                     sval
@@ -70236,6 +70403,32 @@ Commands:
                                 for ridx, rule in enumerate(rules):
                                     if not isinstance(rule, dict):
                                         continue
+                                    _cmp = rule.get("comp")
+                                    if _cmp is not None and _cmp not in (
+                                        "big",
+                                        "less",
+                                        "eq",
+                                    ):
+                                        errors.append(
+                                            "<threshold>.%s.%s[%d].comp: invalid comparator '%s' (expected big/less/eq)"
+                                            % (tgt, scope, ridx, _cmp)
+                                        )
+                                    for _lc in (
+                                        rule.get("lcommand")
+                                        if isinstance(
+                                            rule.get("lcommand"), list
+                                        )
+                                        else []
+                                    ):
+                                        if (
+                                            isinstance(_lc, str)
+                                            and _lc.startswith("CMD_")
+                                            and _lc not in cmdShortcuts
+                                        ):
+                                            warnings.append(
+                                                "<threshold>.%s.%s[%d].lcommand: undefined shortcut '%s'"
+                                                % (tgt, scope, ridx, _lc)
+                                            )
                                     if rule.get("apply") == "true":
                                         activeRules += 1
                                         if tgt == "psi" and not os.path.exists(
@@ -71133,11 +71326,16 @@ Commands:
                 mountFd = open(mountPath, "r")
                 if pid == "self":
                     SysMgr.mountFd = mountFd
-                return mountFd.readlines()
+                    return mountFd.readlines()
+                try:
+                    return mountFd.readlines()
+                finally:
+                    mountFd.close()
             except SystemExit:
                 sys.exit(0)
             except:
                 SysMgr.printOpenWarn(mountPath)
+                return []
 
     @staticmethod
     def convMemStat(mlist):
@@ -71867,16 +72065,15 @@ Commands:
         path = "%s/%s/%s" % (SysMgr.procPath, tid, path)
 
         try:
-            f = open(path, "r")
+            with open(path, "r") as f:
+                if num == -1:
+                    return f.readlines()
 
-            if num == -1:
-                return f.readlines()
+                val = f.readline().replace("\n", "")
+                if num == 0:
+                    return val
 
-            val = f.readline().replace("\n", "")
-            if num == 0:
-                return val
-
-            return val.split()[num - 1]
+                return val.split()[num - 1]
         except SystemExit:
             sys.exit(0)
         except:
@@ -102226,7 +102423,10 @@ Key Value List:
             SysMgr.printStat("input event name... [ STOP(Ctrl+c) ]")
 
             try:
-                event = sys.stdin.readline().strip()
+                rawLine = sys.stdin.readline()
+                if not rawLine:
+                    break
+                event = rawLine.strip()
             except SystemExit:
                 sys.exit(0)
             except:
@@ -102237,7 +102437,7 @@ Key Value List:
             else:
                 event = ["USER"]
 
-            if ip:
+            if path or ip:
                 _sendEvent(event, ip, port, path)
             else:
                 SysMgr.broadcastEvent(event, target)
@@ -104367,8 +104567,8 @@ Key Value List:
 
         SysMgr.printEnv(env, " ".join(cmd) if cmd else None)
 
-        for cmd in SysMgr.environList.get("EXECSCHED", []):
-            SysMgr.applyPriority(cmd)
+        for schedCmd in SysMgr.environList.get("EXECSCHED", []):
+            SysMgr.applyPriority(schedCmd)
 
         try:
             SysMgr.resetFileTable(mute, closeFd)
@@ -104961,9 +105161,6 @@ Key Value List:
     def createCmdProcess(
         cmd, mute=False, pipe=False, remote=False, initSig=False
     ):
-        if initSig:
-            SysMgr.setDefaultSignal()
-
         isGuider = SysMgr.isGuiderCmd(cmd)
 
         if isGuider:
@@ -104992,7 +105189,7 @@ Key Value List:
                     reason=True,
                 )
         else:
-            ret = SysMgr.createProcess(cmd, mute=mute)
+            ret = SysMgr.createProcess(cmd, mute=mute, initSig=initSig)
 
         return ret
 
@@ -105005,6 +105202,7 @@ Key Value List:
         chMid=False,
         sleep=0,
         keepPrintFd=False,
+        initSig=False,
     ):
         # flush print buffer before fork #
         SysMgr.flushAllForPrint()
@@ -105040,6 +105238,8 @@ Key Value List:
             return pid
         # child #
         elif pid == 0:
+            if initSig:
+                SysMgr.setDefaultSignal()
             SysMgr.initTimes(False)
             SysMgr.getRuntime()
 
@@ -108615,6 +108815,7 @@ Key Value List:
 
         if not os.path.exists(inputParam):
             SysMgr.printErr("no kernel config file (%s)" % inputParam)
+            return
 
         if SysMgr.hasMainArg():
             filterGroup = SysMgr.getMainArgs()
@@ -109464,6 +109665,20 @@ Key Value List:
         obj.saveSystemStat()
 
         _getComm = lambda x: obj.procData[x]["stat"][obj.commIdx].strip("()")
+
+        if SysMgr.jsonEnable:
+            nsJson = {}
+            for ns, val in sorted(obj.nsData.items(), key=lambda e: e[0]):
+                if targetList and ns not in targetList:
+                    continue
+                nsJson[ns] = {}
+                for key, tids in sorted(val.items(), key=lambda e: e[0]):
+                    sortedTids = sorted(list(tids), key=lambda e: long(e))
+                    nsJson[ns][key] = [
+                        {"tid": t, "comm": _getComm(t)} for t in sortedTids
+                    ]
+            SysMgr.printPipe(UtilMgr.convDict2Str(nsJson, gpretty=True))
+            return
 
         for ns, val in sorted(obj.nsData.items(), key=lambda e: e[0]):
             if targetList and ns not in targetList:
@@ -114379,14 +114594,21 @@ Key Value List:
                     for idx, item in enumerate(fd.readlines()):
                         if decompressor:
                             item = decompressor.decompress(item)
+                        if isinstance(item, bytes):
+                            item = UtilMgr.safeDecode(item)
                         buf += item
-                        if idx >= head:
+                        if idx + 1 >= head:
                             break
                 except SystemExit:
                     sys.exit(0)
                 except:
                     _printReadErr(fd)
                     continue
+                finally:
+                    try:
+                        fd.close()
+                    except Exception:
+                        pass
 
                 SysMgr.printPipe(buf)
                 continue
@@ -114396,24 +114618,38 @@ Key Value List:
                         "no support tail for %s because of android package list file"
                         % path
                     )
+                    try:
+                        fd.close()
+                    except Exception:
+                        pass
                     continue
 
                 try:
                     for idx, item in enumerate(reversed(fd.readlines())):
                         if decompressor:
                             item = decompressor.decompress(item)
+                        if isinstance(item, bytes):
+                            item = UtilMgr.safeDecode(item)
                         buf = item + buf
-                        if idx >= tail:
+                        if idx + 1 >= tail:
                             break
                 except SystemExit:
                     sys.exit(0)
                 except:
                     _printReadErr(fd)
+                    try:
+                        fd.close()
+                    except Exception:
+                        pass
                     continue
 
                 SysMgr.printPipe(buf)
 
                 if "CONT" not in SysMgr.environList:
+                    try:
+                        fd.close()
+                    except Exception:
+                        pass
                     continue
 
                 try:
@@ -119435,7 +119671,7 @@ Key Value List:
         left = left.split()
         mountid, parentid, devid, root, path = left[:5]
         major, minor = devid.split(":")
-        option = " ".join(left[5:-1])
+        option = left[5] if len(left) > 5 else ""
 
         # decode octal escapes in mount path (e.g. \040 -> space) #
         path = (
@@ -119445,9 +119681,10 @@ Key Value List:
             .replace("\\134", "\\")
         )
 
-        right = right.split()
-        fs, dev = right[0:2]
-        soption = " ".join(right[2:])
+        rightParts = right.rstrip("\n").split(" ", 2)
+        fs = rightParts[0] if len(rightParts) > 0 else ""
+        dev = rightParts[1] if len(rightParts) > 1 else ""
+        soption = rightParts[2] if len(rightParts) > 2 else ""
 
         if dev == "/dev/root" and rootdevPath:
             dev = rootdevPath
@@ -119557,7 +119794,9 @@ Key Value List:
                         if not bsize or bsize < mntStats.get("total", 0):
                             bsize = mntStats.get("total", 0)
                         fsize = mntStats.get("free", bsize)
-                        sizePer = fsize / float(bsize) * 100
+                        sizePer = (
+                            (fsize / float(bsize) * 100) if bsize > 0 else 0
+                        )
                         if fsize or bsize:
                             fsizeStr = UtilMgr.convSize2Unit(fsize)
                             bsizeStr = UtilMgr.convSize2Unit(bsize)
@@ -127298,6 +127537,9 @@ Key Value List:
         )
 
         buddy = SysMgr.readBuddyInfo()
+        if SysMgr.jsonEnable:
+            SysMgr.jsonData.setdefault("general", {})
+            SysMgr.jsonData["general"]["buddy"] = buddy or {}
         if not buddy:
             SysMgr.infoBufferPrint(UtilMgr.NONE_STR)
             SysMgr.infoBufferPrint(twoLine[:lineLen])
@@ -127326,6 +127568,9 @@ Key Value List:
             return
 
         maps = SysMgr.readMemoryMap()
+        if SysMgr.jsonEnable:
+            SysMgr.jsonData.setdefault("general", {})
+            SysMgr.jsonData["general"]["iomem"] = maps or {}
 
         lenLine = 9
         for value in maps.values():
@@ -127523,6 +127768,13 @@ Key Value List:
         )
         SysMgr.infoBufferPrint(twoLine[:lineLen])
 
+        if SysMgr.jsonEnable:
+            SysMgr.jsonData.setdefault("general", {})
+            SysMgr.jsonData["general"].setdefault("hugepage", {})
+            hpJson = SysMgr.jsonData["general"]["hugepage"]
+        else:
+            hpJson = None
+
         try:
             for item in os.listdir(dpath):
                 size = UtilMgr.lstrip(item, "hugepages-")
@@ -127542,6 +127794,8 @@ Key Value List:
                     data = SysMgr.readFile(fpath, verb=False)
                     if not data:
                         continue
+                    if hpJson is not None:
+                        hpJson.setdefault(size, {})[stat] = data
 
                     value = UtilMgr.convNum(data)
                     SysMgr.infoBufferPrint(
@@ -128139,7 +128393,9 @@ Key Value List:
             jsonData = {}
 
         limitData = self.limitData
-        title = limitData.pop(0)
+        if not limitData:
+            return
+        title = limitData[0]
 
         lineLen = 80
         twoLineLoc = twoLine[:lineLen]
@@ -128149,7 +128405,7 @@ Key Value List:
         SysMgr.infoBufferPrint("{0:<78} |".format(title.rstrip()))
         SysMgr.infoBufferPrint(twoLineLoc)
 
-        for line in self.limitData[1:]:
+        for line in limitData[1:]:
             limit = line.rstrip()
             SysMgr.infoBufferPrint("{0:<78} |".format(limit))
 
@@ -128157,12 +128413,14 @@ Key Value List:
                 continue
 
             try:
-                items = limit.split()
-                name = " ".join(items[:-4])
-                jsonData.setdefault(name, {})
-                jsonData[name]["soft"] = items[-3]
-                jsonData[name]["hard"] = items[-2]
-                jsonData[name]["unit"] = items[-1]
+                parts = re.split(r"\s{2,}", limit.strip())
+                if len(parts) >= 3:
+                    name = parts[0]
+                    jsonData[name] = {
+                        "soft": parts[1],
+                        "hard": parts[2],
+                        "unit": parts[3] if len(parts) > 3 else "",
+                    }
             except SystemExit:
                 sys.exit(0)
             except:
@@ -130554,16 +130812,18 @@ Key Value List:
         inpathList = SysMgr.environList.get("INPATHLIST", [])
         expathList = SysMgr.environList.get("EXPATHLIST", [])
 
-        for source in self.mountInfo:
-            for target in self.mountInfo:
-                if (
-                    source != target
-                    and self.mountInfo[source]["path"] != "-"
-                    and self.mountInfo[source]["major"]
-                    == self.mountInfo[target]["major"]
-                    and self.mountInfo[target]["path"] == "-"
-                ):
-                    self.mountInfo[target] = self.mountInfo[source]
+        mountedByDev = {
+            (v["major"], v["minor"]): v
+            for v in self.mountInfo.values()
+            if v.get("path") != "-"
+            and "major" in v
+            and "minor" in v
+        }
+        for target, tval in list(self.mountInfo.items()):
+            if tval.get("path") == "-":
+                devKey = (tval.get("major"), tval.get("minor"))
+                if devKey in mountedByDev:
+                    self.mountInfo[target] = mountedByDev[devKey]
 
         for key, val in sorted(self.mountInfo.items(), key=lambda e: e[0]):
             if key[0] != "/":
@@ -130581,9 +130841,9 @@ Key Value List:
                 continue
             elif exdevList and UtilMgr.isValidStr(key, exdevList):
                 continue
-            elif inpathList and not UtilMgr.isValidStr(key, inpathList):
+            elif inpathList and not UtilMgr.isValidStr(path, inpathList):
                 continue
-            elif expathList and UtilMgr.isValidStr(key, expathList):
+            elif expathList and UtilMgr.isValidStr(path, expathList):
                 continue
             elif onlyWR and not rw:
                 continue
@@ -130642,7 +130902,11 @@ Key Value List:
                 mntStats = SysMgr.getDevStats(val["path"], fs)
                 total = mntStats.get("total", 0)
                 free = mntStats.get("free", 0)
-                usage = long(((total - free) / float(total)) * 100)
+                usage = (
+                    long(((total - free) / float(total)) * 100)
+                    if total > 0
+                    else 0
+                )
                 avail = mntStats.get("avail", 0)
 
                 total = total >> 20
@@ -132427,7 +132691,11 @@ Key Value List:
                 mntStats = SysMgr.getDevStats(val["path"], fs)
                 total = mntStats.get("total", 0)
                 free = mntStats.get("free", 0)
-                use = "%d%%" % long(((total - free) / float(total)) * 100)
+                use = (
+                    "%d%%" % long(((total - free) / float(total)) * 100)
+                    if total > 0
+                    else "0%"
+                )
                 avail = mntStats.get("avail", 0)
 
                 try:
@@ -134584,7 +134852,7 @@ class FuncPerfMgr(object):
                 rec_type, _misc, rec_size = struct.unpack("<IHH", hdr)
             except Exception:
                 break
-            if rec_size < 8:
+            if rec_size < 8 or tail + rec_size > head:
                 break
             if rec_type == FuncPerfMgr.PERF_RECORD_SAMPLE:
                 try:
@@ -141243,6 +141511,7 @@ class BpfMgr(object):
                 pass
         BpfMgr._lostTotal = 0
         BpfMgr._lostReported = False
+        BpfMgr._lostFmtFds.clear()
         BpfMgr._tid_filter_fd = -1
         BpfMgr._tgid_filter_fd = -1
         BpfMgr._has_thread_comm = False
@@ -174787,7 +175056,7 @@ class BpfMgr(object):
                                         "count": int(_cnt),
                                         "avg_ns": int(_tot_ns // _cnt),
                                         "max_ns": int(
-                                            struct.unpack_from("<Q", _vb, 32)[
+                                            struct.unpack_from("<Q", _vb, 24)[
                                                 0
                                             ]
                                         ),
@@ -195215,8 +195484,11 @@ typedef struct {
         if "ASKAI" in SysMgr.environList:
             LLMMgr._lastResponse = None
 
+        _drawFlameJson = (
+            SysMgr.jsonEnable and SysMgr.checkMode("drawflame")
+        ) or "JSONREPORT" in SysMgr.environList
         if (
-            "JSONREPORT" in SysMgr.environList or "ASKAI" in SysMgr.environList
+            _drawFlameJson or "ASKAI" in SysMgr.environList
         ) and callTree:
             """MINWIDTH also applies to the JSON call tree (same rule as the SVG: drop the frames narrower than the
             percentage of the total samples, together with their subtrees); a copy is pruned, the original tree
@@ -195293,7 +195565,7 @@ typedef struct {
                     sys.exit(0)
                 except:
                     SysMgr.printErr("failed to save data to JSON file", True)
-            elif "JSONREPORT" in SysMgr.environList:
+            elif _drawFlameJson:
                 SysMgr.printPipe(jsonStr)
 
         if "SKIPSVG" in SysMgr.environList:
@@ -219434,6 +219706,24 @@ class EvtCorrelatorMgr(object):
             del hist[:excess]
 
     @staticmethod
+    def _getMemberHist(m):
+        """Return merged timestamps for correlation member m matching exact key,
+        base-prefix (e.g. 'CPU_SYSTEM_total' -> 'CPU_SYSTEM_total_95'), or wildcard."""
+        exact = SysMgr.thrEvtCorrTs.get(m)
+        hasWild = "*" in m
+        prefix = m + "_"
+        merged = list(exact) if exact else []
+        for k, tsList in SysMgr.thrEvtCorrTs.items():
+            if k == m:
+                continue
+            if hasWild:
+                if UtilMgr.isValidStr(k, [m]):
+                    merged.extend(tsList)
+            elif k.startswith(prefix):
+                merged.extend(tsList)
+        return merged
+
+    @staticmethod
     def checkGroup(group_name):
         """Return True if the group is active (apply=true) and minMatch members
         fired within the window."""
@@ -219443,6 +219733,8 @@ class EvtCorrelatorMgr(object):
         if cfg.get("apply", "false") != "true":
             return False
         members = cfg.get("members", [])
+        if not members:
+            return False
         window = cfg.get("window", 5)
         minMatch = cfg.get("minMatch", len(members))
         dynEntry = SysMgr.thrEvtCorrWindow.get(group_name)
@@ -219453,7 +219745,7 @@ class EvtCorrelatorMgr(object):
         now = SysMgr.uptime
         matched = 0
         for m in members:
-            hist = SysMgr.thrEvtCorrTs.get(m, [])
+            hist = EvtCorrelatorMgr._getMemberHist(m)
             if any(now - t <= window for t in hist):
                 matched += 1
         return matched >= minMatch
@@ -219466,7 +219758,7 @@ class EvtCorrelatorMgr(object):
         now = SysMgr.uptime
         member_ts = {}
         for m in members:
-            hist = SysMgr.thrEvtCorrTs.get(m, [])
+            hist = EvtCorrelatorMgr._getMemberHist(m)
             member_ts[m] = [t for t in hist if now - t <= historyWindow]
         return {
             "group": group_name,
@@ -228069,18 +228361,25 @@ class TaskAnalyzer(object):
                     continue
 
                 target = graphStats[name]
+                avg = 0
                 if isinstance(target, list):
+                    if not target:
+                        continue
                     avg = sum(target) / len(target)
                     if _resChecker(avg):
                         continue
                 elif isinstance(target, dict):
+                    if not target:
+                        continue
                     res = True
                     for subname, subtarget in target.items():
+                        if not subtarget:
+                            continue
                         avg = sum(subtarget) / len(subtarget)
                         if not _resChecker(avg):
                             res = False
                             break
-                    if not res:
+                    if res:
                         continue
                 else:
                     continue
@@ -244724,11 +245023,8 @@ function isAutoNamedPlot(name) {{
             sys.exit(0)
         except:
             SysMgr.printErr(
-                (
-                    "failed to draw image to '%s'" % outFd.name
-                    if hasattr(outFd, "name")
-                    else outFd
-                ),
+                "failed to draw image to '%s'"
+                % (outFd.name if hasattr(outFd, "name") else outFd),
                 True,
             )
             return
@@ -258740,7 +259036,7 @@ function isAutoNamedPlot(name) {{
             return
 
         # parse vmalloc items #
-        for line in vmBuf[2:]:
+        for line in vmBuf:
             try:
                 items = line.strip().split()
                 addr, size, alloc = items[:3]
@@ -271127,12 +271423,12 @@ function isAutoNamedPlot(name) {{
             cmd = UtilMgr.lstrip(cmd, "CMD_")
 
         # THRDRYRUN: report triggered action without executing it #
-        if "THRDRYRUN" in SysMgr.environList:
+        if "THRDRYRUN" in SysMgr.environList and not cmd.startswith("NOTIFY:"):
             SysMgr.printInfo(
                 "[DRYRUN] would execute '%s' for %s event"
                 % (cmd.split("#", 1)[0], "USER" if user else source)
             )
-            return None
+            return True
 
         # RESTART #
         if cmd.startswith("RESTART"):
@@ -272500,7 +272796,10 @@ function isAutoNamedPlot(name) {{
         # AUTORESTORE #
         elif ocmd == "AUTORESTORE":
             try:
-                govState = SysMgr.govStateMap.pop(source, {})
+                targetKey = (
+                    cmd.split(":", 1)[1].strip() if ":" in cmd else source
+                ) or source
+                govState = SysMgr.govStateMap.pop(targetKey, {})
 
                 """ terminate CPU limiter subprocesses with SIGINT so their atexit handlers run (waitEvent sets
                 SIGINT->defaultHandler which raises SystemExit, triggering atexit->removeCgroup) to remove the cgroup
@@ -272597,7 +272896,8 @@ function isAutoNamedPlot(name) {{
                 frozen = govState.get("frozen", set())
                 for tpid in frozen:
                     if any(
-                        _ename != source and tpid in _gs.get("frozen", set())
+                        _ename != targetKey
+                        and tpid in _gs.get("frozen", set())
                         for _ename, _gs in SysMgr.govStateMap.items()
                     ):
                         SysMgr.printInfo(
@@ -273425,7 +273725,11 @@ function isAutoNamedPlot(name) {{
                 "CMD_ASKAI:..."/"CMD_SAVE"/etc. (whether written directly or resolved from a COMMAND-dict shortcut whose
                 value itself has the prefix) dispatches correctly """
                 try:
-                    self.handleEventCmd(cmd, group_name, False)
+                    ret = self.handleEventCmd(cmd, group_name, False)
+                    if ret == 0:
+                        return
+                    elif ret is None and "THRDRYRUN" not in SysMgr.environList:
+                        SysMgr.createCmdProcess(cmd, initSig=True)
                 except SystemExit:
                     sys.exit(0)
                 except Exception as ex:
@@ -275129,7 +275433,7 @@ function isAutoNamedPlot(name) {{
         if "task" in comval:
             addinfo = ""
             for pid, data in comval["task"].items():
-                skip = False
+                skipItem = False
                 for oneshotFlag, oneshotList, oneshotName in (
                     (oneshotPID, oneshotPIDList, "oneshotPIDList"),
                     (oneshotNAME, oneshotNAMEList, "oneshotNAMEList"),
@@ -275139,12 +275443,12 @@ function isAutoNamedPlot(name) {{
                     else:
                         oneshotTarget = data["comm"].lstrip("*")
 
-                    skip = _checkOneshot(
+                    skipItem = _checkOneshot(
                         oneshotFlag, oneshotList, oneshotName, oneshotTarget
                     )
-                    if skip:
+                    if skipItem:
                         break
-                if skip:
+                if skipItem:
                     continue
 
                 addinfo += "%s_%s" % (data["comm"].lstrip("*"), pid)
@@ -275152,11 +275456,12 @@ function isAutoNamedPlot(name) {{
                 return
             ename = "%s_%s" % (ename, addinfo.lstrip("_"))
         elif "dev" in comval:
-            skip = _checkOneshot(
+            skipDev = _checkOneshot(
                 oneshotNAME, oneshotNAMEList, "oneshotNAMEList", comval["dev"]
             )
-            if not skip:
-                ename = "%s_%s" % (ename, comval["dev"])
+            if skipDev:
+                return
+            ename = "%s_%s" % (ename, comval["dev"])
 
         if item in comval:
             ename = "%s_%s" % (ename, thresholdVal)
