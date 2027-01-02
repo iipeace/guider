@@ -17669,24 +17669,52 @@ class Ext4Analyzer(object):
                     struct.s_first_error_time = 0
                     struct.s_first_error_ino = 0
                     struct.s_first_error_block = 0
-                    struct.s_first_error_func = 0
+                    memset(
+                        byref(struct.s_first_error_func),
+                        0,
+                        sizeof(struct.s_first_error_func),
+                    )
                     struct.s_first_error_line = 0
                     struct.s_last_error_time = 0
                     struct.s_last_error_ino = 0
                     struct.s_last_error_line = 0
                     struct.s_last_error_block = 0
-                    struct.s_last_error_func = 0
-                    struct.s_mount_opts = 0
+                    memset(
+                        byref(struct.s_last_error_func),
+                        0,
+                        sizeof(struct.s_last_error_func),
+                    )
+                    memset(
+                        byref(struct.s_mount_opts),
+                        0,
+                        sizeof(struct.s_mount_opts),
+                    )
                     struct.s_usr_quota_inum = 0
                     struct.s_grp_quota_inum = 0
                     struct.s_overhead_blocks = 0
-                    struct.s_backup_bgs = 0
-                    struct.s_encrypt_algos = 0
-                    struct.s_encrypt_pw_salt = 0
+                    memset(
+                        byref(struct.s_backup_bgs),
+                        0,
+                        sizeof(struct.s_backup_bgs),
+                    )
+                    memset(
+                        byref(struct.s_encrypt_algos),
+                        0,
+                        sizeof(struct.s_encrypt_algos),
+                    )
+                    memset(
+                        byref(struct.s_encrypt_pw_salt),
+                        0,
+                        sizeof(struct.s_encrypt_pw_salt),
+                    )
                     struct.s_lpf_ino = 0
                     struct.s_prj_quota_inum = 0
                     struct.s_checksum_seed = 0
-                    struct.s_reserved = 0
+                    memset(
+                        byref(struct.s_reserved),
+                        0,
+                        sizeof(struct.s_reserved),
+                    )
                     struct.s_checksum = 0
 
                 if struct.s_desc_size != 0:
@@ -17812,25 +17840,21 @@ class Ext4Analyzer(object):
                 """
                 Sorts and stiches together a list of MappingEntry instances
                 """
+                if not entries:
+                    return
                 entries.sort(key=lambda entry: entry.fileBlkIdx)
 
-                idx = 0
-                while idx < len(entries):
-                    while (
-                        (idx + 1 < len(entries))
-                        and (
-                            entries[idx].fileBlkIdx + entries[idx].blkCnt
-                            == entries[idx + 1].fileBlkIdx
-                        )
-                        and (
-                            entries[idx].diskBlkIdx + entries[idx].blkCnt
-                            == entries[idx + 1].diskBlkIdx
-                        )
+                merged = [entries[0]]
+                for entry in entries[1:]:
+                    prev = merged[-1]
+                    if (
+                        prev.fileBlkIdx + prev.blkCnt == entry.fileBlkIdx
+                        and prev.diskBlkIdx + prev.blkCnt == entry.diskBlkIdx
                     ):
-                        tmp = entries.pop(idx + 1)
-                        entries[idx].blkCnt += tmp.blkCnt
-
-                    idx += 1
+                        prev.blkCnt += entry.blkCnt
+                    else:
+                        merged.append(entry)
+                entries[:] = merged
 
         class Volume:
             """
@@ -18093,7 +18117,7 @@ class Ext4Analyzer(object):
                                 xattr_inode.inode.i_flags
                                 & ext4_inode.EXT4_EA_INODE_FL
                             )
-                            != 0
+                            == 0
                         ):
                             raise Ext4Error(
                                 (
@@ -18180,14 +18204,14 @@ class Ext4Analyzer(object):
                 """
                 Indicates whether the inode is marked as a directory.
                 """
-                return (self.inode.i_mode & ext4_inode.S_IFDIR) != 0
+                return (self.inode.i_mode & 0xF000) == ext4_inode.S_IFDIR
 
             @property
             def is_file(self):
                 """
                 Indicates whether the inode is marker as a regular file.
                 """
-                return (self.inode.i_mode & ext4_inode.S_IFREG) != 0
+                return (self.inode.i_mode & 0xF000) == ext4_inode.S_IFREG
 
             @property
             def is_in_use(self):
@@ -18206,8 +18230,10 @@ class Ext4Analyzer(object):
                 inode_usage_byte = self.volume.read(
                     inode_usage_bitmap_offset + bitmap_bit // 8, 1
                 )[0]
+                if not isinstance(inode_usage_byte, int):
+                    inode_usage_byte = ord(inode_usage_byte)
 
-                return ((inode_usage_byte >> (7 - bitmap_bit % 8)) & 1) != 0
+                return ((inode_usage_byte >> (bitmap_bit % 8)) & 1) != 0
 
             @property
             def mode_str(self):
@@ -18320,16 +18346,20 @@ class Ext4Analyzer(object):
 
                 raw_data = self.open_read().read()
                 offset = 0
+                min_dirent_size = sizeof(ext4_dir_entry_2)
 
-                while offset < len(raw_data):
+                while offset + min_dirent_size <= len(raw_data):
                     dirent = ext4_dir_entry_2._from_buffer_copy(
                         raw_data, offset, platform64=self.volume.platform64
                     )
 
-                    if dirent.rec_len <= 0:
+                    if dirent.rec_len < min_dirent_size:
                         break
 
-                    if dirent.file_type != InodeType.CHECKSUM:
+                    if (
+                        dirent.inode != 0
+                        and dirent.file_type != InodeType.CHECKSUM
+                    ):
                         yield (
                             decode_name(dirent.name),
                             dirent.inode,
@@ -18388,6 +18418,9 @@ class Ext4Analyzer(object):
                                 header_offset + sizeof(ext4_extent_header),
                             )
                             for extent in extents:
+                                # ee_len > 32768 marks an uninitialized/preallocated extent (reads as zero) #
+                                if extent.ee_len == 0 or extent.ee_len > 32768:
+                                    continue
                                 mapping.append(
                                     MappingEntry(
                                         extent.ee_block,
@@ -18606,12 +18639,17 @@ class Ext4Analyzer(object):
                 ]
 
                 startOffset = self.cursor % self.volume.block_size
-                if startOffset != 0:
-                    blocks[0] = blocks[0][startOffset:]
-                byte_len = (
-                    byte_len + startOffset - self.volume.block_size - 1
-                ) % self.volume.block_size + 1
-                blocks[-1] = blocks[-1][:byte_len]
+                if len(blocks) == 1:
+                    blocks[0] = blocks[0][
+                        startOffset : startOffset + byte_len
+                    ]
+                else:
+                    if startOffset != 0:
+                        blocks[0] = blocks[0][startOffset:]
+                    end_len = (
+                        byte_len + startOffset - 1
+                    ) % self.volume.block_size + 1
+                    blocks[-1] = blocks[-1][:end_len]
 
                 result = b"".join(blocks)
 
@@ -18640,7 +18678,7 @@ class Ext4Analyzer(object):
                         self.volume.block_size,
                     )
                 else:
-                    return bytes([0] * self.volume.block_size)
+                    return b"\x00" * self.volume.block_size
 
             def seek(self, seek, seek_mode=os.SEEK_SET):
                 """
@@ -34836,17 +34874,18 @@ class LLMMgr(object):
                         model=self.model,
                         usage={
                             "prompt_tokens": (
-                                getattr(usage, "prompt_token_count", 0)
+                                getattr(usage, "prompt_token_count", 0) or 0
                                 if usage
                                 else 0
                             ),
                             "completion_tokens": (
                                 getattr(usage, "candidates_token_count", 0)
+                                or 0
                                 if usage
                                 else 0
                             ),
                             "total_tokens": (
-                                getattr(usage, "total_token_count", 0)
+                                getattr(usage, "total_token_count", 0) or 0
                                 if usage
                                 else 0
                             ),
@@ -34998,17 +35037,18 @@ class LLMMgr(object):
                         model=self.model,
                         usage={
                             "prompt_tokens": (
-                                getattr(usage, "prompt_token_count", 0)
+                                getattr(usage, "prompt_token_count", 0) or 0
                                 if usage
                                 else 0
                             ),
                             "completion_tokens": (
                                 getattr(usage, "candidates_token_count", 0)
+                                or 0
                                 if usage
                                 else 0
                             ),
                             "total_tokens": (
-                                getattr(usage, "total_token_count", 0)
+                                getattr(usage, "total_token_count", 0) or 0
                                 if usage
                                 else 0
                             ),
@@ -36130,16 +36170,16 @@ class LLMMgr(object):
             Extract cache statistics from Claude API response
             Returns dict with cache metrics or None if not available
             """
-            if "usage" not in result:
+            usage = result.get("usage") if isinstance(result, dict) else None
+            if not usage:
                 return None
 
-            usage = result["usage"]
-            cacheCreation = usage.get("cache_creation_input_tokens", 0)
-            cacheRead = usage.get("cache_read_input_tokens", 0)
+            cacheCreation = usage.get("cache_creation_input_tokens") or 0
+            cacheRead = usage.get("cache_read_input_tokens") or 0
             # see the sibling SDK-based _extractClaudeCacheStats for why
             # cache tokens must be folded into totalPrompt here #
             totalPrompt = (
-                cacheCreation + cacheRead + usage.get("input_tokens", 0)
+                cacheCreation + cacheRead + (usage.get("input_tokens") or 0)
             )
 
             # Claude: 90% discount on cache-read tokens (accurate per-token ratio)
@@ -36308,22 +36348,16 @@ class LLMMgr(object):
                     )
                     self._trimHistory()
 
+                usageObj = result.get("usage") or {}
+                inTok = (usageObj.get("input_tokens") or 0) + cachedTokens
+                outTok = usageObj.get("output_tokens") or 0
                 return LLMMgr.LLMResponse(
                     content=analyzeContent,
                     model=self.model,
                     usage={
-                        "prompt_tokens": result.get("usage", {}).get(
-                            "input_tokens", 0
-                        )
-                        + cachedTokens,
-                        "completion_tokens": result.get("usage", {}).get(
-                            "output_tokens", 0
-                        ),
-                        "total_tokens": (
-                            result.get("usage", {}).get("input_tokens", 0)
-                            + cachedTokens
-                            + result.get("usage", {}).get("output_tokens", 0)
-                        ),
+                        "prompt_tokens": inTok,
+                        "completion_tokens": outTok,
+                        "total_tokens": inTok + outTok,
                     },
                     rawResponse=result,
                     cacheStats=cacheStats,
@@ -36471,22 +36505,16 @@ class LLMMgr(object):
 
                 self._appendAssistantReply(assistantMessage, userMsg=userMsg)
 
+                usageObj = result.get("usage") or {}
+                inTok = (usageObj.get("input_tokens") or 0) + cachedTokens
+                outTok = usageObj.get("output_tokens") or 0
                 return LLMMgr.LLMResponse(
                     content=assistantMessage,
                     model=self.model,
                     usage={
-                        "prompt_tokens": result.get("usage", {}).get(
-                            "input_tokens", 0
-                        )
-                        + cachedTokens,
-                        "completion_tokens": result.get("usage", {}).get(
-                            "output_tokens", 0
-                        ),
-                        "total_tokens": (
-                            result.get("usage", {}).get("input_tokens", 0)
-                            + cachedTokens
-                            + result.get("usage", {}).get("output_tokens", 0)
-                        ),
+                        "prompt_tokens": inTok,
+                        "completion_tokens": outTok,
+                        "total_tokens": inTok + outTok,
                     },
                     rawResponse=result,
                     cacheStats=cacheStats,
@@ -36601,12 +36629,12 @@ class LLMMgr(object):
                 nonlocal usageMeta
                 if not isinstance(res, dict):
                     return
-                if "usageMetadata" in res:
+                if res.get("usageMetadata"):
                     usageMeta = res["usageMetadata"]
                 candidates = res.get("candidates") or []
-                if not candidates:
+                if not candidates or not isinstance(candidates[0], dict):
                     return
-                parts = candidates[0].get("content", {}).get("parts", [])
+                parts = (candidates[0].get("content") or {}).get("parts") or []
                 for part in parts:
                     if not isinstance(part, dict) or part.get("thought"):
                         continue
@@ -36666,11 +36694,13 @@ class LLMMgr(object):
             Extract cache statistics from Gemini API response
             Returns dict with cache metrics or None if not available
             """
-            if "usageMetadata" not in result:
+            usage = (
+                result.get("usageMetadata") if isinstance(result, dict) else None
+            )
+            if not usage:
                 return None
 
-            usage = result["usageMetadata"]
-            cachedTokens = usage.get("cachedContentTokenCount", 0)
+            cachedTokens = usage.get("cachedContentTokenCount") or 0
 
             """ Per-model accurate discount rates: Gemini 2.5: 90% discount, Gemini 2.0: 75% discount, others: 75%
             "-latest" version-less aliases (gemini-flash-latest, gemini-pro-latest, gemini-flash-lite-latest) currently
@@ -36681,7 +36711,7 @@ class LLMMgr(object):
             else:
                 discountRate = 75.0
 
-            totalPrompt = usage.get("promptTokenCount", 0)
+            totalPrompt = usage.get("promptTokenCount") or 0
             return self._buildCacheStats(
                 0,  # Gemini implicit mode doesn't report creation
                 cachedTokens,
@@ -36837,16 +36867,16 @@ class LLMMgr(object):
                 if SysMgr.warnEnable:
                     SysMgr.printWarn("raw response: {0}".format(result))
 
-                candidates = result.get("candidates", [])
-                if not candidates:
+                candidates = result.get("candidates") or []
+                if not candidates or not isinstance(candidates[0], dict):
                     raise ValueError("Gemini API returned no candidates")
                 contentParts = (
-                    candidates[0].get("content", {}).get("parts", [])
+                    (candidates[0].get("content") or {}).get("parts") or []
                 )
                 if not contentParts:
                     raise ValueError("Gemini API returned no content parts")
                 contentText = self._extractPartsText(contentParts)
-                usage = result.get("usageMetadata", {})
+                usage = result.get("usageMetadata") or {}
 
                 cacheStats = self._extractGeminiCacheStats(result)
                 self.lastCacheStats = cacheStats
@@ -36864,11 +36894,11 @@ class LLMMgr(object):
                     content=contentText,
                     model=self.model,
                     usage={
-                        "prompt_tokens": usage.get("promptTokenCount", 0),
-                        "completion_tokens": usage.get(
-                            "candidatesTokenCount", 0
+                        "prompt_tokens": usage.get("promptTokenCount") or 0,
+                        "completion_tokens": (
+                            usage.get("candidatesTokenCount") or 0
                         ),
-                        "total_tokens": usage.get("totalTokenCount", 0),
+                        "total_tokens": usage.get("totalTokenCount") or 0,
                     },
                     rawResponse=result,
                     cacheStats=cacheStats,
@@ -37011,11 +37041,11 @@ class LLMMgr(object):
                 if SysMgr.warnEnable:
                     SysMgr.printWarn("raw response: {0}".format(result))
 
-                candidates = result.get("candidates", [])
-                if not candidates:
+                candidates = result.get("candidates") or []
+                if not candidates or not isinstance(candidates[0], dict):
                     raise ValueError("Gemini API returned no candidates")
                 contentParts = (
-                    candidates[0].get("content", {}).get("parts", [])
+                    (candidates[0].get("content") or {}).get("parts") or []
                 )
                 if not contentParts:
                     raise ValueError("Gemini API returned no content parts")
@@ -37026,7 +37056,7 @@ class LLMMgr(object):
                 )
                 self._trimHistory()
 
-                usage = result.get("usageMetadata", {})
+                usage = result.get("usageMetadata") or {}
 
                 cacheStats = self._extractGeminiCacheStats(result)
                 self.lastCacheStats = cacheStats
@@ -37035,11 +37065,11 @@ class LLMMgr(object):
                     content=contentText,
                     model=self.model,
                     usage={
-                        "prompt_tokens": usage.get("promptTokenCount", 0),
-                        "completion_tokens": usage.get(
-                            "candidatesTokenCount", 0
+                        "prompt_tokens": usage.get("promptTokenCount") or 0,
+                        "completion_tokens": (
+                            usage.get("candidatesTokenCount") or 0
                         ),
-                        "total_tokens": usage.get("totalTokenCount", 0),
+                        "total_tokens": usage.get("totalTokenCount") or 0,
                     },
                     rawResponse=result,
                     cacheStats=cacheStats,
@@ -37210,26 +37240,27 @@ class LLMMgr(object):
                             break
                         try:
                             chunk = json_mod.loads(dataStr)
-                            choices = chunk.get("choices", [])
-                            if choices:
+                            choices = chunk.get("choices") or []
+                            if choices and isinstance(choices[0], dict):
                                 text = (
-                                    choices[0]
-                                    .get("delta", {})
-                                    .get("content", "")
+                                    (choices[0].get("delta") or {}).get(
+                                        "content"
+                                    )
+                                    or ""
                                 )
                                 if text:
                                     sys.stdout.write(text)
                                     sys.stdout.flush()
                                     accumulated.append(text)
                             usage = chunk.get("usage")
-                            if usage:
+                            if isinstance(usage, dict):
                                 lastUsage = usage
-                                promptTokens = usage.get(
-                                    "prompt_tokens", promptTokens
-                                )
-                                completionTokens = usage.get(
-                                    "completion_tokens", completionTokens
-                                )
+                                if usage.get("prompt_tokens") is not None:
+                                    promptTokens = usage["prompt_tokens"]
+                                if usage.get("completion_tokens") is not None:
+                                    completionTokens = usage[
+                                        "completion_tokens"
+                                    ]
                         except Exception:
                             pass
             finally:
@@ -37246,19 +37277,19 @@ class LLMMgr(object):
             Extract cache statistics from OpenAI API response
             Returns dict with cache metrics or None if not available
             """
-            if "usage" not in result:
+            usage = result.get("usage") if isinstance(result, dict) else None
+            if not usage:
                 return None
 
-            usage = result["usage"]
             promptTokensDetails = usage.get("prompt_tokens_details")
 
             if not promptTokensDetails:
                 return None
 
-            cachedTokens = promptTokensDetails.get("cached_tokens", 0)
+            cachedTokens = promptTokensDetails.get("cached_tokens") or 0
 
             # OpenAI: 50% discount on cached tokens (accurate per provider pricing)
-            totalPrompt = usage.get("prompt_tokens", 0)
+            totalPrompt = usage.get("prompt_tokens") or 0
             return self._buildCacheStats(
                 0,  # OpenAI doesn't report this
                 cachedTokens,
@@ -37406,19 +37437,16 @@ class LLMMgr(object):
                         userMsg={"role": "user", "content": fullPrompt},
                     )
 
+                usageObj = result.get("usage") or {}
                 return LLMMgr.LLMResponse(
                     content=assistantContent,
                     model=self.model,
                     usage={
-                        "prompt_tokens": result.get("usage", {}).get(
-                            "prompt_tokens", 0
+                        "prompt_tokens": usageObj.get("prompt_tokens") or 0,
+                        "completion_tokens": (
+                            usageObj.get("completion_tokens") or 0
                         ),
-                        "completion_tokens": result.get("usage", {}).get(
-                            "completion_tokens", 0
-                        ),
-                        "total_tokens": result.get("usage", {}).get(
-                            "total_tokens", 0
-                        ),
+                        "total_tokens": usageObj.get("total_tokens") or 0,
                     },
                     rawResponse=result,
                     cacheStats=cacheStats,
@@ -37549,19 +37577,16 @@ class LLMMgr(object):
                 assistantMessage = self._extractText(result)
                 self._appendAssistantReply(assistantMessage, userMsg=userMsg)
 
+                usageObj = result.get("usage") or {}
                 return LLMMgr.LLMResponse(
                     content=assistantMessage,
                     model=self.model,
                     usage={
-                        "prompt_tokens": result.get("usage", {}).get(
-                            "prompt_tokens", 0
+                        "prompt_tokens": usageObj.get("prompt_tokens") or 0,
+                        "completion_tokens": (
+                            usageObj.get("completion_tokens") or 0
                         ),
-                        "completion_tokens": result.get("usage", {}).get(
-                            "completion_tokens", 0
-                        ),
-                        "total_tokens": result.get("usage", {}).get(
-                            "total_tokens", 0
-                        ),
+                        "total_tokens": usageObj.get("total_tokens") or 0,
                     },
                     rawResponse=result,
                     cacheStats=cacheStats,
@@ -37877,6 +37902,8 @@ class LLMMgr(object):
             self._genai_types = SysMgr.getPkg(
                 "google.genai.types", isExit=False
             )
+            self._cachedClient = None
+            self._cachedClientKey = None
 
         def _getApiKeyFromEnv(self):
             return os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
@@ -37907,22 +37934,31 @@ class LLMMgr(object):
                 )
             types = self._genai_types
 
-            client_kwargs = {"api_key": self.apiKey}
-            if types:
-                """the SDK does NOT retry transient failures by default - HttpOptions.retry_options is None unless set
-                explicitly, which hard-wires tenacity to stop_after_attempt(1) (zero retries) internally; timeout is
-                in milliseconds (same guard as GeminiLLM._buildClient so hung endpoints cannot block forever)
-                """
-                httpOptionsKwargs = {
-                    "retry_options": types.HttpRetryOptions(),
-                    "timeout": int(self.requestTimeout * 1000),
-                }
-                if self.baseUrl:
-                    httpOptionsKwargs["base_url"] = self.baseUrl
-                client_kwargs["http_options"] = types.HttpOptions(
-                    **httpOptionsKwargs
-                )
-            client = genai.Client(**client_kwargs)
+            clientKey = (self.apiKey, self.baseUrl, self.requestTimeout)
+            if (
+                getattr(self, "_cachedClient", None) is not None
+                and getattr(self, "_cachedClientKey", None) == clientKey
+            ):
+                client = self._cachedClient
+            else:
+                client_kwargs = {"api_key": self.apiKey}
+                if types:
+                    """the SDK does NOT retry transient failures by default - HttpOptions.retry_options is None unless set
+                    explicitly, which hard-wires tenacity to stop_after_attempt(1) (zero retries) internally; timeout is
+                    in milliseconds (same guard as GeminiLLM._buildClient so hung endpoints cannot block forever)
+                    """
+                    httpOptionsKwargs = {
+                        "retry_options": types.HttpRetryOptions(),
+                        "timeout": int(self.requestTimeout * 1000),
+                    }
+                    if self.baseUrl:
+                        httpOptionsKwargs["base_url"] = self.baseUrl
+                    client_kwargs["http_options"] = types.HttpOptions(
+                        **httpOptionsKwargs
+                    )
+                client = genai.Client(**client_kwargs)
+                self._cachedClient = client
+                self._cachedClientKey = clientKey
 
             config = None
             if dimensions is not None and types:
@@ -37997,6 +38033,8 @@ class LLMMgr(object):
                 requestTimeout=requestTimeout,
             )
             self._openai = SysMgr.getPkg("openai", isExit=False)
+            self._cachedClient = None
+            self._cachedClientKey = None
 
         def _getApiKeyFromEnv(self):
             return os.getenv("OPENAI_API_KEY")
@@ -38014,13 +38052,22 @@ class LLMMgr(object):
                 raise ImportError(
                     "openai package required. Install: pip install openai"
                 )
-            clientKwargs = {
-                "api_key": self.apiKey,
-                "timeout": self.requestTimeout,
-            }
-            if self.baseUrl:
-                clientKwargs["base_url"] = self.baseUrl
-            client = openai_mod.OpenAI(**clientKwargs)
+            clientKey = (self.apiKey, self.baseUrl, self.requestTimeout)
+            if (
+                getattr(self, "_cachedClient", None) is not None
+                and getattr(self, "_cachedClientKey", None) == clientKey
+            ):
+                client = self._cachedClient
+            else:
+                clientKwargs = {
+                    "api_key": self.apiKey,
+                    "timeout": self.requestTimeout,
+                }
+                if self.baseUrl:
+                    clientKwargs["base_url"] = self.baseUrl
+                client = openai_mod.OpenAI(**clientKwargs)
+                self._cachedClient = client
+                self._cachedClientKey = clientKey
 
             createKwargs = {
                 "model": self.model,
@@ -38424,10 +38471,10 @@ class LLMMgr(object):
         if "MODELS" in confData and confData["MODELS"]:
             settings["models"] = confData["MODELS"]
 
-        if "CACHE" in confData and confData["CACHE"]:
+        if "CACHE" in confData and confData["CACHE"] is not None:
             settings["cache"] = confData["CACHE"]
 
-        if "TEMPERATURE" in confData and confData["TEMPERATURE"]:
+        if "TEMPERATURE" in confData and confData["TEMPERATURE"] is not None:
             settings["temperature"] = confData["TEMPERATURE"]
 
         if "SYSTEM" in confData and confData["SYSTEM"]:
@@ -38489,7 +38536,7 @@ class LLMMgr(object):
         cacheOpt = LLMMgr._getEnvironValue("LLMCACHE")
         if cacheOpt:
             return LLMMgr._parseBoolValue(cacheOpt)
-        elif configSettings.get("cache"):
+        elif "cache" in configSettings:
             return LLMMgr._parseBoolValue(configSettings.get("cache"))
         else:
             return LLMMgr._parseBoolValue(os.getenv("LLM_CACHE"))
@@ -38538,20 +38585,58 @@ class LLMMgr(object):
             if os.path.isdir(ragDocs):
                 import glob as _glob
 
+                _fpBinExts = set(
+                    (
+                        ".png",
+                        ".jpg",
+                        ".jpeg",
+                        ".gif",
+                        ".webp",
+                        ".ico",
+                        ".pdf",
+                        ".zip",
+                        ".gz",
+                        ".tar",
+                        ".bz2",
+                        ".xz",
+                        ".so",
+                        ".o",
+                        ".a",
+                        ".pyc",
+                        ".pyo",
+                        ".class",
+                        ".dex",
+                        ".apk",
+                        ".jar",
+                        ".bin",
+                        ".exe",
+                        ".dll",
+                        ".dylib",
+                        ".woff",
+                        ".woff2",
+                        ".ttf",
+                    )
+                )
+
                 for fpath in sorted(
                     _glob.glob(
                         os.path.join(ragDocs, "**", "*"), recursive=True
                     )
                 ):
                     if os.path.isfile(fpath):
+                        rel = os.path.relpath(fpath, ragDocs)
+                        if "/.git/" in ("/" + rel.replace("\\", "/") + "/"):
+                            continue
+                        _, _ext = os.path.splitext(fpath.lower())
                         if ragExts is not None:
-                            _, _ext = os.path.splitext(fpath.lower())
                             if _ext not in ragExts:
                                 continue
+                        elif _ext in _fpBinExts:
+                            continue
                         st = os.stat(fpath)
                         entries.append(
                             "{0}:{1}:{2}".format(
-                                os.path.relpath(fpath, ragDocs),
+                                rel,
                                 st.st_mtime,
                                 st.st_size,
                             )
@@ -38613,7 +38698,7 @@ class LLMMgr(object):
         try:
             # LLMJSON: enable JSON output (suppress info logs to keep stdout clean)
             # Must be parsed first so all code paths respect the flag
-            if LLMMgr._getEnvironValue("LLMJSON"):
+            if LLMMgr._parseBoolValue(LLMMgr._getEnvironValue("LLMJSON")):
                 SysMgr.jsonEnable = True
                 SysMgr.logEnable = False
 
@@ -39536,6 +39621,7 @@ class LLMMgr(object):
                                         response.content
                                     )
                                 )
+                            _recordChatUsage(response)
                             LLMMgr._printResponseInfo(response, compact=True)
                         except Exception as e:
                             SysMgr.printErr("load failed: {0}".format(str(e)))
@@ -39560,6 +39646,7 @@ class LLMMgr(object):
                                         response.content
                                     )
                                 )
+                            _recordChatUsage(response)
                             LLMMgr._printResponseInfo(response, compact=True)
                         except Exception as e:
                             SysMgr.printErr(
@@ -39647,6 +39734,9 @@ class LLMMgr(object):
                             else "guider_report.md"
                         )
                         try:
+                            if useStream:
+                                sys.stdout.write("\nAssistant: ")
+                                sys.stdout.flush()
                             response = llm.chat(
                                 "Based on our conversation, write a structured analysis report "
                                 "with: Executive Summary, Key Findings, Recommendations. "
@@ -39656,9 +39746,12 @@ class LLMMgr(object):
                             command, this one used to be the ONLY place the assistant's reply was never printed, so a
                             later save failure (e.g. reportPath's directory doesn't exist) silently discarded content
                             that already cost a real API call """
-                            SysMgr.printPipe(
-                                "\n{0}\n".format(response.content)
-                            )
+                            if not useStream:
+                                SysMgr.printPipe(
+                                    "\n{0}\n".format(response.content)
+                                )
+                            _recordChatUsage(response)
+                            LLMMgr._printResponseInfo(response, compact=True)
                             if SysMgr.writeFile(
                                 reportPath, response.content, verb=False
                             ):
@@ -39971,6 +40064,7 @@ class LLMMgr(object):
             )
             if LLMMgr._parseBoolValue(LLMMgr._getEnvironValue("LLMJSON")):
                 SysMgr.jsonEnable = True
+                SysMgr.logEnable = False
 
             json_mod = SysMgr.getPkg("json")
             embedder = None
@@ -40208,7 +40302,7 @@ class LLMMgr(object):
             queryResp = embedder.embed(query, dimensions=dimensions)
             if not queryResp.embeddings:
                 SysMgr.printErr("failed to get query embedding")
-                sys.exit(0)
+                sys.exit(1)
             queryVec = queryResp.embeddings[0]
 
             """ a loaded (not freshly-built) index with recorded dimensions or model must match this query's embedder """
@@ -40802,7 +40896,7 @@ class LLMMgr(object):
                 def _safeRunMapChunk(idx_chunk):
                     _ci, _ck = idx_chunk
                     try:
-                        _cllm = LLMMgr.getLLM(provider, **kwargs)
+                        _cllm = LLMMgr.LLMFactory.create(provider, **kwargs)
                         if systemPrompt:
                             _cllm.setCacheSystemPrompt(systemPrompt)
                         _msg = mapPrompt.replace("{idx}", str(_ci + 1)).replace(
@@ -42284,8 +42378,8 @@ class AndroidMgr(object):
         if incProp or exProp:
             targets = list(
                 filter(
-                    lambda x: (incProp and UtilMgr.isValidStr(x, incProp))
-                    or (exProp and not UtilMgr.isValidStr(x, exProp)),
+                    lambda x: (not incProp or UtilMgr.isValidStr(x, incProp))
+                    and (not exProp or not UtilMgr.isValidStr(x, exProp)),
                     targets,
                 )
             )[:]
@@ -42413,8 +42507,8 @@ class AndroidMgr(object):
         if incProp or exProp:
             targets = list(
                 filter(
-                    lambda x: (incProp and UtilMgr.isValidStr(x, incProp))
-                    or (exProp and not UtilMgr.isValidStr(x, exProp)),
+                    lambda x: (not incProp or UtilMgr.isValidStr(x, incProp))
+                    and (not exProp or not UtilMgr.isValidStr(x, exProp)),
                     targets,
                 )
             )[:]
@@ -42451,7 +42545,7 @@ class AndroidMgr(object):
                         _monitorProp(t, quit)
                 except:
                     SysMgr.printWarn(
-                        "failed to monitor '%s' property", True, True
+                        "failed to monitor '%s' property" % t, True, True
                     )
 
             for t in threadList:
@@ -43934,12 +44028,20 @@ class AndroidMgr(object):
             getwindowstat -J doesn't silently drop the only join field (taskMode) it computes, forcing JSON consumers to
             call gettaskstat separately just to learn fullscreen vs multi-window
             """
+            onlyVisJson = "ONLYVISWIN" in SysMgr.environList
             jsonWindows = {}
             for num, info in windowData.items():
                 """the table below filters by pkg via this exact same "package or '-'" substring check before printing
                 a row; this branch used to skip it entirely and always dump every window regardless of
                 "getwindowstat:pkg" -- same "JSON branch forgot the filter the table remembered" gap already found and
                 fixed in getsurfacestat/gettaskstat's own "-J" modes"""
+                winTypeName = _resolveWinType(info.get("winType"))
+                countsAsVisible = (
+                    info.get("visible", False)
+                    and winTypeName != "INPUT_CONSUMER"
+                )
+                if onlyVisJson and not countsAsVisible:
+                    continue
                 curPkg = info.get("package") or "-"
                 if pkg and pkg not in curPkg:
                     continue
@@ -43953,7 +44055,7 @@ class AndroidMgr(object):
                     if rtid and rtid != "-1"
                     else None
                 )
-                entry["winTypeName"] = _resolveWinType(info.get("winType"))
+                entry["winTypeName"] = winTypeName
                 entry["dim"] = bool(info.get("dim"))
                 jsonWindows[num] = entry
             SysMgr.printPipe(
@@ -45858,9 +45960,17 @@ class AndroidMgr(object):
             return
 
         if SysMgr.jsonEnable:
+            outWhitelists = (
+                {
+                    sec: [n for n in items if pkg in n]
+                    for sec, items in whitelists.items()
+                }
+                if pkg
+                else whitelists
+            )
             SysMgr.printPipe(
                 UtilMgr.convDict2Str(
-                    {"state": states, "whitelists": whitelists}
+                    {"state": states, "whitelists": outWhitelists}
                 )
             )
             return
@@ -46902,7 +47012,16 @@ class AndroidMgr(object):
             return names[0]
 
         onlyDisplay = SysMgr.environList.get("DISPLAY")
-        onlyDisplay = int(onlyDisplay[0]) if onlyDisplay else None
+        if onlyDisplay:
+            try:
+                onlyDisplay = int(onlyDisplay[0])
+            except (ValueError, TypeError):
+                SysMgr.printErr(
+                    "invalid DISPLAY value '%s'" % onlyDisplay[0]
+                )
+                return
+        else:
+            onlyDisplay = None
 
         showTree = "TREE" in SysMgr.environList
         onlyVis = "ONLYVIS" in SysMgr.environList
@@ -47447,6 +47566,14 @@ class AndroidMgr(object):
                     cur_section.append(line.rstrip())
         if cur_section:
             sections.append("\n".join(cur_section))
+        if SysMgr.jsonEnable:
+            SysMgr.printPipe(
+                UtilMgr.convDict2Str(
+                    {"source": "dumpsys_power", "sections": sections},
+                    pretty=False,
+                )
+            )
+            return
         if sections:
             SysMgr.printPipe("\n\n".join(sections))
         else:
@@ -48355,7 +48482,8 @@ class AndroidMgr(object):
             elif not SysMgr.forceEnable:
                 SysMgr.printErr("no support command '%s'" % inputCmd)
                 return
-            elif inputCmd == "keyevent":
+
+            if inputCmd == "keyevent" and " " not in v and not v.isdigit():
                 v = v.upper()
                 if not v.startswith("KEYCODE_"):
                     v = "KEYCODE_" + v
@@ -48456,7 +48584,7 @@ class AndroidMgr(object):
             "permission": ["Permissions:"],
         }.get(item, None)
         if pkg and not titleList:
-            SysMgr.printErr("no '%s' info of package in dumpsys")
+            SysMgr.printErr("no '%s' info of package in dumpsys" % item)
             return
 
         cmd = ["dumpsys", "package"]
@@ -48681,11 +48809,11 @@ class AndroidMgr(object):
         else:
             return activity[-1]
 
-        for intent in (
-            "android.intent.action.MAIN",
-            "android.intent.category.LAUNCHER",
+        for flag, intent in (
+            ("-a", "android.intent.action.MAIN"),
+            ("-c", "android.intent.category.LAUNCHER"),
         ):
-            activity = SysMgr.executeCmdSync(cmd + ["-a", intent, name])
+            activity = SysMgr.executeCmdSync(cmd + [flag, intent, name])
             if not activity or activity[0] == "No activity found":
                 continue
             else:
@@ -49209,7 +49337,8 @@ class AndroidMgr(object):
 
                 def _getLine(path):
                     try:
-                        return open(path).readline()
+                        with open(path) as _f:
+                            return _f.readline()
                     except SystemExit:
                         sys.exit(0)
                     except:
@@ -49366,13 +49495,18 @@ class AndroidMgr(object):
                 if not fsize:
                     SysMgr.printErr("'%s' is empty" % fname)
                     continue
-                lenWorkload = long(fsize / nrCore)
+                lenWorkload = max(1, long((fsize + nrCore - 1) // nrCore))
                 posList = [nw for nw in xrange(0, fsize, lenWorkload)]
                 outFileList = []
                 merge = "NOMERGE" not in SysMgr.environList
 
                 if SysMgr.outPath:
                     if not merge:
+                        if SysMgr.printFd:
+                            try:
+                                SysMgr.printFd.close()
+                            except Exception:
+                                pass
                         SysMgr.printFd = None
                         SysMgr.outPath = os.path.join(origDir, fname + ".conv")
                         SysMgr.inputFile = fname
@@ -49748,13 +49882,14 @@ class AndroidMgr(object):
 
                         time.sleep(1)
 
-                        try:
-                            sys.stdout.write("\b" * len(string))
-                            sys.stdout.flush()
-                        except SystemExit:
-                            sys.exit(0)
-                        except:
-                            pass
+                        if SysMgr.warnEnable:
+                            try:
+                                sys.stdout.write("\b" * len(string))
+                                sys.stdout.flush()
+                            except SystemExit:
+                                sys.exit(0)
+                            except:
+                                pass
 
                 threadObj = SysMgr.getPkg("threading")
 
@@ -50015,10 +50150,14 @@ class AndroidMgr(object):
                     cmd = cmd.replace("GUIDER", " ".join(SysMgr.getMyExeMod()))
                 _printInfo("execute '%s' command" % cmd)
                 try:
-                    pobj = SysMgr.getPkg("subprocess").Popen(
-                        cmd.split(),
-                        stdout=open(cmdPath + ".out", "wb"),
-                    )
+                    outFd = open(cmdPath + ".out", "wb")
+                    try:
+                        pobj = SysMgr.getPkg("subprocess").Popen(
+                            cmd.split(),
+                            stdout=outFd,
+                        )
+                    finally:
+                        outFd.close()
                     if wait and pobj:
                         waitStart = time.time()
                         pobj.wait()
@@ -50774,7 +50913,7 @@ class AndroidMgr(object):
             p = p[0]
 
             if p.startswith("$"):
-                runList.append(["", "", p[1:], action, extend])
+                runList.append(["", "", p[1:], action, data])
             elif "/" in p:
                 pkg, activity = p.split("/", 1)
                 runList.append([pkg, p, action, data, extend])
@@ -51077,6 +51216,7 @@ class AndroidMgr(object):
             if not keepRun:
                 sys.exit(0)
 
+        ranVcmd = False
         for vcmd, vname, vfunc in (
             ("CSCMD", "carservice", AndroidMgr.runCarServiceCmd),
             ("VHALCMD", "vhal", AndroidMgr.runVHalCmd),
@@ -51092,11 +51232,12 @@ class AndroidMgr(object):
                     cmd = " ".join([mapData.get(c, c) for c in cmd.split(" ")])
                 vfunc(cmd)
                 runCmd = True
+                ranVcmd = True
 
                 if sleep:
                     time.sleep(sleep)
-            if not keepRun:
-                sys.exit(0)
+        if ranVcmd and not keepRun:
+            sys.exit(0)
 
         if runCmd:
             sys.exit(0)
@@ -53059,17 +53200,21 @@ trigger_config {
                     SysMgr.backupFile(sampleOutPath)
 
                     chunk = UtilMgr.convUnit2Size("10MB")
-                    if "NOCOMPSAMPLE" in SysMgr.environList:
-                        f = open(sampleOutPath, "wb")
-                    else:
-                        gzip = SysMgr.getPkg("gzip")
-                        f = gzip.open(sampleOutPath, "wb")
-                    while 1:
-                        l = ret.read(chunk)
-                        if not l:
-                            break
-                        f.write(l.encode())
-                    f.close()
+                    f = None
+                    try:
+                        if "NOCOMPSAMPLE" in SysMgr.environList:
+                            f = open(sampleOutPath, "wb")
+                        else:
+                            gzip = SysMgr.getPkg("gzip")
+                            f = gzip.open(sampleOutPath, "wb")
+                        while 1:
+                            l = ret.read(chunk)
+                            if not l:
+                                break
+                            f.write(l.encode())
+                    finally:
+                        if f:
+                            f.close()
 
                     _printInfo(
                         "saved the sample file '%s%s'"
@@ -53436,7 +53581,8 @@ trigger_config {
 
             if not SysMgr.warnEnable:
                 cmd += ["--log", "fatal"]
-            cmd += " ".join(exe).split() if exe else ["--exclude-perf"]
+            if not exe:
+                cmd += ["--exclude-perf"]
 
             sampleRate = SysMgr.getOption("T")
             if sampleRate:
@@ -53543,6 +53689,9 @@ trigger_config {
             for o in rmOpts:
                 if o in cmd:
                     cmd.remove(o)
+
+            if exe:
+                cmd += " ".join(exe).split()
 
             SysMgr.backupFile(outPath)
 
@@ -56471,6 +56620,8 @@ trigger_config {
                         if (
                             "GETPKGLIST" in SysMgr.environList
                             or "GETPKGLISTINFO" in SysMgr.environList
+                            or "PRINTPKGLIST" in SysMgr.environList
+                            or SysMgr.filterGroup
                         ):
                             AndroidMgr._parseProtoPackagesList(
                                 v2, profile_data
@@ -56530,18 +56681,28 @@ trigger_config {
                         "failed to read '%s': %s" % (path, e), True
                     )
                     return None
+                finally:
+                    try:
+                        fd.close()
+                    except Exception:
+                        pass
                 total_bytes = len(raw)
                 consumed = 0
+                pkt_cnt = 0
                 for fnum, wt, val in UtilMgr._protoIter(raw):
                     if fnum != 1 or wt != 2:
                         continue
                     consumed += len(val)
-                    UtilMgr.printProgress(consumed, total_bytes)
+                    pkt_cnt += 1
+                    if (pkt_cnt & 255) == 0:
+                        UtilMgr.printProgress(consumed, total_bytes)
                     _parseOnePacket(val)
+                UtilMgr.deleteProgress()
             else:
                 # regular file: stream one packet at a time (O(packet) memory) #
                 total_bytes = os.path.getsize(path)
                 consumed = 0
+                pkt_cnt = 0
                 with open(path, "rb") as _f:
                     while True:
                         tag = _readVarint(_f)
@@ -56556,8 +56717,11 @@ trigger_config {
                         if len(payload) < length:
                             break
                         consumed += length
-                        UtilMgr.printProgress(consumed, total_bytes)
+                        pkt_cnt += 1
+                        if (pkt_cnt & 255) == 0:
+                            UtilMgr.printProgress(consumed, total_bytes)
                         _parseOnePacket(payload)
+                UtilMgr.deleteProgress()
         except Exception as e:
             SysMgr.printErr("failed to parse proto: %s" % e, True)
             return None
@@ -57086,20 +57250,6 @@ trigger_config {
                     if not sample:
                         continue
 
-                    if addCommStack and callchain:
-                        try:
-                            callchain.append(
-                                [callchain[-1][0], "<%s> " % comm, "COMM"]
-                            )
-                        except SystemExit:
-                            sys.exit(0)
-                        except:
-                            SysMgr.printWarn(
-                                "failed to add comm to callchain", True, True
-                            )
-
-                    sample["backtrace"] = callchain
-
                     origTid = tid = sample.get("thread_id")
                     if not tid:
                         _printErr("failed to get thread id info from a sample")
@@ -57128,14 +57278,30 @@ trigger_config {
 
                     comm = None
                     if procGroup and tid != "0":
-                        tgid = tgidList.get(tid, SysMgr.getTgid(tid))
+                        if tid not in tgidList:
+                            tgidList[tid] = SysMgr.getTgid(tid) or tid
+                        tgid = tgidList[tid]
                         if tgid and tgid != tid:
-                            origTid = tid = tgidList[tid] = tgid
+                            origTid = tid = tgid
                             comm = SysMgr.getComm(tid, save=True)
 
                     if not comm:
                         comm = sample.get("thread_name")
                     totalTaskList[tid] = 0
+
+                    if addCommStack and callchain:
+                        try:
+                            callchain.append(
+                                [callchain[-1][0], "<%s> " % comm, "COMM"]
+                            )
+                        except SystemExit:
+                            sys.exit(0)
+                        except:
+                            SysMgr.printWarn(
+                                "failed to add comm to callchain", True, True
+                            )
+
+                    sample["backtrace"] = callchain
 
                     if (
                         taskFilter
